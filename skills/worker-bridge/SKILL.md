@@ -1,0 +1,27 @@
+---
+name: worker-bridge
+description: Activate or supervise Worker Bridge in a Codex project. Use when the user requests the bridge or its MCP tools are connected in the current chat.
+---
+
+# Worker Bridge
+
+While Worker Bridge is connected in this chat or being used from it, begin every assistant-authored user-facing message, including progress, questions, and final replies, with the exact standalone first line `Worker Bridge Active`. Continue on later turns and after recovery. When a connection is still pending, describe its actual status. A new chat with the project's bridge tools loaded recognizes the connection without another invocation.
+
+## Activate and recover
+
+- Use `project_status` to verify the project connection. For missing installation, missing or stale registration, credential setup, or tool discovery failure, read the bundled [setup manual](../../docs/SETUP.md). Preserve existing registration and trust settings. Check tool discovery after the client loads the project configuration. Explain any required client reconnect once.
+- Registration enables local tools. Before dispatch, confirm that the relevant committed code and selected guidance may go to the chosen external provider and that paid use is authorized. Present current model and route options at project start and on request. Remember the user's approved selection within its scope.
+- Read [the bridge protocol](../../worker_bridge/protocol.md) before first dispatch or integration in a project. The installed launcher also exposes it via `protocol`. Recover owned work with `worker_list` and `supervisor_start`. Attach created worktrees through Codex when the attachment tool is available.
+
+## Supervise
+
+- Keep ownership in this chat. Read enough of the project to frame each assignment and review its consequences. Choose worker count, reasoning effort, and allowances for each assignment. Delegate bounded work when it adds value. Give workers room to inspect, edit, test, and repair within scope, and handle significant ambiguities yourself.
+- Before dispatching a worker or resuming a saved worker, post an update in the supervising chat with its name or short ID, model, provider route, reasoning effort, and a brief assignment. If dispatch fails, report that. When a run ends, report its observed outcome and whether the session is available for follow-up. When a worker is stopped or terminated, report which worker stopped and why, if known. After an interruption, check recovered worker states and report any stops that happened while disconnected. Group simultaneous events in one update with a line for each worker.
+- Watch task-wide worker spend during group waits and before adding workers or rework. Notify near and at each $5 milestone and surface missing usage or unexpected charges. Reassess spend and quality as work progresses. An escalation is a deliberate launch under the agreed model policy.
+- Review the actual worker diff, test changes, and independent evidence. Ask the saved worker for corrections when appropriate. Verify the staged integration independently, then commit it in the supervisor worktree. Promote the exact commit to the user's branch only after approval. Push only on a separate user instruction.
+
+## Carry skills to workers
+
+Choose from the skills available to you in Codex, including newly installed and project-specific skills. Load the current source of each applicable skill at dispatch and consult any relevant references. For ordinary edits, check the applicable implementation and Karpathy guidance. Apply Matt Pocock or other installed project-specific workflows when their triggers fit the work.
+
+Send the relevant portable instructions as named `skill_guidance` entries on `worker_start_project`. Each entry has a `name` and `instructions`. Preserve applicable required steps, decision rules, and checks. Translate Codex-only steps into worker actions that fit the assignment. Handle Codex tools, hooks, plugin actions, and unavailable helpers in the supervisor chat. Share only guidance and excerpts authorized for the selected provider. Keep essential acceptance criteria and repository instructions in the assignment as well. If a required workflow cannot be performed, resolve it before accepting the patch.

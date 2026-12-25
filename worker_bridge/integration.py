@@ -1,0 +1,231 @@
+"""Supervisor checkout, verified integration, and explicitly approved local promotion."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+from contextlib import ExitStack
+
+from worker_bridge import project
+from worker_bridge.fixture import git
+
+
+def save(file, state):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    temporary = file.with_suffix('.tmp')
+    temporary.write_text(json.dumps(state, indent=2), encoding='utf-8')
+    temporary.replace(file)
+
+
+def load(file):
+    return json.loads(file.read_text(encoding='utf-8')) if file.is_file() else None
+
+
+def head(state):
+    cwd = Path(state['checkout'])
+    if git(cwd, 'symbolic-ref', 'HEAD') != state['branch']:
+        raise ValueError('The supervisor worktree branch changed')
+    return git(cwd, 'rev-parse', 'HEAD')
+
+
+def start(root, file, owner):
+    existing = load(file)
+    if existing and not existing.get('closed'):
+        if existing['owner'] != owner:
+            raise ValueError('Another supervising chat owns the supervisor worktree')
+        return existing
+    if existing:
+        archive = file.parent / 'supervisor-history' / (existing['branch'].rsplit('/', 1)[-1] + '.json')
+        save(archive, existing)
+    base = git(root, 'rev-parse', 'HEAD')
+    branch = git(root, 'symbolic-ref', 'HEAD')
+    name = 'supervisor-' + uuid.uuid4().hex
+    checkout = project.WORKTREES / name / root.name
+    checkout.parent.mkdir(parents=True)
+    git(root, 'worktree', 'add', '-b', f'codex/{name}', str(checkout), base)
+    state = {'owner': owner, 'checkout': str(checkout), 'branch': f'refs/heads/codex/{name}',
+             'destination': str(root), 'destination_branch': branch, 'base': base,
+             'head': base, 'pending': None, 'integrated': []}
+    save(file, state)
+    return state
+
+
+def ancestor(cwd, earlier, later):
+    try:
+        git(cwd, 'merge-base', '--is-ancestor', earlier, later)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return False
+        raise
+    return True
+
+
+def require_clean(cwd, *, allow_registration=False):
+    status = git(cwd, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+                 raw=True).split(b'\0')
+    if any(row and not (allow_registration and row == b'?? .codex/config.toml') for row in status):
+        raise ValueError('Checkout has local changes. Preserve them before continuing.')
+
+
+def stage(file, state, run, patch, digest, expected_head, commands):
+    cwd = Path(state['checkout'])
+    if state['pending']:
+        raise ValueError('Finish or discard the pending integration first')
+    if not patch:
+        raise ValueError('A read-only candidate has no changes to integrate')
+    if head(state) != expected_head or state['head'] != expected_head:
+        raise ValueError('Supervisor HEAD changed. Review the current revision first.')
+    if not ancestor(cwd, run.state['base'], expected_head):
+        raise ValueError('Worker base is outside the supervisor history')
+    if any(row['worker_id'] == run.worker_id and row['sha256'] == digest for row in state['integrated']):
+        raise ValueError('This candidate is already integrated')
+    require_clean(cwd)
+    path = run.directory / (digest + '.patch')
+    path.write_bytes(patch)
+    pending = {'worker_id': run.worker_id, 'sha256': digest, 'base': expected_head,
+               'commands': commands, 'verification': None, 'status': 'applying'}
+    state['pending'] = pending
+    save(file, state)
+    try:
+        # Three-way merge in a private Git index first. Conflicts leave the worktree clean for
+        # the supervisor to resolve explicitly and stage before submitting it for verification.
+        index = run.directory / 'integration.index'
+        env = {**os.environ, 'GIT_INDEX_FILE': str(index)}
+        git(cwd, 'read-tree', expected_head, env=env)
+        try:
+            git(cwd, 'apply', '--cached', '--3way', str(path), env=env)
+        except subprocess.CalledProcessError:
+            pending['status'] = 'needs_resolution'
+            return
+        merged = git(cwd, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', expected_head,
+                     env=env, raw=True)
+        if not merged:
+            raise ValueError('The candidate makes no changes on the current supervisor revision')
+        merged_path = run.directory / 'integration.patch'
+        merged_path.write_bytes(merged)
+        git(cwd, 'apply', '--index', str(merged_path))
+        pending['status'] = 'staged'
+    except Exception:
+        pending['status'] = 'needs_resolution'
+        raise
+    finally:
+        save(file, state)
+
+
+def fingerprint(state):
+    pending = state['pending']
+    cwd = Path(state['checkout'])
+    base = head(state)
+    if base != pending['base']:
+        raise ValueError('The supervisor HEAD changed during integration')
+    status = git(cwd, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+                 raw=True).decode('utf-8').split('\0')
+    if any(row and (row[:2] == '??' or row[1] != ' ') for row in status):
+        raise ValueError('Stage the reviewed integration and clear untracked or unstaged changes')
+    tree = git(cwd, 'write-tree')
+    if tree == git(cwd, 'rev-parse', f'{base}^{{tree}}'):
+        raise ValueError('Stage the resolved candidate before verifying')
+    names = git(cwd, 'diff', '--name-only', '--no-renames', '-z', base, tree, '--', raw=True).decode('utf-8')
+    if any(part in project.PROTECTED for name in names.casefold().split('\0') for part in name.split('/')):
+        raise ValueError('Protected paths cannot enter an integration')
+    digest = hashlib.sha256(repr((base, tree, pending['commands'])).encode())
+    for name in filter(None, names.split('\0')):
+        path = cwd / name
+        if path.is_symlink() or (path.exists() and (
+                not path.is_file() or not path.resolve().is_relative_to(cwd.resolve()))):
+            raise ValueError(f'Integration must contain only regular files: {name!r}')
+        if path.is_file():
+            with path.open('rb') as stream:
+                digest.update(hashlib.file_digest(stream, 'sha256').digest())
+    return digest.hexdigest(), tree
+
+
+def recover(file, state):
+    pending = state['pending']
+    if pending is None:
+        return
+    current = head(state)
+    if pending.get('commit') == current:
+        state['integrated'].append({**pending, 'commit': current})
+        state.update(head=current, pending=None)
+        save(file, state)
+    elif current != pending['base']:
+        raise ValueError('The supervisor branch moved outside the recorded integration')
+    elif pending['status'] == 'applying':
+        pending['status'] = 'needs_resolution'
+        save(file, state)
+
+
+def commit(file, state, sha256, subject, body):
+    pending = state['pending']
+    if not subject.strip() or '\n' in subject or '\r' in subject or not body.strip():
+        raise ValueError('A one-line subject and separate commit body are required')
+    if pending is None:
+        raise ValueError('No integration is pending')
+    current, tree = fingerprint(state)
+    verification = pending.get('verification') or {}
+    if sha256 != current or verification.get('fingerprint') != current or not verification.get('passed'):
+        raise ValueError('The staged supervisor candidate lacks current passing verification')
+    cwd = Path(state['checkout'])
+    revision = git(cwd, 'commit-tree', tree, '-p', pending['base'], '-m', subject.strip(), '-m', body.strip())
+    pending['commit'] = revision
+    save(file, state)
+    git(cwd, 'update-ref', state['branch'], revision, pending['base'])
+    recover(file, state)
+    return revision
+
+
+def promote(file, state, approved_commit, expected_destination):
+    destination = Path(state['destination'])
+    project.require_commit(destination, approved_commit)
+    project.require_commit(destination, expected_destination)
+    if approved_commit not in {row['commit'] for row in state['integrated']}:
+        raise ValueError('This commit is outside the recorded supervisor integrations')
+    if git(destination, 'symbolic-ref', 'HEAD') != state['destination_branch']:
+        raise ValueError('The original local branch is no longer checked out at the registered destination')
+    current = git(destination, 'rev-parse', 'HEAD')
+    if current not in (expected_destination, approved_commit):
+        raise ValueError('The destination branch moved. Review its new HEAD before promotion.')
+    require_clean(destination, allow_registration=True)
+    if not ancestor(destination, current, approved_commit):
+        raise ValueError('The destination and approved commit have diverged')
+    if current != approved_commit:
+        git(destination, 'merge', '--ff-only', '--no-overwrite-ignore', approved_commit)
+    state['promoted'] = approved_commit
+    save(file, state)
+    return {'destination': str(destination), 'branch': state['destination_branch'], 'commit': approved_commit}
+
+
+def main():
+    from worker_bridge import server
+    from worker_bridge.installation import HOME, SOURCE, require_active_release
+    parser = argparse.ArgumentParser(description='Fast-forward only after the user approves the exact local commit.')
+    parser.add_argument('project', type=Path)
+    parser.add_argument('--approved-commit', required=True)
+    parser.add_argument('--expected-destination', required=True)
+    args = parser.parse_args()
+    _, key = project.identify(args.project)
+    runs = server.RUNTIME / 'projects' / key / 'runs'
+    file = runs / 'supervisor.json'
+    try:
+        with ExitStack() as stack:
+            if not SOURCE:
+                stack.enter_context(server.lock_file(HOME / 'setup.lock'))
+                require_active_release()
+            stack.enter_context(server.lock_file(runs / 'active.lock'))
+            for record in (file, *sorted((runs / 'supervisor-history').glob('*.json'))):
+                state = load(record)
+                if state and any(row['commit'] == args.approved_commit for row in state['integrated']):
+                    file = record
+                    break
+            else:
+                raise ValueError('This commit is outside the recorded supervisor integrations')
+            print(json.dumps(promote(file, state, args.approved_commit, args.expected_destination)))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f'Local promotion stopped: {error}\n')
+
+
+if __name__ == '__main__':
+    main()

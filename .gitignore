@@ -1,0 +1,9 @@
+.runtime/
+__pycache__/
+.codex/
+build/
+dist/
+*.egg-info/
+.venv/
+.env
+.env.*

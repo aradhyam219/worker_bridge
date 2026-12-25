@@ -1,0 +1,115 @@
+# Worker Bridge setup and maintenance manual
+
+This guide is for a person or a Codex instance starting with no previous Worker Bridge experience. Follow it from the exact release you intend to install. Worker Bridge lets Codex supervise external coding workers through OpenCode and OpenRouter. Workers run locally in isolated Git worktrees. Codex assigns, reviews, verifies, integrates and reports their work. The [operating protocol](../worker_bridge/protocol.md) governs that workflow.
+
+## 1. Check the computer and permissions
+
+The first release supports Windows x64 with Python 3.11, Git, Node.js/npm and a local Codex desktop or CLI environment. Check these from a PowerShell terminal:
+
+```powershell
+python --version
+git --version
+node --version
+npm.cmd --version
+codex --version
+```
+
+If the Python launcher is installed, `py -3.11 --version` is also suitable. Install missing prerequisites with the user's authorized package manager or their official installers. Use Python 3.11 x64 for the installation commands below. On a managed work PC, check that the workspace allows local MCP servers and external inference on the relevant code. Ask an administrator to resolve restrictions. The package currently requires Windows process jobs and Credential Manager. macOS, Linux and Windows ARM64 remain unverified and unsupported by this release.
+
+## 2. Install the plugin and engine
+
+Use the GitHub repository or release location supplied by the user. For a Git-backed marketplace, the commands have this form (replace `OWNER/REPOSITORY` and `RELEASE_TAG` with real values):
+
+```powershell
+codex plugin marketplace add OWNER/REPOSITORY --ref RELEASE_TAG
+codex plugin add worker-bridge@worker-bridge
+```
+
+The second command can also be performed from the desktop Plugins page by selecting the Worker Bridge marketplace and installing Worker Bridge. Reopen the client or start a new session when required for plugin discovery. Invoke the packaged `setup` skill. It should read this manual and execute the following from the root of the installed plugin or a local checkout of the same release. You can run the same command yourself if the skill is unavailable:
+
+```powershell
+python scripts/setup.py
+```
+
+The default installation is `$env:LOCALAPPDATA\WorkerBridge`. Setup creates a versioned virtual environment, installs the pinned Python dependencies and OpenCode runtime, verifies the installed engine, and records the active version. Existing installations retain their data directory. Setup can be rerun if an installation fails. It requires network access to Python and npm package registries. A local repository installation also supports `codex plugin marketplace add <absolute-repository-path>` followed by the same plugin install command. If the marketplace is unavailable, use the source setup command and install the two skills via Codex's skill installer or keep the checkout open and read this manual directly.
+
+Check the installation using the stable launcher (an alternative installation directory can be selected with `--home` during setup):
+
+```powershell
+$bridge = Join-Path $env:LOCALAPPDATA 'WorkerBridge/launch.py'
+python $bridge version
+python $bridge doctor
+```
+
+The diagnostic reports the installed Python, OpenCode, Git, MCP availability, data directory, and whether a credential is present. It performs no paid inference. A fresh install may have no credential yet. The active version is selected by `installation.json` in the install directory. Keep that file and the launcher together.
+
+## 3. Configure the credential securely
+
+The worker provider is OpenRouter. The supervising Codex account and the worker provider account are independent. Open https://openrouter.ai/settings/keys in your browser, sign in to the authorized account, create a dedicated key for this PC or work context, and choose any spending limit appropriate for that use. Copy the entire generated key. Never paste it into the Codex chat, a command argument, a repository or a configuration file.
+
+Choose either secure entry path:
+
+- In a real interactive PowerShell terminal, run `python $bridge credentials set` and paste the key into its hidden prompt. The helper validates the credential using OpenRouter key metadata and saves the key to Windows Credential Manager.
+- Alternatively, open Control Panel → Credential Manager → Windows Credentials → Add a generic credential. Set the internet or network address to `worker-bridge-openrouter`, username to `openrouter`, and password to the API key. Save it. This is useful if the supervisor cannot open an interactive terminal.
+
+Then run `python $bridge credentials check`. A successful result contains key spending metadata and no secret. Clear the clipboard if appropriate. The local inference broker reads the credential and authenticates outbound requests. OpenCode receives a separate temporary loopback access token.
+
+To migrate the dedicated credential from the original Worker Bridge installation on the same Windows user account, run `python $bridge credentials migrate`. It reads `codex-muse-ember-pilot`, validates it, and writes the new name without printing or removing the old entry. It refuses to overwrite an existing new credential. On a different PC, create a fresh key instead. To rotate, complete or stop workers, reconcile their costs using `worker_costs`, then use `credentials set`. Revoke the previous key through OpenRouter when no longer needed. `credentials remove` removes the new local entry. If unresolved charges still exist, retain the old key until reconciliation or review the remaining uncertainty and explicitly use `--allow-unresolved` with the set/remove command. A $5 lifetime key cap is an option for a capped test, not a requirement for normal use. The supervisor reports spend at each $5 milestone.
+
+## 4. Connect a project and verify activation
+
+Open a trusted Git repository containing a commit on a local branch. Keep uncommitted user files in the original checkout. The plugin provides instructions; the engine exposes a project-scoped MCP server so workers cannot accidentally operate in a different repository. In the project's Codex chat, say `Activate Worker Bridge`. If the tools are absent or `project_status` returns pilot scope, the supervisor should register the target using the installed launcher:
+
+```powershell
+python $bridge register 'C:/path/to/real/repository'
+```
+
+The command generates the local `[mcp_servers.openrouter_workers]` entry in the project's `.codex/config.toml`. Keep machine-specific registration out of shared Git history. Existing other settings are preserved. If a recognized old registration differs, inspect it, ensure the project is idle, and run `python $bridge register 'C:/path/to/real/repository' --replace` to refresh it. For arbitrary custom entries, review and repair the configuration manually instead. Trust the project through Codex with user authorization; once loaded, open a new chat or restart the desktop client if necessary.
+
+From the actual coding chat, call `project_status` and verify that the repository path, scope and version correspond to the intended installation. Discover `worker_start_project`, `worker_wait_group`, `worker_result`, `worker_cancel`, `worker_costs` and the supervisor tools. A pilot-scope response only verifies a connection to the development fixture. A local command that launches a server only verifies that process, so always verify discovery in the actual client before declaring activation complete. The connected supervisor starts each public message with the exact line `Worker Bridge Active`.
+
+Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. DeepSeek V4.1 Flash 1017 uses Pearl Research FP4 by default while that approved route is available. Choose reasoning and allowances to fit the assignment. Follow the complete operating protocol; the launcher can also display it with `python $bridge protocol`.
+
+## 5. Verify a first installation
+
+Run `python $bridge smoke` to exercise the installed OpenCode runtime with a deterministic local provider, an initial edit, a correction and independent verification. This performs no paid inference. The broader unpaid source tests are documented in the [development README](../README.md#local-reproduction). Use a disposable public or synthetic repository for the first separately authorized paid run. Verify this sequence in an actual Codex chat:
+
+1. Start the supervisor worktree and assign a bounded task with frozen verification commands and a narrow edit scope.
+2. Announce model, route, worker identity and effort. Wait for the handoff and track spend.
+3. Inspect the candidate and run independent verification. Send a targeted correction on the same saved worker if needed.
+4. Verify the exact final candidate, accept it, integrate it and verify the combined worktree. Record a local supervisor commit.
+5. Confirm cancellation and process cleanup on a disposable task, and review cost records. Report the results, including any checks that remain unverified.
+
+The routine development suite is unpaid. Paid inference needs authorized provider selection and sharing scope. A successful connection or doctor check alone does not establish the paid worker workflow.
+
+## 6. Update and roll back
+
+The GitHub release and its protocol are versioned together. Use the marketplace commands supported by your installed Codex, or download/check out the desired release and execute its `scripts/setup.py`. Choose a new release explicitly and finish or cancel active work before switching. Close old chats that have loaded the old MCP server. Setup holds an installation lock and checks for active project locks when selecting a version. It preserves the previous installed release and the persistent data directory. Run the doctor check again, refresh each affected project's registration with `--replace`, and open a new chat to load the new version. Verify `project_status`. The current release retains compatible saved state; a future incompatible schema change must have a documented migration before the release is approved.
+
+To roll back using an available installed release, run `python scripts/setup.py --rollback` from the release package and then run the same diagnostic, registration refresh and client reload steps. The command selects the previous ready release. If only one version is installed, obtain and install a known working release. Keep release artifacts and backups until the new installation has been verified. Marketplace versions and engine versions should correspond; reinstall the plugin from the matching Git ref when rolling back behavior and instructions.
+
+## 7. Migrate from the original PC or an earlier installation
+
+For a fresh PC, install the plugin and engine, set up the new user's credential, and regenerate registrations for cloned projects. Project code and committed supervisor branches may be transferred by Git with the user's authorization. The old PC's raw worktrees and runtime databases include machine-specific absolute paths and chat ownership. Keep them on the old machine, or archive them securely for manual recovery. They are not portable live sessions. Finish or preserve unpromoted work through normal supervisor operations first. A new account can use the same released protocol and tools while owning new sessions.
+
+To adopt the original source installation on the same PC, stop the old bridge chats and preserve their runtime directory. Install via `python scripts/setup.py --adopt-data 'C:/path/to/old/worker_bridge/.runtime'`. This reuses the old evidence and worktree paths in place, avoiding relocation. Keep the old directory available. Migrate the credential from section 3 and refresh project registrations individually. A chat owned by an old account can require explicit recovery or manual review of its retained branches; do not force ownership by editing state files. Preserve the old source copy and installed skill until the new plugin is verified, then remove duplicate skills from discovery through the normal Codex settings. Check that `project_status` reports the intended engine.
+
+## 8. Troubleshooting
+
+| Symptom | Action |
+|---|---|
+| Python cannot start | Use Python 3.11 x64, verify its path, then rerun setup. |
+| npm or Git unavailable | Install the missing prerequisite and check its executable from the same host. |
+| Installer terminated | Rerun the same setup. A failed environment is retained and a new attempt can be built. |
+| Credential absent or HTTP 401 | Re-enter a current full key under the exact generic credential target. Check metadata again. |
+| HTTP 402, limit exhausted | Inspect OpenRouter billing and the key's limit. Ask the user to resolve actual funding or authorization. |
+| No supported route | Query the live model catalog and choose an authorized standard online tool-calling route. |
+| MCP tools absent | Check local configuration, trust, workspace policy, and client reload. Compare registration with installed version. |
+| `repository: null` | Register the actual Git repository and reopen the chat. |
+| Another chat owns project | Return to the owning chat, close its work safely, or inspect retained commits and worktrees for manual recovery. |
+| Worker interrupted | Use `worker_list`, inspect retained candidate, reconcile spend and resume only when ownership and evidence permit. |
+| Verification fails or candidate changes | Review the diff and verification logs, correct the candidate, rerun independent verification. |
+| User Stop or provider cancellation lag | Verify worker state and local process cleanup. Check OpenRouter charges again after they settle. |
+| Stale version after update | Refresh the registration and reopen the chat. Verify engine version and plugin release. |
+
+For more diagnosis, use the actual command failure and local logs. Preserve private code and credentials when sharing support information. Runtime records and user data stay local. The workers execute permitted commands with the Windows user's authority; use trusted repositories and commands. The bridge currently has no separate OS network sandbox or worker browser. The supervisor should retrieve current public documentation as necessary.

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "worker-bridge",
+  "version": "1.0.0",
+  "description": "Supervised external coding workers with local worktrees, independent verification and cost tracking.",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "Worker Bridge",
+        "shortDescription": "Delegate coding work to external model workers.",
+        "category": "Developer Tools"
+      }
+    }
+  }
+}

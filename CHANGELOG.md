@@ -1,0 +1,11 @@
+# Changelog
+
+## 1.0.0 (initial portable release)
+
+- Package Worker Bridge as a Windows Python engine and a Codex plugin with a setup skill and complete operating protocol.
+- Install isolated, pinned release environments with persistent local project data, diagnostics, update selection and rollback.
+- Generate project-scoped MCP registration and refresh recognized previous registrations while preserving unrelated configuration.
+- Configure and migrate credentials through Windows Credential Manager, and associate newly recorded generations with their credential fingerprint for reconciliation.
+- Include local scripted installation and supervision verification with no model charges.
+
+The initial supported host is Windows x64 with Python 3.11. Verify new hosts, accounts and organization policies during onboarding.

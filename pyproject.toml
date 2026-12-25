@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worker-bridge"
+version = "1.0.0"
+description = "Local supervised coding workers for Codex"
+requires-python = ">=3.11,<3.12"
+dependencies = ["mcp==1.27.2"]
+
+[project.scripts]
+worker-bridge = "worker_bridge.cli:main"
+
+[tool.setuptools]
+packages = ["worker_bridge"]
+
+[tool.setuptools.package-data]
+worker_bridge = ["fixtures/*.py", "protocol.md"]
