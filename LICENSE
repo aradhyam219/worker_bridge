@@ -1,0 +1,32 @@
+Worker Bridge Source-Available License
+
+Copyright (c) 2026 Aradhya Majumder
+
+Subject to the conditions below, the copyright holder grants any recipient
+of the software and its accompanying documentation (the Software) a
+royalty-free permission to use, copy, modify, publish, distribute, sublicense,
+and sell copies of the Software.
+
+Conditions
+
+1. All copies or substantial portions of the Software must retain this
+   copyright notice and the complete terms of this license.
+
+2. This license grants no permission to Anthropic, PBC or any entity it
+   controls to use, copy, modify, distribute, sublicense, or otherwise exploit
+   the Software. Other recipients may not exercise the rights granted by this
+   license on behalf of those entities.
+
+3. Recipients may not use the Software or derivatives of the Software with
+   Anthropic's Claude models, including through third-party services, or
+   integrate the Software with Claude-powered coding agents. Recipients may
+   not sublicense the Software in a manner that permits either prohibited use.
+
+Disclaimer
+
+The Software is provided as-is, without express or implied warranties,
+including warranties of merchantability, fitness for a particular purpose,
+and noninfringement. To the maximum extent permitted by applicable law, the
+authors and copyright holders are not liable for claims, damages, or other
+liabilities arising from the Software, its use, or other dealings in it,
+whether in contract, tort, or otherwise.

@@ -2,6 +2,8 @@
 
 Codex supervises Windows OpenCode workers through project-scoped stdio MCP. Each worker runs in a separate worktree of an opted-in repository. Workers support read-only investigation, bounded edits, saved sessions, cancellation, and independent verification. The log-filter fixture and pinned public Click checkout remain available as test targets.
 
+Worker Bridge is source-available under the [Worker Bridge Source-Available License](LICENSE). The license grants broad permissions subject to restrictions on Anthropic and Claude use.
+
 ## Install or move to another computer
 
 Read the [complete setup and migration manual](docs/SETUP.md). The Worker Bridge plugin includes a `setup` skill that can guide an unfamiliar Codex through installation, diagnostics, credential configuration, activation, updates and recovery. The Python engine installs locally and uses a versioned environment and persistent data directory. The first portable release targets Windows x64 with Python 3.11.

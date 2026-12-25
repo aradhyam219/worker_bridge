@@ -45,7 +45,8 @@ async def verify(home):
     assert updated['mcp_servers']['openrouter_workers'] == entry and updated['unrelated']['value'] == 3
     async with connection(entry) as client:
         error, status = await call(client, 'project_status', 2)
-        assert not error and Path(status['repository']) == source and status['version'] == '1.0.0', status
+        installed_version = run(sys.executable, launcher, 'version').strip()
+        assert not error and Path(status['repository']) == source and status['version'] == installed_version, status
         error, state = await call(client, 'supervisor_start', 3)
         assert not error and state['destination'] == str(source), state
         error, closed = await call(client, 'supervisor_close', 4)

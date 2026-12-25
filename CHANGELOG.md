@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Publish the Worker Bridge Source-Available License with Anthropic and Claude use restrictions.
+
 ## 1.0.0 (initial portable release)
 
 - Package Worker Bridge as a Windows Python engine and a Codex plugin with a setup skill and complete operating protocol.
