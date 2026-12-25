@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Adopt the published MIT + NO CLAUDE License (MITNC-1.0), replacing the interim custom terms.
+
 ## 1.0.1
 
 - Publish the Worker Bridge Source-Available License with Anthropic and Claude use restrictions.

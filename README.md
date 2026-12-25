@@ -2,7 +2,7 @@
 
 Codex supervises Windows OpenCode workers through project-scoped stdio MCP. Each worker runs in a separate worktree of an opted-in repository. Workers support read-only investigation, bounded edits, saved sessions, cancellation, and independent verification. The log-filter fixture and pinned public Click checkout remain available as test targets.
 
-Worker Bridge is source-available under the [Worker Bridge Source-Available License](LICENSE). The license grants broad permissions subject to restrictions on Anthropic and Claude use.
+Worker Bridge is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
 
 ## Install or move to another computer
 
