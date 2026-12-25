@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.4
+
+- Prefer Muse Ember 1.1 through Meta for new worker assignments after the supervised comparison against DeepSeek Flash 1214.
+
 ## 1.0.3
 
 - Make the installed operating protocol available through MCP, allowing supervision when local shell access is unavailable.

@@ -4,7 +4,7 @@ Worker Bridge is my agent harness for using Codex as the supervisor of external 
 
 https://github.com/aradhyam219/worker_bridge
 
-Start by inspecting the current published releases and reading docs/SETUP.md in the release you select. The known verified release is v1.0.3. Use the latest suitable stable release, and adapt the procedure to the actual environment and current Codex capabilities. Preserve existing configurations and unrelated user files.
+Start by inspecting the current published releases and reading docs/SETUP.md in the release you select. Use the latest suitable stable release, and adapt the procedure to the actual environment and current Codex capabilities. Preserve existing configurations and unrelated user files.
 
 Please do the following end to end:
 
@@ -17,4 +17,4 @@ Please do the following end to end:
 
 I authorize you to perform the ordinary local installation, configuration, and verification steps yourself. I want to use Codex normally and have you handle the workers. Ask me only when you need interactive credential entry, a genuine permission or policy decision, or an important scope decision. Keep working through recoverable errors until the setup is complete. Report which checks passed and any remaining limitations honestly.
 
-Once connected, begin every user-facing message with the exact standalone first line Worker Bridge Active and follow the shipped supervision protocol. Use the current model options at project start and whenever I request them. For DeepSeek V4.1 Flash 1017, prefer the approved Pearl Research FP4 online route while available. Choose the reasoning level and worker count according to the task, and announce every launch, resume, completion, and termination. Monitor spending and inform me at each $5 milestone.
+Once connected, begin every user-facing message with the exact standalone first line Worker Bridge Active and follow the shipped supervision protocol. Use current model options at project start and whenever I request them. Follow my preferred worker model and provider route in the installed protocol. Choose the reasoning level and worker count according to the task, and announce every launch, resume, completion, and termination. Monitor spending and inform me at each $5 milestone.

@@ -21,7 +21,7 @@ If the Python launcher is installed, `py -3.11 --version` is also suitable. Inst
 Use the GitHub repository or release location supplied by the user. For this repository, pin the desired published release tag. For example:
 
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.3
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.4
 codex plugin add worker-bridge@worker-bridge
 ```
 
@@ -68,7 +68,7 @@ The command generates the local `[mcp_servers.openrouter_workers]` entry in the 
 
 From the actual coding chat, call `project_status` and verify that the repository path, scope and version correspond to the intended installation. Discover `worker_start_project`, `worker_wait_group`, `worker_result`, `worker_cancel`, `worker_costs` and the supervisor tools. A pilot-scope response only verifies a connection to the development fixture. A local command that launches a server only verifies that process, so always verify discovery in the actual client before declaring activation complete. The connected supervisor starts each public message with the exact line `Worker Bridge Active`.
 
-Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. DeepSeek V4.1 Flash 1017 uses Pearl Research FP4 by default while that approved route is available. Choose reasoning and allowances to fit the assignment. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
+Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. Prefer Muse Ember 1.1 through Meta's standard online route. If DeepSeek V4.1 Flash 1214 or 1017 is selected, prefer Pearl Research FP4. Choose reasoning and allowances to fit the assignment. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
 
 ## 5. Verify a first installation
 
