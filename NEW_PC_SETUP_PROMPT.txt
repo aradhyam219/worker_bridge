@@ -1,0 +1,20 @@
+I want you to install, configure, and verify Worker Bridge on this new PC and Codex account. Please take ownership of the entire setup and guide me through any steps that require my input.
+
+Worker Bridge is my agent harness for using Codex as the supervisor of external coding workers through OpenCode and OpenRouter. Its source, setup manual, operating protocol, and reusable Codex skills are all in my GitHub repository:
+
+https://github.com/aradhyam219/worker_bridge
+
+Start by inspecting the current published releases and reading docs/SETUP.md in the release you select. The known verified release is v1.0.3. Use the latest suitable stable release, and adapt the procedure to the actual environment and current Codex capabilities. Preserve existing configurations and unrelated user files.
+
+Please do the following end to end:
+
+1. Check the host operating system and prerequisites. Install or configure missing dependencies as permitted. Confirm any work-account or company restrictions on custom plugins, local MCP servers, and external inference before using company code.
+2. Install Worker Bridge from its GitHub-backed Codex marketplace. Follow the bundled setup skill and install the local Python engine, MCP integration, and pinned OpenCode dependencies. Use the supported local setup path if the marketplace is unavailable.
+3. Configure my OpenRouter credentials securely. Explain exactly how to create or obtain the key and enter it using the Windows Credential Manager or the installer's interactive hidden prompt. Never ask me to paste the key into chat or expose it in commands or logs. Validate it using the bridge's credential check. Ask me about the appropriate account or spending limit if necessary.
+4. Run the installed diagnostics and unpaid smoke test. Register a disposable Git repository, reload the client or open a new chat if needed, and verify that the actual Codex session discovers the Worker Bridge tools and returns the correct repository and installed version. Ask for separate approval before any paid test or external sharing that I have not already authorized.
+5. Read the full operating protocol through the installed worker_protocol MCP tool, or from worker_bridge/protocol.md. Read the installed worker-bridge supervision skill. Follow them throughout future projects, including independent verification, dynamic worker counts and reasoning allowances, skill inheritance, cost monitoring, lifecycle updates, supervisor worktrees, and the approval rules for Git promotion and push.
+6. Explain how to activate Worker Bridge in my future coding projects, how to update from GitHub, and how to recover or roll back if necessary. When a particular project is ready, use its own repository registration and confirm its authorization for the selected external provider.
+
+I authorize you to perform the ordinary local installation, configuration, and verification steps yourself. I want to use Codex normally and have you handle the workers. Ask me only when you need interactive credential entry, a genuine permission or policy decision, or an important scope decision. Keep working through recoverable errors until the setup is complete. Report which checks passed and any remaining limitations honestly.
+
+Once connected, begin every user-facing message with the exact standalone first line Worker Bridge Active and follow the shipped supervision protocol. Use the current model options at project start and whenever I request them. For DeepSeek V4.1 Flash 1017, prefer the approved Pearl Research FP4 online route while available. Choose the reasoning level and worker count according to the task, and announce every launch, resume, completion, and termination. Monitor spending and inform me at each $5 milestone.
