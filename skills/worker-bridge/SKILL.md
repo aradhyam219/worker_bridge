@@ -11,7 +11,7 @@ While Worker Bridge is connected in this chat or being used from it, begin every
 
 - Use `project_status` to verify the project connection. For missing installation, missing or stale registration, credential setup, or tool discovery failure, read the bundled [setup manual](../../docs/SETUP.md). Preserve existing registration and trust settings. Check tool discovery after the client loads the project configuration. Explain any required client reconnect once.
 - Registration enables local tools. Before dispatch, confirm that the relevant committed code and selected guidance may go to the chosen external provider and that paid use is authorized. Present current model and route options at project start and on request. Remember the user's approved selection within its scope.
-- Read [the bridge protocol](../../worker_bridge/protocol.md) before first dispatch or integration in a project. The installed launcher also exposes it via `protocol`. Recover owned work with `worker_list` and `supervisor_start`. Attach created worktrees through Codex when the attachment tool is available.
+- Before first dispatch or integration, call `worker_protocol` to read the installed operating protocol, or read [the bundled copy](../../worker_bridge/protocol.md). The installed launcher also exposes it via `protocol`. Recover owned work with `worker_list` and `supervisor_start`. Attach created worktrees through Codex when the attachment tool is available.
 
 ## Supervise
 

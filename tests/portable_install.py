@@ -47,9 +47,13 @@ async def verify(home):
         error, status = await call(client, 'project_status', 2)
         installed_version = run(sys.executable, launcher, 'version').strip()
         assert not error and Path(status['repository']) == source and status['version'] == installed_version, status
-        error, state = await call(client, 'supervisor_start', 3)
+        _, send, receive = client
+        await send('tools/call', {'name': 'worker_protocol', 'arguments': {}}, 3)
+        protocol = await receive(3)
+        assert not protocol.get('isError') and 'Worker Bridge operating protocol' in protocol['content'][0]['text']
+        error, state = await call(client, 'supervisor_start', 4)
         assert not error and state['destination'] == str(source), state
-        error, closed = await call(client, 'supervisor_close', 4)
+        error, closed = await call(client, 'supervisor_close', 5)
         assert not error and closed['closed'], closed
     print('Installed MCP registration, replacement, project identity, and supervisor lifecycle passed:', source)
 

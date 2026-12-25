@@ -18,14 +18,14 @@ If the Python launcher is installed, `py -3.11 --version` is also suitable. Inst
 
 ## 2. Install the plugin and engine
 
-Use the GitHub repository or release location supplied by the user. For a Git-backed marketplace, the commands have this form (replace `OWNER/REPOSITORY` and `RELEASE_TAG` with real values):
+Use the GitHub repository or release location supplied by the user. For this repository, pin the desired published release tag. For example:
 
 ```powershell
-codex plugin marketplace add OWNER/REPOSITORY --ref RELEASE_TAG
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.3
 codex plugin add worker-bridge@worker-bridge
 ```
 
-The second command can also be performed from the desktop Plugins page by selecting the Worker Bridge marketplace and installing Worker Bridge. Reopen the client or start a new session when required for plugin discovery. Invoke the packaged `setup` skill. It should read this manual and execute the following from the root of the installed plugin or a local checkout of the same release. You can run the same command yourself if the skill is unavailable:
+The second command can also be performed from the desktop Plugins page by selecting the Worker Bridge marketplace and installing Worker Bridge. Reopen the client or start a new session when required for plugin discovery. Invoke `$worker-bridge:setup` or ask Codex to set up Worker Bridge. It should read this manual and execute the following from the root of the installed plugin or a local checkout of the same release. You can run the same command yourself if the skill is unavailable:
 
 ```powershell
 python scripts/setup.py
@@ -68,7 +68,7 @@ The command generates the local `[mcp_servers.openrouter_workers]` entry in the 
 
 From the actual coding chat, call `project_status` and verify that the repository path, scope and version correspond to the intended installation. Discover `worker_start_project`, `worker_wait_group`, `worker_result`, `worker_cancel`, `worker_costs` and the supervisor tools. A pilot-scope response only verifies a connection to the development fixture. A local command that launches a server only verifies that process, so always verify discovery in the actual client before declaring activation complete. The connected supervisor starts each public message with the exact line `Worker Bridge Active`.
 
-Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. DeepSeek V4.1 Flash 1017 uses Pearl Research FP4 by default while that approved route is available. Choose reasoning and allowances to fit the assignment. Follow the complete operating protocol; the launcher can also display it with `python $bridge protocol`.
+Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. DeepSeek V4.1 Flash 1017 uses Pearl Research FP4 by default while that approved route is available. Choose reasoning and allowances to fit the assignment. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
 
 ## 5. Verify a first installation
 

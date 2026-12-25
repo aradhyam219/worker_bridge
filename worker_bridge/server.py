@@ -33,7 +33,7 @@ from pydantic import BaseModel
 
 app = FastMCP('OpenRouter workers', instructions=(
     'While Worker Bridge is connected or in use, begin every user-facing assistant message with the exact first line Worker Bridge Active. '
-    'Use project_status to discover the opted-in repository. Use worker_models to present model and route options. '
+    'Use project_status to discover the opted-in repository. Read worker_protocol before first delegation or integration. Use worker_models to present model and route options. '
     'Confirm the first model selection with the user. Decide each worker launch yourself within agreed limits. '
     'Use as many workers as distinct assignments justify. Reassess as findings arrive and redirect or cancel when useful. '
     'Watch worker spend during bounded waits. Notify near and at each $5 milestone. '
@@ -539,6 +539,12 @@ async def project_status() -> dict:
         release = 'source'
     return {'repository': str(PROJECT_ROOT) if PROJECT_ROOT else None, 'version': release,
             'worker_limit': None, 'provider': 'OpenRouter', 'scope': 'project' if PROJECT_ROOT else 'pilot'}
+
+
+@app.tool()
+async def worker_protocol() -> str:
+    """Read the installed supervision protocol, including worker lifecycle, cost tracking, and integration."""
+    return Path(__file__).with_name('protocol.md').read_text(encoding='utf-8')
 
 
 @app.tool()

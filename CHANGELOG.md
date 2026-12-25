@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Make the installed operating protocol available through MCP, allowing supervision when local shell access is unavailable.
+- Include concrete GitHub marketplace installation and skill invocation instructions.
+
 ## 1.0.2
 
 - Adopt the published MIT + NO CLAUDE License (MITNC-1.0), replacing the interim custom terms.
