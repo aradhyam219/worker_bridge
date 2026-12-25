@@ -1,0 +1,9 @@
+Check my Worker Bridge GitHub repository for updates:
+
+https://github.com/aradhyam219/worker_bridge
+
+Install the latest suitable stable release, preserve my OpenRouter credentials, worker evidence, worktrees, and existing configuration, refresh affected project registrations, and verify that everything works. Follow the current release's docs/SETUP.md update and rollback instructions and adapt them to the installed Codex client. Complete or safely stop any active worker operations before switching versions. Update both the Codex plugin (including its skills and supervision protocol) and the local Worker Bridge engine to the matching release. If the marketplace is pinned to an older Git tag, change it to the selected release tag through the supported marketplace procedure.
+
+Run the installed version, doctor, credential metadata check, and unpaid smoke test. Verify project_status and worker_protocol from a freshly loaded registered project chat. Resolve recoverable failures yourself, and roll back to the previous working installation if the update cannot be verified. Preserve existing trust and unrelated settings. Ask me only for interactive credentials, missing permissions, or a significant scope decision. Do not make paid test requests unless I authorize them.
+
+Report the previous and current versions, the verification outcomes, and any required client restart or remaining limitation. Continue following the Worker Bridge supervision protocol, including the exact Worker Bridge Active message prefix whenever connected or in use.
