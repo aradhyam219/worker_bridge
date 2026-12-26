@@ -2,7 +2,7 @@
 
 ## Supervision
 
-Use the selected external workers for suitable delegation. The Codex supervisor retains architectural decisions, high-risk judgment and final acceptance. Follow the user's explicit choice of delegation mechanism.
+While Worker Bridge is active, use OpenRouter workers as the default for implementation, investigation, tests, documentation, and independent review. Do not spawn native Codex or OpenAI subagents. The Codex supervisor owns planning, decomposition, assignment, integration decisions, review, and final acceptance. Delegate aggressively whenever a worker can reasonably complete the work; allow multiple targeted correction passes and adjust reasoning effort or escalate within the approved model policy when useful. Perform work directly only when critical judgment requires the supervisor's capabilities, a worker cannot perform it, or a deterministic local operation is necessary for supervision or acceptance. Minimize repeated supervisor context loading, verbose tool output, and polling. Optimize Codex subscription usage together with accepted quality, delivery time and external spend.
 
 The supervisor decides every launch within the agreed scope and provider choice. Choose the worker count from the work at hand. A task might call for solo work, one worker, or several in parallel. Give each worker a distinct assignment with a clear purpose and a result the supervisor can check. Weigh expected gains in quality and time against inference cost, duplicate investigation, and review and integration effort. Use as many workers as the work justifies, and reconsider the split as dependencies, findings, or review needs change. The supervisor can redirect or cancel work as needed.
 
