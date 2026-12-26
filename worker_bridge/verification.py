@@ -10,11 +10,12 @@ SUPERVISION_SECONDS = 60
 
 
 class Verification:
-    def __init__(self, cwd, commands, fingerprint, expected, directory, timeout, finished):
-        self.last_owner = time.monotonic()
+    def __init__(self, cwd, commands, fingerprint, expected, directory, timeout, finished,
+                 execute_command=verify_command):
+        self.lease_until = time.monotonic() + SUPERVISION_SECONDS
         self.reason = None
         self.result = {'status': 'running', 'passed': False, 'fingerprint': expected,
-                       'checks': [], 'timeout_seconds': timeout}
+                       'checks': [], 'timeout_seconds': timeout, 'started_at': time.time()}
         self.logs = directory / ('checks-' + uuid.uuid4().hex)
         self.logs.mkdir()
 
@@ -23,7 +24,7 @@ class Verification:
                 raise ValueError('Candidate changed before verification')
             for index, argv in enumerate(commands, 1):
                 log = self.logs / f'{index}.log'
-                result = await verify_command(cwd, argv, timeout=None, log=log)
+                result = await execute_command(cwd, argv, timeout=None, log=log)
                 result['log'] = result.pop('output')
                 self.result['checks'].append({'argv': argv, **result})
                 if fingerprint() != expected:
@@ -37,7 +38,7 @@ class Verification:
         try:
             async with asyncio.timeout(timeout):
                 while not pending.done():
-                    if time.monotonic() - self.last_owner > SUPERVISION_SECONDS:
+                    if time.monotonic() > self.lease_until:
                         self.reason = self.reason or 'Supervisor lease expired'
                         raise asyncio.CancelledError
                     await asyncio.wait({pending}, timeout=0.25)
@@ -54,8 +55,9 @@ class Verification:
             if not pending.done():
                 pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+            self.result['finished_at'] = time.time()
 
     def interrupt(self, reason):
         # Expire the lease rather than repeatedly injecting cancellation while the job is cleaning up.
         self.reason = self.reason or reason
-        self.last_owner = float('-inf')
+        self.lease_until = float('-inf')

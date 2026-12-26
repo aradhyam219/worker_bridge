@@ -11,7 +11,8 @@ def child_env():
     names = ('PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT',
              'USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
              'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'TEMP', 'TMP')
-    return {name: os.environ[name] for name in names if name in os.environ}
+    return {**{name: os.environ[name] for name in names if name in os.environ},
+            'PYTHONDONTWRITEBYTECODE': '1'}
 
 
 class OpenCode:

@@ -55,14 +55,19 @@ flowchart TD
 | Independent verification | Acceptance is bound to the exact candidate and passing checks. |
 | Cost visibility | Track spend by provider generation, including retries and rejected candidates. |
 | Context efficiency | Workers reuse relevant context, favor targeted file reads and avoid redundant commands. |
-| Skill guidance | Codex passes relevant portable instructions from its installed skills. |
+| Skill guidance | Codex passes relevant portable instructions from its installed skills, inline or as approved `skill_files`. |
 | Cancellation and recovery | Stop local worker processes, recover interrupted work and reconcile outstanding charges. |
+| Privacy modes | `standard` denies data collection; `strict_zdr` requires verified ZDR-only route eligibility. |
+| Isolated execution (opt-in) | Explicit Linux Docker workers run in independent clones, with no host mounts and no open network. |
+| Compact supervision | Group waits return compact actionable status by default; bounded review windows renew the group while you review. |
 
 ### Models and providers
 
 The current preferred worker is **Muse Ember 1.1 via Google Vertex** (`google-vertex/global`), selected after supervised coding trials. DeepSeek V4.1 Flash 1214 and 1017 through Pearl Research FP4 are also established options.
 
 You can request fresh model choices at any point. The supervisor considers quality, time to acceptance, reasoning effort, token prices and cache performance. Workers retain their selected model, route and reasoning effort across follow-ups.
+
+Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_collection: deny`. `strict_zdr` requires an account with ZDR only — including safety retention off and logging off — with the credential fingerprint locally bound and strict route eligibility verified; it never silently substitutes a non-strict route. The current Vertex Ember route has safety retention and is not strict.
 
 ## Getting started
 
@@ -97,15 +102,18 @@ One supervising chat owns a project's unfinished work. Workers begin from an exa
 
 - The supervisor can assign read-only investigations or bounded edits to repository-relative paths.
 - Verification commands are explicit argument arrays. Protected paths and unexpected changes are checked at acceptance.
-- Workers start with 20 cumulative inference requests and five minutes per prompt by default. The supervisor can extend these allowances across corrections.
+- Workers start with 20 cumulative inference requests and five minutes per prompt by default. Allowances are dynamic rather than fixed: the supervisor sets and extends request allowances per task and correction as the work justifies, with no fixed worker concurrency or dollar cap imposed by the bridge.
 - Request size and output limits derive from the chosen endpoint and can be adjusted between prompts.
 - The broker honors any OpenRouter key spending limit. The supervisor tracks costs and reports each $5 milestone.
+- `worker_wait_group` defaults to compact actionable status, waits up to 120 seconds, and returns full detail only when `detailed=true` is requested. `worker_review_window(seconds)` grants an explicit bounded review window (maximum 600 seconds), during which the group is renewed.
 
 The [complete operating protocol](worker_bridge/protocol.md) describes lifecycle notifications, review, integration, escalation and context efficiency. Installed clients can retrieve it through `worker_protocol`.
 
 ### Execution boundaries
 
-Workers execute permitted commands with the Windows user's authority. Git worktrees isolate edits, OpenCode tool rules govern permitted operations, and Windows Job Objects manage local process cleanup. Use trusted repositories, commands and providers. Upstream cancellation and billing depend on the provider route.
+By default, `worker_execution(mode, image)` is `native` for compatibility: workers execute permitted commands with the Windows user's authority, so native mode is trusted execution. Git worktrees isolate edits, OpenCode tool rules govern permitted operations, and Windows Job Objects manage local process cleanup. Use trusted repositories, commands and providers. Upstream cancellation and billing depend on the provider route.
+
+Isolated execution is explicit and opt-in, never the silent default: Linux Docker (AMD64) workers run from a prepared, pinned image in independent clones, with no host mounts, no network except a scoped stdio inference broker, and a nonroot user. Independent checks run in fresh isolated snapshots, the candidate is exported for supervisor review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated mode supports Linux-compatible commands only and does not support Git-sensitive verifier commands, tracked or modified protected config, symlinks or submodules, or new or changed executable modes. The launcher's `build-isolation` creates the image; it is opt-in per project and does not silently fall back to native execution.
 
 Credentials are stored in Windows Credential Manager. The local broker makes authenticated requests to OpenRouter.
 
@@ -135,7 +143,18 @@ Registration persists in the project's .codex/config.toml as openrouter_workers 
 
 The supervisor starts or recovers its integration worktree with supervisor_start, attaches worker worktrees to the chat, and discovers route options with worker_models. Supply repository-relative files or directories ending in a slash, such as src/package/. An empty edit scope is read-only. Verification commands are argument arrays, for example ["python", "-B", "-m", "unittest", "-v"]. Ensure dependencies are available and generated artifacts are kept outside the worker checkout or removed inside the check. Review modifications to verification code and configuration before execution.
 
+Skill guidance can be passed inline with `skill_guidance`, or explicitly with `skill_files`: absolute, approved `SKILL.md` paths whose hashes are frozen for the assignment.
+
 Results include effective settings, request bytes, output allowances, independent check evidence and usage by provider generation. The supervisor can adjust allowances with worker_extend.
+
+Usage reporting includes known token counts and flags missing counters rather than estimating them, safe structural HMAC prompt diagnostics, and lifecycle timestamps. For Codex's own usage, the launcher reads only local log metadata:
+
+```powershell
+python $bridge codex-usage THREAD_ID --turn-id TURN
+python $bridge codex-usage THREAD_ID --after-turn-id TURN --child-id CHILD
+```
+
+Those counts are reported separately from worker usage, and any overlap between them is unverified. A small paid native-versus-isolated trial passed on Vertex; broader comparative evidence remains pending.
 
 </details>
 

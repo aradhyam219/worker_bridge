@@ -92,6 +92,10 @@ def smoke():
 
 
 def main():
+    if sys.argv[1:2] == ['codex-usage']:
+        from worker_bridge.codex_telemetry import main as usage_main
+        sys.argv.pop(1)
+        return usage_main()
     if sys.argv[1:2] == ['promote']:
         from worker_bridge.integration import main as promote
         sys.argv.pop(1)
@@ -108,6 +112,7 @@ def main():
     credentials.add_argument('--allow-unresolved', action='store_true', help='Acknowledge that the old key may be needed to reconcile remaining charges')
     commands.add_parser('protocol')
     commands.add_parser('smoke')
+    commands.add_parser('build-isolation', help='Prepare the pinned Linux worker image locally')
     commands.add_parser('promote', help='Promote an explicitly approved local commit')
     args = parser.parse_args()
     try:
@@ -134,6 +139,10 @@ def main():
             from worker_bridge.server import lock_file
             with lock_file(HOME / 'setup.lock'):
                 smoke()
+        elif args.command == 'build-isolation':
+            from worker_bridge.isolation import build_image, resolve_image, DEFAULT_IMAGE
+            build_image()
+            print(resolve_image(DEFAULT_IMAGE))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Worker Bridge {args.command} failed ({type(error).__name__}): {error}\n')
     return 0

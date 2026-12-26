@@ -1,6 +1,7 @@
 """Local OpenRouter credential broker with bounded request counts and usage logging."""
 import argparse
 import hashlib
+import hmac
 from datetime import datetime, timezone
 import json
 import math
@@ -15,6 +16,9 @@ import urllib.parse
 import urllib.request
 
 from worker_bridge.provider import MODEL
+from worker_bridge.privacy import (assert_route_privacy, normalize_policy,
+                                   provider_policy, route_retention)
+from worker_bridge.telemetry import prompt_diagnostics
 from worker_bridge.windows import pilot_key
 
 
@@ -24,14 +28,18 @@ BUDGET_EXHAUSTED = 'Worker inference request limit reached'
 REQUEST_TOO_LARGE = 'Worker request exceeds its byte allowance'
 
 
-def model_settings(model, route, effort):
+def model_settings(model, route, effort, privacy=None):
     if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', model) or 'batch' in model.split('-'):
         raise ValueError('Expected a standard online OpenRouter model ID')
     if not re.fullmatch(r'[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?', route) or 'batch' in re.split(r'[-/]', route):
         raise ValueError('Expected a standard online OpenRouter provider route')
     if effort not in ('low', 'medium', 'high', 'max'):
         raise ValueError('Select low, medium, high or max reasoning')
-    return {'model': model, 'route': route, 'effort': effort}
+    provider_policy(route, privacy)
+    settings = {'model': model, 'route': route, 'effort': effort}
+    if privacy is not None:
+        settings['privacy'] = normalize_policy(privacy)
+    return settings
 
 
 def catalog(path):
@@ -39,7 +47,41 @@ def catalog(path):
         return json.load(response)['data']
 
 
+def route_privacy(model, rows, policy=None):
+    """Describe retention eligibility for model selection without sending prompts."""
+    try:
+        zdr_rows = catalog('/endpoints/zdr')
+        if not isinstance(zdr_rows, list):
+            raise ValueError('Unexpected ZDR catalog')
+    except (OSError, ValueError, KeyError):
+        zdr_rows = None
+    result = []
+    for row in rows:
+        route = row['tag']
+        retention = route_retention(model, route, zdr_rows) if zdr_rows is not None else {
+            'zdr_eligible': None, 'strict_zdr_eligible': None,
+        }
+        try:
+            assert_route_privacy(model, route, policy, zdr_rows)
+            eligible, reason = True, None
+        except ValueError as error:
+            eligible, reason = False, str(error)
+        result.append({**row, **retention, 'privacy_eligible': eligible, 'privacy_reason': reason})
+    return result
+
+
+def enforce_route_policy(model, route, privacy=None):
+    fields = provider_policy(route, privacy)
+    if fields.get('zdr'):
+        rows = catalog('/endpoints/zdr')
+        if not isinstance(rows, list):
+            raise ValueError('Could not verify strict ZDR route eligibility')
+        assert_route_privacy(model, route, privacy, rows)
+    return fields
+
+
 def endpoint_limits(settings):
+    enforce_route_policy(settings['model'], settings['route'], settings.get('privacy'))
     data = catalog(f"/models/{settings['model']}/endpoints")
     rows = [row for row in data['endpoints'] if row.get('tag') == settings['route']
             and row.get('service_tier') in (None, 'default')
@@ -137,10 +179,14 @@ def generation_costs(generations, fingerprint=None):
 
 class LiveGateway:
     def __init__(self, evidence: Path, model: str, route: str, effort: str, *,
-                 request_limit=REQUEST_LIMIT, request_counter=None, pilot_key_cap=None, limits=None):
+                 request_limit=REQUEST_LIMIT, request_counter=None, pilot_key_cap=None, limits=None,
+                 privacy=None):
+        pinned_provider = enforce_route_policy(model, route, privacy)
         if pilot_key_cap is not None and (not math.isfinite(pilot_key_cap) or pilot_key_cap <= 0):
             raise ValueError('The pilot key cap must be a positive USD amount')
         key = pilot_key()
+        if pinned_provider.get('zdr') and hashlib.sha256(key.encode()).hexdigest() != privacy['strict_key_fingerprint']:
+            raise ValueError('OpenRouter credential changed; reconfirm strict account ZDR-only settings')
         opener = urllib.request.build_opener(NoRedirect())
 
         def budget():
@@ -161,6 +207,8 @@ class LiveGateway:
         self.token = secrets.token_urlsafe(24)
         self.records = read_usage(evidence)
         self.key_fingerprint = hashlib.sha256(key.encode()).hexdigest()
+        diagnostic_key = hmac.digest(key.encode(), b'worker-bridge-prompt-diagnostics:' +
+                                     str(evidence.resolve()).encode(), 'sha256')
         if any(row.get('key_fingerprint') not in (None, self.key_fingerprint) and row['usage'].get('cost') is None
                for row in self.records.values()):
             raise ValueError('A previous credential has unresolved charges. Reconcile them before resuming this worker.')
@@ -173,7 +221,7 @@ class LiveGateway:
         self.limits = limits or {'request_bytes': 300_000, 'output_tokens': 8192, 'context': 1048576}
         parent = self
 
-        def record(generation, usage, provider, request_bytes, output_tokens):
+        def record(generation, usage, provider, request_bytes, output_tokens, diagnostics):
             if generation:
                 with parent.lock:
                     if parent.closed:
@@ -184,7 +232,9 @@ class LiveGateway:
                     row = existing or {'generation': generation, 'model': model, 'route': route,
                                        'effort': effort, 'time': datetime.now(timezone.utc).isoformat(),
                                        'request_bytes': request_bytes, 'max_output_tokens': output_tokens, 'usage': {},
-                                       'key_fingerprint': parent.key_fingerprint}
+                                       'key_fingerprint': parent.key_fingerprint,
+                                       'privacy': normalize_policy(privacy),
+                                       'prompt_diagnostics': diagnostics}
                     row['provider'] = provider or row.get('provider')
                     row['usage'].update(usage or {})
                     parent.records[generation] = row
@@ -240,6 +290,12 @@ class LiveGateway:
                 if body.pop('tool_choice', None) not in (None, 'auto', 'none'):
                     self.reply(400, {'error': {'message': 'Pilot requires automatic tool selection'}})
                     return
+                tools = body.get('tools')
+                if tools is not None and (not isinstance(tools, list) or
+                                          any(not isinstance(tool, dict) or tool.get('type') != 'function'
+                                              for tool in tools)):
+                    self.reply(400, {'error': {'message': 'Worker requests may use only function tools'}})
+                    return
                 with parent.lock:
                     if parent.closed:
                         self.reply(503, {'error': {'message': 'The local broker is shutting down'}})
@@ -259,11 +315,15 @@ class LiveGateway:
                 output_tokens = limits['output_tokens']
                 if type(requested_output) is int and requested_output > 0:
                     output_tokens = min(requested_output, output_tokens)
-                for field in ('models', 'plugins', 'transforms', 'route', 'provider', 'reasoning_effort',
+                for field in ('models', 'plugins', 'preset', 'web_search_options', 'transforms', 'route',
+                              'provider', 'reasoning_effort',
                               'max_completion_tokens', 'service_tier'):
                     body.pop(field, None)
-                body.update(provider={'only': [route], 'allow_fallbacks': False, 'require_parameters': True},
+                body.update(provider=pinned_provider,
                             reasoning={'effort': effort}, max_tokens=output_tokens, usage={'include': True})
+                with parent.lock:
+                    previous = next(reversed(parent.records.values()), {}).get('prompt_diagnostics')
+                diagnostics = prompt_diagnostics(body, diagnostic_key, previous)
                 try:
                     response = upstream(opener, key, '/chat/completions', body)
                 except urllib.error.HTTPError as error:
@@ -289,13 +349,14 @@ class LiveGateway:
                                 serving_provider = packet.get('provider') or serving_provider
                                 usage = packet.get('usage')
                                 if response_id != generation or usage:
-                                    record(response_id, usage, serving_provider, length, output_tokens)
+                                    record(response_id, usage, serving_provider, length, output_tokens, diagnostics)
                                 generation = response_id
                             self.wfile.write(line)
                             self.wfile.flush()
                     else:
                         packet = json.load(response)
-                        record(packet.get('id'), packet.get('usage'), packet.get('provider'), length, output_tokens)
+                        record(packet.get('id'), packet.get('usage'), packet.get('provider'), length, output_tokens,
+                               diagnostics)
                         self.wfile.write(json.dumps(packet).encode())
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)

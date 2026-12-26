@@ -3,6 +3,11 @@
 ## Unreleased
 
 - Add a living [experimentation and technical debt backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md), including the v1.0.5 optimization baseline and open engineering questions.
+- Add compact actionable group waits, bounded review leases, and lifecycle timestamps.
+- Add frozen portable skill-file snapshots, prompt diagnostics, worker token accounting and local Codex usage reporting.
+- Enforce deny-data-collection routing and configurable strict ZDR policy.
+- Add opt-in Linux Docker execution with independent Git clones, a scoped stream relay, isolated verification and controlled environment release.
+- Prevent or remove recognized generated Python test artifacts while preserving candidate scope validation.
 
 ## 1.0.5
 

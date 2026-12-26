@@ -18,7 +18,11 @@ from worker_bridge.fixture import (CLICK_CHECK, CLICK_EDIT, CLICK_TEST, check_cl
                                    checkout, checkout_click, git, verify)
 from worker_bridge.fixture_script import scripted_answer
 from worker_bridge.live_gateway import (BUDGET_EXHAUSTED, LiveGateway, call_limits, catalog,
-                                        endpoint_limits, generation_costs, model_settings, read_usage, write_usage)
+                                        endpoint_limits, generation_costs, model_settings, read_usage, write_usage,
+                                        route_privacy)
+from worker_bridge.privacy import load_project_policy, save_project_policy, merge_policy, normalize_policy
+from worker_bridge.skills import resolve_skill_guidance
+from worker_bridge.telemetry import token_accounting, combine_token_accounting
 from worker_bridge import integration, project as git_project
 from worker_bridge.provider import MODEL, ScriptedProvider, config
 from worker_bridge.verification import SUPERVISION_SECONDS, Verification
@@ -41,10 +45,10 @@ app = FastMCP('OpenRouter workers', instructions=(
     'Flag unusual spend and unresolved charges. '
     'Report the worker total separately. Attach worker worktrees when available. '
     'Start supervisor_start before delegating edits. Review and independently verify candidates before accepting them. '
-    'Use worker_wait_group to supervise workers and verification together. '
+    'Use worker_wait_group to wait for actionable events and verification together; use worker_review_window before extended local review. '
     'Set and adjust request, time, input byte and output token allowances yourself based on task needs, progress and spend. '
     'Use worker_extend as needed without asking the user to tune allowances. '
-    'Pass relevant portable instructions from applicable Codex skills as named skill_guidance on each dispatch. '
+    'Pass explicitly selected portable SKILL.md files via skill_files or adapted rules via skill_guidance. '
     'Verify the staged integration independently and commit it in the supervisor worktree. '
     'Promote an exact local commit only after user approval. Remote push requires separate user instructions. '
     'Before launch or resume, tell the user the worker name, model, provider route, effort and assignment. '
@@ -58,6 +62,9 @@ reconciliation_tasks = {}
 reconciliation_attempts = {}
 RECONCILIATION_INTERVAL = 10
 RECONCILIATION_BATCH_SIZE = 8
+WAIT_SECONDS = 120
+REVIEW_SECONDS = 600
+group_observations = {}
 
 
 class SkillGuidance(BaseModel):
@@ -89,7 +96,27 @@ def supervisor(ctx):
     meta = ctx.request_context.meta
     fields = (meta.model_extra or {}) if meta else {}
     thread = fields.get('threadId')
-    return thread if isinstance(thread, str) and thread else None
+    owner = thread if isinstance(thread, str) and thread else None
+    if owner and project.owner == owner:
+        renew_supervision(owner)
+    return owner
+
+
+def renew_supervision(owner, seconds=SUPERVISION_SECONDS):
+    """Renew only live, unexpired work belonging to this supervisor."""
+    now = time.monotonic()
+    until = now + seconds
+    for run in active.values():
+        if run.state.get('supervisor') != owner:
+            continue
+        if run.running and run.state.get('reason') is None and run.lease_until >= now:
+            run.lease_until = max(run.lease_until, until)
+        job = run.verification_job
+        if job and run.verifying and job.reason is None and job.lease_until >= now:
+            job.lease_until = max(job.lease_until, until)
+    job = integration_check
+    if project.owner == owner and job and not job.task.done() and job.reason is None and job.lease_until >= now:
+        job.lease_until = max(job.lease_until, until)
 
 
 class Project:
@@ -141,7 +168,7 @@ class Run:
         self.task = None
         self.worker = None
         self.gateway = None
-        self.last_owner = time.monotonic()
+        self.lease_until = time.monotonic() + SUPERVISION_SECONDS
         self.worker_id = worker_id
         self.verification_job = None
         self.fixture_verifying = False
@@ -162,6 +189,14 @@ class Run:
     @property
     def project_run(self):
         return self.state.get('target') == 'project'
+
+    @property
+    def isolated(self):
+        return self.state.get('execution') == 'isolated'
+
+    def isolated_workspace(self):
+        from worker_bridge.isolation import IsolatedWorkspace
+        return IsolatedWorkspace(self.directory, self.state['image'])
 
     def save(self):
         temporary = self.directory / 'status.tmp'
@@ -208,6 +243,8 @@ class Run:
         finally:
             self.deadline = None
             self.worker = None
+            self.state['finished_at'] = time.time()
+            self.state['attempts'][-1].update(finished_at=self.state['finished_at'], status=self.state['status'])
             self.save()
 
     async def prompt(self, instruction):
@@ -273,7 +310,18 @@ class Run:
                 await self.supervise(profile, instruction, 'pilot/' + MODEL)
 
     async def supervise(self, profile, instruction, expected):
-        async with OpenCode(profile, self.cwd, self.update) as worker:
+        if self.isolated:
+            workspace = self.isolated_workspace()
+            if not self.state.get('isolation_initialized'):
+                await workspace.initialize(self.cwd)
+                self.state['isolation_initialized'] = True
+                self.save()
+            self.state['export_pending'] = True
+            self.save()
+            session = workspace.agent(profile, self.gateway.url, self.gateway.token, self.update)
+        else:
+            session = OpenCode(profile, self.cwd, self.update)
+        async with session as worker:
             self.worker = worker
             options = await asyncio.wait_for(worker.open(self.state.get('session')), 20)
             model = next(entry['currentValue'] for entry in options['configOptions'] if entry['id'] == 'model')
@@ -284,7 +332,7 @@ class Run:
             pending = asyncio.create_task(worker.prompt(instruction))
             try:
                 while not pending.done():
-                    if time.monotonic() - self.last_owner > SUPERVISION_SECONDS:
+                    if time.monotonic() > self.lease_until:
                         self.state['reason'] = self.state.get('reason') or 'Supervisor lease expired'
                         raise asyncio.CancelledError
                     await asyncio.wait({pending}, timeout=0.5)
@@ -305,15 +353,33 @@ class Run:
             else:
                 status = 'failed'
             self.state['usage'].append(result.get('usage'))
-            self.state.update(status=status, progress=None, reason=None if status == 'ready_for_review' else final)
+        if self.isolated:
+            await self.export_isolated()
+        self.state.update(status=status, progress=None, reason=None if status == 'ready_for_review' else final)
+
+    async def export_isolated(self):
+        if not self.state.get('export_pending'):
+            return
+        from worker_bridge.isolation import sync_mirror
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(dir=self.directory) as temporary:
+            snapshot = Path(temporary) / 'candidate'
+            modes = await self.isolated_workspace().export(snapshot)
+            sync_mirror(snapshot, self.cwd, modes)
+        self.state['export_pending'] = False
+        self.state.pop('export_error', None)
+        self.save()
 
     def launch(self, instruction, owner):
         if self.running or self.verifying:
             raise ValueError('Wait for this worker or its verification to finish')
         project.acquire(owner)
-        self.last_owner = time.monotonic()
+        self.lease_until = time.monotonic() + SUPERVISION_SECONDS
         self.prompt_started = asyncio.get_running_loop().time()
         try:
+            self.state['dispatched_at'] = time.time()
+            self.state.setdefault('attempts', []).append({'dispatched_at': self.state['dispatched_at']})
+            self.state.pop('finished_at', None)
             self.state.update(status='running', summary='', verification=None, reason=None, attention=None,
                               progress=None, worker_test=None, request_exhausted=False,
                               request_size_error=None, provider_error=None)
@@ -325,6 +391,8 @@ class Run:
             raise
 
     def candidate(self):
+        if self.isolated and self.state.get('export_pending'):
+            raise ValueError('Recover and export the isolated candidate before review')
         base = self.state['base']
         if self.project_run:
             return git_project.candidate(self.cwd, base, self.state['edit_paths'],
@@ -380,7 +448,7 @@ def get(worker_id, owner):
     return active[worker_id]
 
 
-def worker_accounting(run):
+def worker_accounting(run, include_tokens=True):
     ledger = run.directory / 'usage.json'
     if run.gateway is not None:
         with run.gateway.lock:
@@ -395,12 +463,15 @@ def worker_accounting(run):
     cost = sum((Decimal(str(value)) for value in charges.values() if value is not None), Decimal(0))
     no_id = max(0, requested - len(charges))
     missing_cost = sum(value is None for value in charges.values())
-    return {'requests': requested, 'generations_with_usage': with_usage,
+    result = {'requests': requested, 'generations_with_usage': with_usage,
             'requests_without_usage': max(0, requested - with_usage),
             'requests_without_generation_id': no_id, 'unresolved_charges': no_id + missing_cost,
             'reported_cost_usd': float(cost),
             'missing_cost': missing_cost,
             'ledger': str(ledger) if charges else None}
+    if include_tokens:
+        result['tokens'] = token_accounting(rows, requested)
+    return result
 
 
 def reconcile_worker_costs(owner, runs):
@@ -460,6 +531,10 @@ def public(run):
     result = {'worker_id': run.worker_id, **{key: value for key, value in run.state.items()
                                             if key not in ('session', 'supervisor', 'assignment')}}
     if run.project_run:
+        if 'privacy' in result.get('settings', {}):
+            result['settings'] = {**result['settings'], 'privacy': {
+                key: value for key, value in result['settings']['privacy'].items()
+                if key != 'strict_key_fingerprint'}}
         result['accounting'] = worker_accounting(run)
         if run.verification_job and run.verifying:
             job = run.verification_job
@@ -516,13 +591,18 @@ async def worker_costs(ctx: Context, worker_ids: list[str] | None = None) -> dic
         runs = selected_runs(owner, worker_ids)
         workers = []
         for run in runs:
+            settings = run.state['settings']
+            if 'privacy' in settings:
+                settings = {**settings, 'privacy': {key: value for key, value in settings['privacy'].items()
+                                                     if key != 'strict_key_fingerprint'}}
             workers.append({'worker_id': run.worker_id, 'status': run.state['status'],
-                            'settings': run.state['settings'], **worker_accounting(run)})
+                            'settings': settings, **worker_accounting(run)})
         fields = ('requests', 'generations_with_usage', 'requests_without_usage',
                   'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
         total = {field: sum(row[field] for row in workers) for field in fields}
         cost = sum((Decimal(str(row['reported_cost_usd'])) for row in workers), Decimal(0))
         total['reported_cost_usd'] = float(cost)
+        total['tokens'] = combine_token_accounting(row['tokens'] for row in workers)
         unsettled = [run for run, row in zip(runs, workers) if row['missing_cost'] and not run.running]
         if unsettled:
             reconcile_worker_costs(owner, unsettled)
@@ -538,7 +618,8 @@ async def project_status() -> dict:
     except PackageNotFoundError:
         release = 'source'
     return {'repository': str(PROJECT_ROOT) if PROJECT_ROOT else None, 'version': release,
-            'worker_limit': None, 'provider': 'OpenRouter', 'scope': 'project' if PROJECT_ROOT else 'pilot'}
+            'worker_limit': None, 'provider': 'OpenRouter', 'scope': 'project' if PROJECT_ROOT else 'pilot',
+            'execution': load_execution_policy()['mode'] if PROJECT_ROOT else 'native'}
 
 
 @app.tool()
@@ -548,18 +629,79 @@ async def worker_protocol() -> str:
 
 
 @app.tool()
+async def worker_execution(ctx: Context, mode: str | None = None, image: str | None = None) -> dict:
+    """Inspect or configure project execution. Use isolated for untrusted code; changes require user authorization."""
+    owner = supervisor(ctx)
+    if PROJECT_ROOT is None or not owner:
+        raise ValueError('Register a project first')
+    with project.claim(owner):
+        if mode is None:
+            if image is not None:
+                raise ValueError('Select the execution mode when changing the image')
+            return load_execution_policy()
+        if mode not in ('native', 'isolated'):
+            raise ValueError('Select native or isolated execution')
+        claim_project_work(owner)
+        if any(run.running or run.verifying for run in selected_runs(owner, None)):
+            raise ValueError('Finish or cancel active work before changing execution')
+        if integration_check and not integration_check.task.done():
+            raise ValueError('Finish the integration verification first')
+        current = load_execution_policy()
+        if mode == 'isolated':
+            from worker_bridge.isolation import resolve_image
+            image = await asyncio.to_thread(resolve_image, image or current['image'])
+        elif image is not None:
+            raise ValueError('An image is only available for isolated execution')
+        policy = {'mode': mode, 'image': image or current['image']}
+        integration.save(RUNS / 'execution.json', policy)
+        return policy
+
+
+def load_execution_policy():
+    return integration.load(RUNS / 'execution.json') or {
+        'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5'}
+
+
+@app.tool()
+async def worker_privacy(ctx: Context, policy: dict | None = None) -> dict:
+    """Read or set the project routing policy. Changes require prior user authorization."""
+    owner = supervisor(ctx)
+    if PROJECT_ROOT is None or not owner:
+        raise ValueError('Register a project first')
+    file = RUNS / 'privacy.json'
+    with project.claim(owner):
+        if policy is None:
+            result = load_project_policy(file)
+        else:
+            claim_project_work(owner)
+            if any(run.running or run.verifying for run in selected_runs(owner, None)):
+                raise ValueError('Finish or cancel active work before changing the privacy policy')
+            if integration_check and not integration_check.task.done():
+                raise ValueError('Finish the integration verification first')
+            if 'strict_key_fingerprint' in policy:
+                raise ValueError('Credential fingerprints are assigned by the bridge')
+            if policy.get('strict_account_confirmed'):
+                from worker_bridge.windows import pilot_key
+                policy = {**policy, 'strict_key_fingerprint': hashlib.sha256(pilot_key().encode()).hexdigest()}
+            result = save_project_policy(file, policy)
+        return {key: value for key, value in result.items() if key != 'strict_key_fingerprint'}
+
+
+@app.tool()
 async def worker_models(query: str = '', model: str = '') -> dict:
     """List current text tool-calling models, or get a model's standard online routes and prices."""
     if model:
         model_settings(model, 'meta', 'high')
         try:
             rows = (await asyncio.to_thread(catalog, f'/models/{model}/endpoints'))['endpoints']
+            rows = await asyncio.to_thread(route_privacy, model, rows, load_project_policy(RUNS / 'privacy.json'))
         except (OSError, ValueError) as error:
             raise ValueError(f'Could not load OpenRouter routes for {model}') from error
         return {'model': model, 'rates': 'USD per token', 'endpoints': [
             {key: row.get(key) for key in ('tag', 'provider_name', 'context_length', 'max_prompt_tokens',
                                           'max_completion_tokens', 'pricing',
-                                          'latency_last_30m', 'throughput_last_30m', 'supported_parameters')}
+                                          'latency_last_30m', 'throughput_last_30m', 'supported_parameters',
+                                          'zdr_eligible', 'strict_zdr_eligible', 'privacy_eligible', 'privacy_reason')}
             for row in rows if row.get('service_tier') in (None, 'default')
             and 'tools' in row.get('supported_parameters', [])
             and 'batch' not in (row.get('tag') or '').casefold()]}
@@ -580,7 +722,9 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                                base: str | None = None, effort: str = 'high', request_limit: int = 20,
                                timeout_seconds: int = 300, request_bytes: int | None = None,
                                output_tokens: int | None = None,
-                               skill_guidance: list[SkillGuidance] | None = None) -> dict:
+                               skill_guidance: list[SkillGuidance] | None = None,
+                               skill_files: list[str] | None = None, privacy: dict | None = None,
+                               execution: str | None = None) -> dict:
     """Delegate in the opted-in repo. Include relevant portable instructions from named Codex skills; empty edit scope is read-only."""
     if PROJECT_ROOT is None:
         raise ValueError('Register the MCP server for a repository first')
@@ -593,12 +737,7 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
     commands = git_project.check_commands(checks or [])
     if paths and not commands:
         raise ValueError('Editing assignments require independent verification commands')
-    skills = {}
-    for skill in skill_guidance or []:
-        name, rules = skill.name.strip(), skill.instructions.strip()
-        if not name or len(name.splitlines()) != 1 or not rules or name in skills:
-            raise ValueError('Provide a unique one-line name and nonempty instructions for each worker skill')
-        skills[name] = rules
+    skills, manifest = resolve_skill_guidance(skill_guidance, skill_files, PROJECT_ROOT)
     guidance = '\n\n'.join(f'## {name}\n\n{rules}' for name, rules in skills.items())
     instruction = (
         'Read the applicable AGENTS.md and assignment constraints in this isolated checkout. '
@@ -607,7 +746,8 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
         f'Edit paths (empty means read-only): {json.dumps(paths)}\n'
         f'Checks: {json.dumps([git_project.command_text(argv) for argv in commands]) if paths else "supervisor only"}\n'
         + assignment)
-    settings = model_settings(model, route, effort)
+    effective = merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy)
+    settings = model_settings(model, route, effort, privacy=effective)
     try:
         endpoint = await asyncio.to_thread(endpoint_limits, settings)
     except OSError as error:
@@ -616,6 +756,20 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
     instruction = project_prompt(instruction, guidance, limits['request_bytes'])
     with project.claim(owner):
         claim_project_work(owner)
+        if effective != merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy):
+            raise ValueError('Project privacy policy changed during dispatch; retry with the current policy')
+        execution_policy = load_execution_policy()
+        selected_execution = execution or execution_policy['mode']
+        if selected_execution not in ('native', 'isolated'):
+            raise ValueError('Select native or isolated execution')
+        if execution_policy['mode'] == 'isolated' and selected_execution != 'isolated':
+            raise ValueError('This project requires isolated execution')
+        if effective['mode'] == 'strict_zdr' and selected_execution != 'isolated':
+            raise ValueError('Strict privacy assignments require isolated execution')
+        image = None
+        if selected_execution == 'isolated':
+            from worker_bridge.isolation import resolve_image
+            image = await asyncio.to_thread(resolve_image, execution_policy['image'])
         workspace = integration.load(RUNS / 'supervisor.json')
         if workspace and not workspace.get('closed'):
             integration.recover(RUNS / 'supervisor.json', workspace)
@@ -631,17 +785,19 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
         worker_id = uuid.uuid4().hex
         directory = RUNS / worker_id
         directory.mkdir()
-        pinned, checkout_path = git_project.checkout_project(PROJECT_ROOT, worker_id, base)
+        pinned, checkout_path = git_project.checkout_project(PROJECT_ROOT, worker_id, base,
+                                                             isolated=selected_execution == 'isolated')
         if skills:
             (directory / 'worker-guidance.md').write_text(guidance, encoding='utf-8')
         run = Run(worker_id, directory, {'target': 'project', 'base': pinned, 'checkout': str(checkout_path),
                   'edit_paths': paths, 'checks': commands, 'settings': settings, 'backend': 'live',
-                  'skills': list(skills),
+                  'skills': list(skills), 'skill_manifest': manifest,
                   'endpoint_limits': endpoint, 'limits': limits,
                   'limit_overrides': {'request_bytes': request_bytes, 'output_tokens': output_tokens},
                   'workspace': workspace['branch'] if workspace and not workspace.get('closed') else None,
                   'request_limit': request_limit, 'usage': [], 'supervisor': owner,
-                  'assignment': assignment, 'timeout_seconds': timeout_seconds})
+                  'assignment': assignment, 'timeout_seconds': timeout_seconds,
+                  'execution': selected_execution, 'image': image})
         active[worker_id] = run
         run.launch(instruction, owner)
         return public(run)
@@ -695,14 +851,25 @@ async def worker_message(worker_id: str, instruction: str, ctx: Context) -> dict
             raise ValueError('A saved session and bounded instruction are required')
         if run.state['status'] == 'accepted':
             raise ValueError('The candidate has already been accepted')
+        if run.state.get('environment_released'):
+            raise ValueError('The isolated environment was released; start a new worker')
         if run.project_run:
             claim_project_work(owner)
+            if load_execution_policy()['mode'] == 'isolated' and not run.isolated:
+                raise ValueError('The project now requires isolation; start a new isolated worker')
+            saved = normalize_policy(run.state['settings'].get('privacy'))
+            if merge_policy(load_project_policy(RUNS / 'privacy.json'), saved) != saved:
+                raise ValueError('The saved worker no longer satisfies the project privacy policy')
+            if run.isolated and run.state.get('export_pending'):
+                await run.export_isolated()
             scope = 'Keep the same edit scope and verification commands.'
         else:
             command = CLICK_TEST if run.click_trial else 'python -B -m unittest -v'
             scope = f'Keep the same file scope and run {command}.'
         prompt = scope + '\n' + instruction
         if run.project_run:
+            # Replay the frozen guidance for corrections until a compaction-aware
+            # experiment establishes that the runtime retains it reliably.
             guidance = (run.directory / 'worker-guidance.md').read_text(encoding='utf-8') if run.state.get('skills') else ''
             prompt = project_prompt(prompt, guidance, instruction_limit)
         run.launch(prompt, owner)
@@ -758,7 +925,7 @@ def interrupt(run, reason):
     if run.running:
         if run.state['reason'] is None:
             run.state['reason'] = reason
-            run.last_owner = float('-inf')
+            run.lease_until = float('-inf')
             if run.deadline is not None:
                 run.task.cancel()
     if run.verifying:
@@ -766,44 +933,135 @@ def interrupt(run, reason):
 
 
 @app.tool()
-async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None, seconds: int = 10) -> dict:
-    """Wait for meaningful progress across this chat's workers and verification jobs; return project spend."""
+async def worker_review_window(ctx: Context, seconds: int = 180) -> dict:
+    """Grant a bounded group supervision lease while reviewing a candidate."""
+    owner = supervisor(ctx)
+    if not owner or not 1 <= seconds <= REVIEW_SECONDS:
+        raise ValueError(f'Choose a review window from 1 to {REVIEW_SECONDS} seconds')
+    with project.claim(owner):
+        renew_supervision(owner, seconds)
+        return {'seconds': seconds, 'running': sum(r.running for r in active.values()
+                                                   if r.state.get('supervisor') == owner)}
+
+
+def compact_worker(run, accounting):
+    verification = run.verification_job.result if run.verification_job else run.state.get('verification')
+    result = {'worker_id': run.worker_id, 'status': run.state['status']}
+    for field in ('reason', 'attention'):
+        if run.state.get(field):
+            result[field] = run.state[field]
+    if verification:
+        result['verification'] = {'status': verification.get('status'), 'passed': verification.get('passed')}
+    if accounting:
+        result['accounting'] = {key: accounting[key] for key in (
+            'requests', 'reported_cost_usd', 'missing_cost', 'unresolved_charges',
+            'requests_without_generation_id')}
+        limit = run.state.get('request_limit')
+        if limit:
+            result['requests_remaining'] = max(0, limit - accounting['requests'])
+            result['allowance_near'] = result['requests_remaining'] <= min(10, max(1, limit // 5))
+    return result
+
+
+@app.tool()
+async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
+                            seconds: int = WAIT_SECONDS, detailed: bool = False) -> dict:
+    """Wait for status, attention, verification or cost milestones, up to 120 seconds. Detailed state is optional."""
     owner = supervisor(ctx)
     with project.claim(owner):
-        # Renew the whole chat, even when focusing on selected worker results.
         runs = selected_runs(owner, None)
         selected = runs if worker_ids is None else selected_runs(owner, worker_ids)
-        job = integration_check if integration_check and not integration_check.task.done() else None
-        now = time.monotonic()
-        for run in runs:
-            if run.running and run.state['reason'] is None:
-                run.last_owner = now
-            if run.verification_job and run.verifying and run.verification_job.reason is None:
-                run.verification_job.last_owner = now
-        if job and job.reason is None:
-            job.last_owner = now
-
-        def progress():
-            return [(run.state['status'], run.state['progress'], run.state['attention'],
-                     (run.verification_job.result['status'], len(run.verification_job.result['checks']))
-                     if run.verification_job else None)
-                    for run in selected] + ([len(job.result['checks']), job.result['status']] if job else [])
-
-        initial = progress()
-        pending = any(run.running or run.verifying for run in selected) or job
-        try:
-            until = now + min(max(seconds, 0), 20)
-            while pending and progress() == initial and time.monotonic() < until:
-                await asyncio.sleep(min(0.25, max(0, until - time.monotonic())))
-        except asyncio.CancelledError:
+        job = None
+        completed_accounts = {}
+        # Observe the entire team for costs and attention, even when inspecting selected workers.
+        def snapshot():
+            nonlocal job
+            job = integration_check if integration_check and getattr(integration_check, 'owner', None) == owner else None
+            # New launches can arrive while the same owner is waiting.
+            known = {run.worker_id for run in runs}
+            runs.extend(run for run in active.values() if run.state.get('supervisor') == owner
+                        and run.worker_id not in known)
+            accounts = {}
             for run in runs:
+                if not run.project_run:
+                    continue
+                ledger = run.directory / 'usage.json'
+                stamp = ledger.stat().st_mtime_ns if ledger.is_file() else None
+                previous = completed_accounts.get(run.worker_id)
+                if not run.running and previous is not None and previous[0] == stamp:
+                    account = previous[1]
+                else:
+                    account = worker_accounting(run, include_tokens=False)
+                    if not run.running:
+                        completed_accounts[run.worker_id] = (stamp, account)
+                    else:
+                        completed_accounts.pop(run.worker_id, None)
+                accounts[run.worker_id] = account
+            rows = [compact_worker(run, accounts.get(run.worker_id)) for run in runs]
+            cost = sum((Decimal(str(row['reported_cost_usd'])) for row in accounts.values()), Decimal(0))
+            milestone = spending_milestone(cost)
+            states = {row['worker_id']: (row['status'], row.get('attention'), row.get('reason'),
+                       (row.get('verification') or {}).get('status'),
+                       row.get('allowance_near', False))
+                      for row in rows}
+            signal = (states, job.result['status'] if job else None,
+                      milestone['reached_through_usd'], milestone['approaching_next'])
+            return rows, accounts, signal, cost, milestone
+
+        initial = group_observations.get(owner)
+        until = time.monotonic() + min(max(seconds, 0), WAIT_SECONDS)
+        try:
+            renew_supervision(owner)
+            while True:
+                rows, accounts, signal, cost, milestone = snapshot()
+                unsettled = [run for run in runs if run.project_run and not run.running
+                             and accounts[run.worker_id]['missing_cost']]
+                if unsettled:
+                    reconcile_worker_costs(owner, unsettled)
+                pending = any(run.running or run.verifying for run in runs) or (job and not job.task.done())
+                if initial is None:
+                    # A first wait may start after completion; report it immediately.
+                    selected_now = {run.worker_id for run in selected}
+                    relevant = rows if worker_ids is None else [row for row in rows
+                                                                if row['worker_id'] in selected_now]
+                    if (not pending or milestone['reached_through_usd'] or milestone['approaching_next']
+                            or any(row['status'] != 'running' or row.get('attention')
+                                   or row.get('allowance_near') for row in relevant)):
+                        break
+                    initial = signal
+                if not pending or signal != initial or time.monotonic() >= until:
+                    break
+                renew_supervision(owner)
+                await asyncio.sleep(min(0.5, max(0, until - time.monotonic())))
+        except asyncio.CancelledError:
+            for run in list(active.values()):
+                if run.state.get('supervisor') != owner:
+                    continue
                 interrupt(run, 'Supervisor group wait interrupted')
-            if job:
-                job.interrupt('Supervisor group wait interrupted')
+            live_job = integration_check
+            if live_job and getattr(live_job, 'owner', None) == owner and not live_job.task.done():
+                live_job.interrupt('Supervisor group wait interrupted')
             raise
-        costs = await worker_costs(ctx) if PROJECT_ROOT is not None else None
-        return {'workers': [public(run) for run in selected], 'costs': costs,
-                'integration_verification': job.result if job else None}
+        group_observations[owner] = signal
+        unsettled = [run for run in runs if run.project_run and not run.running
+                     and accounts[run.worker_id]['missing_cost']]
+        if unsettled:
+            reconcile_worker_costs(owner, unsettled)
+        selected_ids = {run.worker_id for run in (runs if worker_ids is None else selected)}
+        changed = [row for row in rows if initial is None or
+                   signal[0].get(row['worker_id']) != initial[0].get(row['worker_id'])]
+        fields = ('requests', 'generations_with_usage', 'requests_without_usage',
+                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
+        costs = {'total': {'reported_cost_usd': float(cost),
+                           **{field: sum(a[field] for a in accounts.values()) for field in fields},
+                           'tokens': combine_token_accounting(worker_accounting(run)['tokens']
+                                                              for run in runs if run.project_run)},
+                 'milestone': milestone} if PROJECT_ROOT is not None else None
+        return {'workers': [public(run) for run in (runs if worker_ids is None else selected)] if detailed else
+                           [row for row in rows if row['worker_id'] in selected_ids],
+                'events': changed, 'costs': costs,
+                'integration_verification': (job.result if detailed else
+                    {key: job.result.get(key) for key in ('status', 'passed', 'reason')}) if job else None}
 
 
 @app.tool()
@@ -812,8 +1070,7 @@ async def worker_wait(worker_id: str, ctx: Context, seconds: int = 10) -> dict:
     owner = supervisor(ctx)
     with project.claim(owner):
         run = get(worker_id, owner)
-        if run.state['reason'] is None:
-            run.last_owner = time.monotonic()
+        renew_supervision(owner)
         if run.running:
             try:
                 await asyncio.wait({run.task}, timeout=min(max(seconds, 0), 20))
@@ -839,11 +1096,35 @@ async def worker_cancel(worker_id: str, ctx: Context) -> dict:
             # A task cancelled before its first instruction never enters execute().
             if run.state['status'] == 'running':
                 run.state['status'] = 'cancelled'
+                run.state['finished_at'] = time.time()
+                run.state['attempts'][-1].update(finished_at=run.state['finished_at'], status='cancelled')
                 run.save()
         elif run.project_run and run.state['status'] in ('ready_for_review', 'needs_attention'):
             run.state.update(status='cancelled', reason='Supervisor closed the candidate', progress=None)
             run.save()
+        if run.isolated and run.state.get('export_pending'):
+            try:
+                await run.export_isolated()
+            except (OSError, ValueError, TimeoutError) as error:
+                run.state['export_error'] = str(error)[:600]
+                run.save()
         return public(run)
+
+
+@app.tool()
+async def worker_release_environment(worker_id: str, ctx: Context) -> dict:
+    """Release an accepted or cancelled isolated workspace after preserving its candidate."""
+    owner = supervisor(ctx)
+    with project.claim(owner):
+        run = get(worker_id, owner)
+        if not run.isolated or run.running or run.verifying or run.state['status'] not in ('accepted', 'cancelled'):
+            raise ValueError('Close or accept the isolated worker before releasing its environment')
+        if run.state.get('export_pending'):
+            await run.export_isolated()
+        await run.isolated_workspace().close()
+        run.state['environment_released'] = True
+        run.save()
+        return {'worker_id': worker_id, 'environment_released': True}
 
 
 def start_verification(run, owner, timeout_seconds):
@@ -861,8 +1142,16 @@ def start_verification(run, owner, timeout_seconds):
             finally:
                 project.release()
 
+        kwargs = {}
+        if run.isolated:
+            workspace = run.isolated_workspace()
+            async def isolated_check(cwd, argv, timeout=None, log=None):
+                return await workspace.verify(cwd, argv, timeout_seconds, log)
+            kwargs['execute_command'] = isolated_check
+        elif load_execution_policy()['mode'] == 'isolated':
+            raise ValueError('This project requires isolated execution; use a new isolated worker')
         run.verification_job = Verification(run.cwd, run.state['checks'], lambda: run.candidate()[1],
-                                            digest, run.directory, timeout_seconds, finished)
+                                            digest, run.directory, timeout_seconds, finished, **kwargs)
         run.state['verification'] = {**run.verification_job.result, 'sha256': digest}
         run.save()
     except BaseException:
@@ -879,6 +1168,8 @@ async def worker_verify_start(worker_id: str, ctx: Context, timeout_seconds: int
         run = get(worker_id, owner)
         if not run.project_run:
             raise ValueError('Asynchronous verification requires a registered project worker')
+        if run.isolated and run.state.get('export_pending'):
+            await run.export_isolated()
         start_verification(run, owner, timeout_seconds)
         return public(run)
 
@@ -891,8 +1182,7 @@ async def worker_verify_wait(worker_id: str, ctx: Context, seconds: int = 10) ->
         run = get(worker_id, owner)
         job = run.verification_job
         if job and not job.task.done():
-            if job.reason is None:
-                job.last_owner = time.monotonic()
+            renew_supervision(owner)
             try:
                 await asyncio.wait({job.task}, timeout=min(max(seconds, 0), 20))
             except asyncio.CancelledError:
@@ -909,6 +1199,8 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
         run = get(worker_id, owner)
         if run.running or run.verifying:
             raise ValueError('Wait for the worker or its verification to finish')
+        if run.isolated and run.state.get('export_pending'):
+            await run.export_isolated()
         patch, digest = run.candidate()
         if run.state['verification'] and run.state['verification']['sha256'] != digest:
             run.state['verification'] = None
@@ -920,7 +1212,7 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
             job = run.verification_job
             try:
                 while not job.task.done():
-                    job.last_owner = time.monotonic()
+                    renew_supervision(owner)
                     await asyncio.wait({job.task}, timeout=10)
             except asyncio.CancelledError:
                 job.interrupt('Supervisor verification request interrupted')
@@ -954,6 +1246,8 @@ async def worker_accept(worker_id: str, sha256: str, ctx: Context) -> dict:
     with project.claim(owner):
         run = get(worker_id, owner)
         verification = run.state['verification'] or {}
+        if run.project_run and load_execution_policy()['mode'] == 'isolated' and not run.isolated:
+            raise ValueError('This project requires an isolated worker')
         reviewable = run.state['status'] == 'ready_for_review' or (run.project_run and
                      run.state['status'] == 'needs_attention' and run.state['reason'] == BUDGET_EXHAUSTED)
         if (not reviewable or run.running or run.verifying
@@ -961,6 +1255,7 @@ async def worker_accept(worker_id: str, sha256: str, ctx: Context) -> dict:
                 or run.candidate()[1] != sha256):
             raise ValueError('Candidate is stale, incomplete, or lacks passing verification')
         run.state['status'] = 'accepted'
+        run.state['accepted_at'] = time.time()
         run.save()
         return public(run)
 
@@ -1001,6 +1296,8 @@ async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, 
         file, state = supervisor_state(owner)
         run = get(worker_id, owner)
         evidence = run.state.get('verification') or {}
+        if load_execution_policy()['mode'] == 'isolated' and not run.isolated:
+            raise ValueError('This project requires an isolated worker')
         if (not run.project_run or run.state.get('workspace') not in (None, state['branch'])
                 or run.state['status'] != 'accepted' or run.running or run.verifying
                 or not evidence.get('passed') or evidence.get('sha256') != sha256):
@@ -1038,9 +1335,18 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                 finally:
                     project.release()
 
+            kwargs = {}
+            if pending.get('execution') == 'isolated' or load_execution_policy()['mode'] == 'isolated':
+                from worker_bridge.isolation import IsolatedWorkspace, resolve_image
+                image = pending.get('image') or await asyncio.to_thread(resolve_image, load_execution_policy()['image'])
+                workspace = IsolatedWorkspace(RUNS / pending['worker_id'], image)
+                async def isolated_check(cwd, argv, timeout=None, log=None):
+                    return await workspace.verify(cwd, argv, timeout_seconds, log)
+                kwargs['execute_command'] = isolated_check
             integration_check = Verification(Path(state['checkout']), pending['commands'],
                                              lambda: integration.fingerprint(state)[0],
-                                             digest, RUNS, timeout_seconds, finished)
+                                             digest, RUNS, timeout_seconds, finished, **kwargs)
+            integration_check.owner = owner
         except BaseException:
             project.release()
             raise
@@ -1098,6 +1404,15 @@ async def supervisor_close(ctx: Context, retain_unpromoted: bool = False) -> dic
         integration.require_clean(Path(state['checkout']))
         if state['integrated'] and state.get('promoted') != state['head'] and not retain_unpromoted:
             raise ValueError('Use retain_unpromoted to release the project while keeping its unpromoted branch')
+        # Accepted/cancelled guest sessions can no longer supply useful work.
+        # Preserve their reviewed host candidates and release disposable volumes.
+        for run in selected_runs(owner, None):
+            if run.isolated and not run.state.get('environment_released') and run.state['status'] in ('accepted', 'cancelled'):
+                if run.state.get('export_pending'):
+                    await run.export_isolated()
+                await run.isolated_workspace().close()
+                run.state['environment_released'] = True
+                run.save()
         state['closed'] = True
         integration.save(file, state)
         return state

@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -10,6 +11,10 @@ from worker_bridge.fixture import git
 
 WORKTREES = Path.home() / '.codex' / 'worktrees'
 PROTECTED = ('.git', '.codex', '.agents', '.aws')
+PYTEST_CACHE_FILES = {
+    '.gitignore', 'CACHEDIR.TAG', 'README.md', 'v/cache/lastfailed',
+    'v/cache/nodeids', 'v/cache/stepwise',
+}
 
 
 def identify(path):
@@ -58,25 +63,94 @@ def require_commit(root, base):
         raise ValueError('Use a commit ID, rather than a tag or other Git object')
 
 
-def checkout_project(root, worker_id, base=None):
+def checkout_project(root, worker_id, base=None, *, isolated=False):
     base = git(root, 'rev-parse', 'HEAD^{commit}') if base is None else base
     require_commit(root, base)
     destination = WORKTREES / f'worker-{worker_id}' / root.name
     destination.parent.mkdir(parents=True)
-    git(root, 'worktree', 'add', '--detach', str(destination), base)
+    if isolated:
+        # The inspection clone is host-owned, and uses the same line endings as
+        # the Linux guest without changing the user's repository configuration.
+        git(root, 'clone', '--no-local', '--no-checkout', '--no-tags', str(root), str(destination))
+        git(destination, 'config', 'core.autocrlf', 'false')
+        git(destination, 'config', 'core.eol', 'lf')
+        git(destination, 'remote', 'remove', 'origin')
+        git(destination, 'checkout', '--detach', base)
+    else:
+        git(root, 'worktree', 'add', '--detach', str(destination), base)
     return base, destination
+
+
+def status_records(cwd):
+    return git(cwd, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all',
+               '--ignored', '--ignore-submodules=none', raw=True).decode('utf-8').split('\0')
+
+
+def regular_workspace_file(root, relative):
+    """Require a plain file and reject symlink/junction ancestors before cleanup."""
+    path = root
+    relative_path = PurePosixPath(relative)
+    parts = relative_path.parts
+    if (not parts or relative_path.is_absolute() or '\\' in relative or ':' in relative
+            or any(part in ('..', '.') or part.casefold() in PROTECTED for part in parts)):
+        return None
+    try:
+        for part in parts:
+            path = path / part
+            info = path.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+                return None
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not path.resolve(strict=True).is_relative_to(root)):
+            return None
+    except OSError:
+        return None
+    return path
+
+
+def disposable_artifact(root, name):
+    parts = PurePosixPath(name).parts
+    if len(parts) > 1 and parts[-2] == '__pycache__':
+        match = re.fullmatch(r'(.+)\.cpython-\d+(?:\.opt-[12])?\.pyc', parts[-1])
+        if match:
+            source = PurePosixPath(*parts[:-2], match.group(1) + '.py').as_posix()
+            return regular_workspace_file(root, source) is not None
+    if '.pytest_cache' in parts:
+        cache_index = parts.index('.pytest_cache')
+        return PurePosixPath(*parts[cache_index + 1:]).as_posix() in PYTEST_CACHE_FILES
+    return False
+
+
+def cleanup_generated_artifacts(cwd, records=None):
+    """Remove only known, untracked Python artifacts from the disposable checkout.
+
+    Return remaining Git status records; unknown ignored files, links and tracked
+    modifications remain visible to the caller's scope checks.
+    """
+    root = cwd.resolve(strict=True)
+    records = status_records(cwd) if records is None else records
+    remaining = []
+    for record in records:
+        if record[:2] in ('??', '!!'):
+            name = record[3:]
+            if disposable_artifact(root, name):
+                path = regular_workspace_file(root, name)
+                if path is not None:
+                    path.unlink()
+                    continue
+        remaining.append(record)
+    return remaining
 
 
 def candidate(cwd, base, paths, commands, index):
     if git(cwd, 'rev-parse', 'HEAD') != base:
         raise ValueError('Worker base revision changed')
-    status = git(cwd, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignored',
-                 '--ignore-submodules=none',
-                 raw=True).decode('utf-8')
+    status = cleanup_generated_artifacts(cwd)
     changed = set()
     files = {path.casefold() for path in paths if not path.endswith('/')}
     directories = tuple(path.casefold() for path in paths if path.endswith('/'))
-    for record in status.split('\0'):
+    for record in status:
         if not record:
             continue
         name = record[3:]

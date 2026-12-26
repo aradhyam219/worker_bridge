@@ -60,7 +60,7 @@ def setup(home, legacy=None):
         data.mkdir(parents=True, exist_ok=True)
         version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
         sources = [ROOT / 'pyproject.toml', ROOT / 'requirements-windows.txt', *sorted((ROOT / 'worker_bridge').rglob('*.py')),
-                   ROOT / 'worker_bridge/protocol.md']
+                   ROOT / 'worker_bridge/protocol.md', ROOT / 'worker_bridge/isolation_assets/Dockerfile']
         digest = hashlib.sha256()
         for file in sources:
             digest.update(str(file.relative_to(ROOT)).encode() + b'\0' + file.read_bytes())

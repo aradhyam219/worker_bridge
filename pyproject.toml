@@ -17,4 +17,4 @@ worker-bridge = "worker_bridge.cli:main"
 packages = ["worker_bridge"]
 
 [tool.setuptools.package-data]
-worker_bridge = ["fixtures/*.py", "protocol.md"]
+worker_bridge = ["fixtures/*.py", "isolation_assets/*", "protocol.md"]

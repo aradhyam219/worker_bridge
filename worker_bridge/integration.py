@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from contextlib import ExitStack
@@ -84,8 +85,10 @@ def stage(file, state, run, patch, digest, expected_head, commands):
     require_clean(cwd)
     path = run.directory / (digest + '.patch')
     path.write_bytes(patch)
-    pending = {'worker_id': run.worker_id, 'sha256': digest, 'base': expected_head,
+    pending = {'worker_id': run.worker_id, 'sha256': digest, 'base': expected_head, 'staged_at': time.time(),
                'commands': commands, 'verification': None, 'status': 'applying'}
+    if run.state.get('execution') == 'isolated':
+        pending.update(execution='isolated', image=run.state['image'])
     state['pending'] = pending
     save(file, state)
     try:
@@ -120,9 +123,8 @@ def fingerprint(state):
     base = head(state)
     if base != pending['base']:
         raise ValueError('The supervisor HEAD changed during integration')
-    status = git(cwd, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
-                 raw=True).decode('utf-8').split('\0')
-    if any(row and (row[:2] == '??' or row[1] != ' ') for row in status):
+    status = project.cleanup_generated_artifacts(cwd)
+    if any(row and (row[:2] in ('??', '!!') or row[1] != ' ') for row in status):
         raise ValueError('Stage the reviewed integration and clear untracked or unstaged changes')
     tree = git(cwd, 'write-tree')
     if tree == git(cwd, 'rev-parse', f'{base}^{{tree}}'):
@@ -171,6 +173,7 @@ def commit(file, state, sha256, subject, body):
     cwd = Path(state['checkout'])
     revision = git(cwd, 'commit-tree', tree, '-p', pending['base'], '-m', subject.strip(), '-m', body.strip())
     pending['commit'] = revision
+    pending['committed_at'] = time.time()
     save(file, state)
     git(cwd, 'update-ref', state['branch'], revision, pending['base'])
     recover(file, state)

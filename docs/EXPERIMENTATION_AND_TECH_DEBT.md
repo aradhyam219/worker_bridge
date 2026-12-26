@@ -47,9 +47,46 @@ caps are proposed.
 
 ## Technical debt and issues for discussion
 
-The following items came up in the external review of v1.0.5. They remain open
-for architectural discussion and validation. This list does not authorize
-implementation, installation or changes to provider settings.
+### Implementation evidence
+
+The new execution path passed synthetic real-OpenCode checks for isolation, relay,
+candidate export, independent verification and cancellation, plus the normal MCP
+start, correction, acceptance, integration, commit and release path. A small paid
+Muse Ember 1.1 High / Vertex trial used identical log-filter fixtures. Native
+execution took 14.67 seconds through worker and independent verification, costing
+$0.001687; isolated execution took 13.76 seconds and $0.001184. Both passed. This is
+one pair of runs in an already running Docker engine; model variability dominates
+the observed difference. Repeated cold/warm startup, resource usage and larger
+repository benchmarks remain pending.
+
+Compact waits, review leases, scoped skill files, privacy routing, known artifact
+handling and token diagnostics have been implemented. Codex parent/child telemetry
+overlap remains unverified. Broader real-project comparisons, compaction
+experiments, additional isolated environment types, Git-sensitive isolated
+verifiers and support for currently rejected repository layouts remain open.
+General-purpose agent runtime abstraction remains deferred.
+
+### Checkpoint before release
+
+The independent Ember review identified five issues to address before promoting
+the new isolated backend beyond experimentation:
+
+1. A rejected guest export can prevent releasing its environment or closing
+   supervisor ownership. Provide explicit discard/recovery with evidence.
+2. A transient export failure can lose the completed prompt's reviewable status.
+   Preserve the completion outcome and require a successful export before acceptance.
+3. Introduce task-sized container CPU, memory and temporary filesystem bounds.
+4. Bound directory count, depth and path length; move heavy archive and mirror
+   operations off the supervision event loop.
+5. Pass the effective broker request-byte allowance to the isolated relay and
+   bound concurrent relay work.
+
+These are review findings, not all reproduced failures. The existing synthetic
+native and isolated suites and small live route comparison passed. Keep the
+installed v1.0.5 release active until the applicable hardening tests pass.
+
+The following items came up in the external review of v1.0.5. The following table preserves the v1.0.5 review baseline. The implementation
+evidence above records progress; remaining limitations stay in the backlog.
 
 | Area | Current limitation | Candidate direction |
 | --- | --- | --- |

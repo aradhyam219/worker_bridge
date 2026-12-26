@@ -66,9 +66,13 @@ python $bridge register 'C:/path/to/real/repository'
 
 The command generates the local `[mcp_servers.openrouter_workers]` entry in the project's `.codex/config.toml`. Keep machine-specific registration out of shared Git history. Existing other settings are preserved. If a recognized old registration differs, inspect it, ensure the project is idle, and run `python $bridge register 'C:/path/to/real/repository' --replace` to refresh it. For arbitrary custom entries, review and repair the configuration manually instead. Trust the project through Codex with user authorization; once loaded, open a new chat or restart the desktop client if necessary.
 
-From the actual coding chat, call `project_status` and verify that the repository path, scope and version correspond to the intended installation. Discover `worker_start_project`, `worker_wait_group`, `worker_result`, `worker_cancel`, `worker_costs` and the supervisor tools. A pilot-scope response only verifies a connection to the development fixture. A local command that launches a server only verifies that process, so always verify discovery in the actual client before declaring activation complete. The connected supervisor starts each public message with the exact line `Worker Bridge Active`.
+From the actual coding chat, call `project_status` and verify that the repository path, scope and version correspond to the intended installation. Discover `worker_start_project`, `worker_wait_group`, `worker_result`, `worker_cancel`, `worker_costs`, `worker_privacy`, `worker_execution`, `worker_review_window`, `worker_release_environment` and the supervisor tools. A pilot-scope response only verifies a connection to the development fixture. A local command that launches a server only verifies that process, so always verify discovery in the actual client before declaring activation complete. The connected supervisor starts each public message with the exact line `Worker Bridge Active`.
 
-Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. Prefer Muse Ember 1.1 through Google Vertex (`google-vertex/global`), standard online. If DeepSeek V4.1 Flash 1214 or 1017 is selected, prefer Pearl Research FP4. Choose reasoning and allowances to fit the assignment. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
+Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. Prefer Muse Ember 1.1 through Google Vertex (`google-vertex/global`), standard online. If DeepSeek V4.1 Flash 1214 or 1017 is selected, prefer Pearl Research FP4. Choose reasoning and allowances to fit the assignment — allowances are dynamic, set and extended per task by the supervisor, with no fixed worker concurrency or dollar cap imposed by the bridge. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
+
+Set privacy explicitly with `worker_privacy(policy)` before paid work. `standard` sends `data_collection: deny`. `strict_zdr` is stricter: it requires an account with ZDR only, including safety retention off and logging off, binds the credential by a fingerprint stored locally, and verifies strict route eligibility before use. Do not treat a route as strict unless that eligibility is verified. In particular, the current Vertex Ember route has safety retention and is not strict, so it must not be selected as a `strict_zdr` route.
+
+Choose execution explicitly with `worker_execution(mode, image)`. The default, `native`, is the compatibility path and is trusted execution on the Windows host. `isolated` is opt-in per project: Linux Docker on AMD64 from a prepared, pinned image created with the launcher's `build-isolation` command. There is no silent fallback from isolated to native if the image or preparation is unavailable. Isolated workers use independent clones, no host mounts, no network except a scoped stdio inference broker, and a nonroot user; independent checks run in fresh isolated snapshots, candidates are exported for review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated limitations: Linux-compatible commands only; no Git-sensitive verifier commands; tracked or modified protected config, symlinks/submodules, and new or changed executable modes are unsupported. Confirm a task fits those limits before choosing isolated mode.
 
 ## 5. Verify a first installation
 
@@ -80,7 +84,18 @@ Run `python $bridge smoke` to exercise the installed OpenCode runtime with a det
 4. Verify the exact final candidate, accept it, integrate it and verify the combined worktree. Record a local supervisor commit.
 5. Confirm cancellation and process cleanup on a disposable task, and review cost records. Report the results, including any checks that remain unverified.
 
-The routine development suite is unpaid. Paid inference needs authorized provider selection and sharing scope. A successful connection or doctor check alone does not establish the paid worker workflow.
+The routine development suite is unpaid. Paid inference needs authorized provider selection and sharing scope. A successful connection or doctor check alone does not establish the paid worker workflow. A small paid native-versus-isolated test passed, but broader project, resource and privacy comparisons are still pending.
+
+While supervising, `worker_wait_group` returns compact actionable status by default (waits up to 120 seconds; use `detailed=true` on demand for full detail), and `worker_review_window(seconds)` grants a bounded explicit review window of up to 600 seconds, renewing the group during the wait. Skill guidance may be passed inline with `skill_guidance`, or as `skill_files` using absolute, approved `SKILL.md` paths with frozen hashes.
+
+Worker usage records known token counts and identifies missing counters instead of inventing them, together with safe structural HMAC prompt diagnostics and lifecycle timestamps. To read Codex's own usage from local logs only, use the launcher:
+
+```powershell
+python $bridge codex-usage THREAD_ID --turn-id TURN
+python $bridge codex-usage THREAD_ID --after-turn-id TURN --child-id CHILD
+```
+
+This reports local-log metadata only. Keep its counts separate from OpenRouter worker usage; overlap between the two is unverified.
 
 ## 6. Update and roll back
 
@@ -111,5 +126,8 @@ To adopt the original source installation on the same PC, stop the old bridge ch
 | Verification fails or candidate changes | Review the diff and verification logs, correct the candidate, rerun independent verification. |
 | User Stop or provider cancellation lag | Verify worker state and local process cleanup. Check OpenRouter charges again after they settle. |
 | Stale version after update | Refresh the registration and reopen the chat. Verify engine version and plugin release. |
+| Strict ZDR route rejected or unavailable | Confirm the account is ZDR only (safety retention and logging off) and that strict route eligibility is verified. The Vertex Ember route has safety retention and is not strict; choose an eligible route or use `standard`. |
+| Isolated worker cannot start or falls back unexpectedly | Isolated mode is explicit with a prepared pinned image and never silently falls back to native. Build the image with the launcher's `build-isolation`, confirm Docker/Linux AMD64 availability, or deliberately choose `native` (trusted execution). |
+| Isolated command unsupported | Use a Linux-compatible command. Isolated mode does not support Git-sensitive verifier commands, tracked or modified protected config, symlinks/submodules, or new executable modes. |
 
-For more diagnosis, use the actual command failure and local logs. Preserve private code and credentials when sharing support information. Runtime records and user data stay local. The workers execute permitted commands with the Windows user's authority; use trusted repositories and commands. The bridge currently has no separate OS network sandbox or worker browser. The supervisor should retrieve current public documentation as necessary.
+For more diagnosis, use the actual command failure and local logs. Preserve private code and credentials when sharing support information. Runtime records and user data stay local. In the default `native` mode, workers execute permitted commands with the Windows user's authority; use trusted repositories and commands. Explicit `isolated` mode instead runs Linux Docker workers in independent clones with no host mounts and no network except the scoped stdio inference broker, subject to the isolated limitations above. The supervisor should retrieve current public documentation as necessary.
