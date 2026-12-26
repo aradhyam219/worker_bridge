@@ -69,21 +69,51 @@ General-purpose agent runtime abstraction remains deferred.
 ### Checkpoint before release
 
 The independent Ember review identified five issues to address before promoting
-the new isolated backend beyond experimentation:
+the new isolated backend beyond experimentation. All five are now marked
+**implemented and verified in the release candidate**:
 
 1. A rejected guest export can prevent releasing its environment or closing
    supervisor ownership. Provide explicit discard/recovery with evidence.
+   _Implemented:_ explicit
+   `discard_unexported` + `discard_reason` on `worker_release_environment` for
+   failed/cancelled workers and an explicit `supervisor_close` discard option;
+   unexported candidates are never silently discarded.
 2. A transient export failure can lose the completed prompt's reviewable status.
    Preserve the completion outcome and require a successful export before acceptance.
+   _Implemented:_ the prompt outcome is
+   preserved while `export_pending`, acceptance is blocked until export
+   succeeds, and export can be retried.
 3. Introduce task-sized container CPU, memory and temporary filesystem bounds.
+   _Implemented:_ normalized
+   `isolated_resources` (`cpu` 0.05–16, default 2; `memory_mb` 128–16384,
+   default 2048; `tmpfs_mb` 16–4096, default 512) on `worker_execution` and
+   `worker_start_project`. These are sandbox bounds, not a worker-count,
+   concurrency or spend cap.
 4. Bound directory count, depth and path length; move heavy archive and mirror
    operations off the supervision event loop.
+   _Implemented:_ archive depth/path/count
+   are bounded and archive/mirror work runs asynchronously.
 5. Pass the effective broker request-byte allowance to the isolated relay and
    bound concurrent relay work.
+   _Implemented:_ relay request bytes and
+   concurrency are bounded.
 
-These are review findings, not all reproduced failures. The existing synthetic
-native and isolated suites and small live route comparison passed. Keep the
-installed v1.0.5 release active until the applicable hardening tests pass.
+The final release candidate passed 63 discovered unit tests (one conditional
+filesystem skip), seven privacy and skill tests, native MCP project and recovery
+checks, Docker backend and isolated MCP lifecycle checks, and a disposable
+installation/registration. A second paid Ember 1.1 High / Vertex fixture pair
+passed independent verification: native 18.22 seconds (These were review findings, not all reproduced failures. The existing synthetic
+native and isolated suites and small live route comparison recorded above are
+prior evidence only. Keep the installed v1.0.5 release active until the final
+combined verification of the hardening changes passes; broader benchmark and
+containment limitations below remain outstanding..001848), isolated
+15.77 seconds (These were review findings, not all reproduced failures. The existing synthetic
+native and isolated suites and small live route comparison recorded above are
+prior evidence only. Keep the installed v1.0.5 release active until the final
+combined verification of the hardening changes passes; broader benchmark and
+containment limitations below remain outstanding..001351). Both workers were accepted and closed. These are small,
+warm-engine smoke tests; broader cost, resource and containment comparisons below
+remain outstanding.
 
 The following items came up in the external review of v1.0.5. The following table preserves the v1.0.5 review baseline. The implementation
 evidence above records progress; remaining limitations stay in the backlog.

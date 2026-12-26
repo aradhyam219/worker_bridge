@@ -58,7 +58,7 @@ flowchart TD
 | Skill guidance | Codex passes relevant portable instructions from its installed skills, inline or as approved `skill_files`. |
 | Cancellation and recovery | Stop local worker processes, recover interrupted work and reconcile outstanding charges. |
 | Privacy modes | `standard` denies data collection; `strict_zdr` requires verified ZDR-only route eligibility. |
-| Isolated execution (opt-in) | Explicit Linux Docker workers run in independent clones, with no host mounts and no open network. |
+| Isolated execution (opt-in) | Explicit Linux Docker workers run in independent clones, with no host mounts and no open network; per-sandbox CPU, memory and tmpfs bounds are set with normalized `isolated_resources` (these are sandbox limits, not a worker-count cap). |
 | Compact supervision | Group waits return compact actionable status by default; bounded review windows renew the group while you review. |
 
 ### Models and providers
@@ -76,7 +76,7 @@ Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_c
 ### 1. Install
 
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.5
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.6
 codex plugin add worker-bridge@worker-bridge
 ```
 
@@ -114,6 +114,8 @@ The [complete operating protocol](worker_bridge/protocol.md) describes lifecycle
 By default, `worker_execution(mode, image)` is `native` for compatibility: workers execute permitted commands with the Windows user's authority, so native mode is trusted execution. Git worktrees isolate edits, OpenCode tool rules govern permitted operations, and Windows Job Objects manage local process cleanup. Use trusted repositories, commands and providers. Upstream cancellation and billing depend on the provider route.
 
 Isolated execution is explicit and opt-in, never the silent default: Linux Docker (AMD64) workers run from a prepared, pinned image in independent clones, with no host mounts, no network except a scoped stdio inference broker, and a nonroot user. Independent checks run in fresh isolated snapshots, the candidate is exported for supervisor review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated mode supports Linux-compatible commands only and does not support Git-sensitive verifier commands, tracked or modified protected config, symlinks or submodules, or new or changed executable modes. The launcher's `build-isolation` creates the image; it is opt-in per project and does not silently fall back to native execution.
+
+For isolated work, `worker_execution` and `worker_start_project` accept normalized `isolated_resources`: `cpu` 0.05–16 (default 2), `memory_mb` 128–16384 (default 2048), and `tmpfs_mb` 16–4096 (default 512). These bound each sandbox's resources; they are distinct from worker count and add no fixed worker concurrency or spend cap. Candidate archives are bounded by depth, path and count, relay request bytes and concurrency are bounded, and heavy archive/mirror work runs asynchronously off the supervision event loop. If export is pending (`export_pending`), the prompt outcome is preserved, acceptance is blocked until export succeeds, and export can be retried. Releasing a failed/cancelled worker with an unexported candidate requires explicit `discard_unexported` plus `discard_reason` (and an explicit discard option on `supervisor_close`); an unexported candidate is never silently discarded.
 
 Credentials are stored in Windows Credential Manager. The local broker makes authenticated requests to OpenRouter.
 

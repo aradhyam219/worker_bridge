@@ -21,7 +21,7 @@ If the Python launcher is installed, `py -3.11 --version` is also suitable. Inst
 Use the GitHub repository or release location supplied by the user. For this repository, pin the desired published release tag. For example:
 
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.5
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.6
 codex plugin add worker-bridge@worker-bridge
 ```
 
@@ -73,6 +73,8 @@ Before the first paid assignment, confirm the project is authorized for the chos
 Set privacy explicitly with `worker_privacy(policy)` before paid work. `standard` sends `data_collection: deny`. `strict_zdr` is stricter: it requires an account with ZDR only, including safety retention off and logging off, binds the credential by a fingerprint stored locally, and verifies strict route eligibility before use. Do not treat a route as strict unless that eligibility is verified. In particular, the current Vertex Ember route has safety retention and is not strict, so it must not be selected as a `strict_zdr` route.
 
 Choose execution explicitly with `worker_execution(mode, image)`. The default, `native`, is the compatibility path and is trusted execution on the Windows host. `isolated` is opt-in per project: Linux Docker on AMD64 from a prepared, pinned image created with the launcher's `build-isolation` command. There is no silent fallback from isolated to native if the image or preparation is unavailable. Isolated workers use independent clones, no host mounts, no network except a scoped stdio inference broker, and a nonroot user; independent checks run in fresh isolated snapshots, candidates are exported for review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated limitations: Linux-compatible commands only; no Git-sensitive verifier commands; tracked or modified protected config, symlinks/submodules, and new or changed executable modes are unsupported. Confirm a task fits those limits before choosing isolated mode.
+
+For isolated projects, `worker_execution` and `worker_start_project` accept normalized `isolated_resources`: `cpu` 0.05–16 (default 2), `memory_mb` 128–16384 (default 2048), and `tmpfs_mb` 16–4096 (default 512). These are per-sandbox resource bounds only — not a fixed worker count, concurrency limit or spend cap. Candidate archives are bounded by depth, path and count; relay request bytes and concurrency are bounded; heavy archive/mirror work runs asynchronously. While `export_pending`, the prompt outcome is preserved and candidate acceptance is blocked until export succeeds; export may be retried. For a failed/cancelled worker, releasing an unexported candidate requires explicit `discard_unexported` plus `discard_reason` on `worker_release_environment`, and an explicit discard option on `supervisor_close`; never silently discard an unexported candidate.
 
 ## 5. Verify a first installation
 
@@ -129,5 +131,6 @@ To adopt the original source installation on the same PC, stop the old bridge ch
 | Strict ZDR route rejected or unavailable | Confirm the account is ZDR only (safety retention and logging off) and that strict route eligibility is verified. The Vertex Ember route has safety retention and is not strict; choose an eligible route or use `standard`. |
 | Isolated worker cannot start or falls back unexpectedly | Isolated mode is explicit with a prepared pinned image and never silently falls back to native. Build the image with the launcher's `build-isolation`, confirm Docker/Linux AMD64 availability, or deliberately choose `native` (trusted execution). |
 | Isolated command unsupported | Use a Linux-compatible command. Isolated mode does not support Git-sensitive verifier commands, tracked or modified protected config, symlinks/submodules, or new executable modes. |
+| `export_pending` blocks acceptance/release | The prompt outcome is preserved while export is pending. Retry export until it succeeds before accepting; discard an unexported failed/cancelled candidate only with explicit `discard_unexported` + `discard_reason` (or the explicit `supervisor_close` discard option) — never silently. |
 
 For more diagnosis, use the actual command failure and local logs. Preserve private code and credentials when sharing support information. Runtime records and user data stay local. In the default `native` mode, workers execute permitted commands with the Windows user's authority; use trusted repositories and commands. Explicit `isolated` mode instead runs Linux Docker workers in independent clones with no host mounts and no network except the scoped stdio inference broker, subject to the isolated limitations above. The supervisor should retrieve current public documentation as necessary.

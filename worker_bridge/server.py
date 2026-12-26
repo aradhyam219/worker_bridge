@@ -160,6 +160,41 @@ class Project:
 project = Project()
 
 
+def validated_isolated_resources(value):
+    """Normalize an optional isolated-resource mapping, rejecting non-object values."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError('Isolated resources must be an object of resource limits')
+    result = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError('Isolated resource names must be non-empty strings')
+        try:
+            json.dumps(item)
+        except (TypeError, ValueError):
+            raise ValueError('Isolated resource values must be JSON values') from None
+        result[key] = item
+    return result or None
+
+
+def normalized_isolated_resources(value):
+    """Normalize resource limits through the isolation backend (its defaults/coercions apply)."""
+    from worker_bridge.isolation import normalize_resources
+    return normalize_resources(validated_isolated_resources(value))
+
+
+def make_isolated_workspace(directory, image, resources=None):
+    """Build an isolated workspace through the authoritative backend API."""
+    from worker_bridge.isolation import IsolatedWorkspace
+    return IsolatedWorkspace(directory, image, resources=resources)
+
+
+def make_isolated_agent(workspace, profile, broker_url, broker_token, on_update, request_bytes=None):
+    """Start an isolated agent, always forwarding the effective request-byte allowance."""
+    return workspace.agent(profile, broker_url, broker_token, on_update, request_bytes=request_bytes)
+
+
 class Run:
     def __init__(self, worker_id, directory, state):
         self.directory = directory
@@ -173,6 +208,9 @@ class Run:
         self.verification_job = None
         self.fixture_verifying = False
         self.deadline = None
+        self._export_task = None
+        self._agent_status = None
+        self._agent_final = None
 
     @property
     def verifying(self):
@@ -195,8 +233,49 @@ class Run:
         return self.state.get('execution') == 'isolated'
 
     def isolated_workspace(self):
-        from worker_bridge.isolation import IsolatedWorkspace
-        return IsolatedWorkspace(self.directory, self.state['image'])
+        image = self.state.get('image')
+        if image is None:
+            try:
+                from worker_bridge.isolation import IMAGE
+                image = IMAGE
+            except Exception:
+                image = 'worker-bridge-isolated:2.4.5'
+        # Old saved runs have no isolated_resources entry; .get() yields the
+        # backend default (None) for those.
+        return make_isolated_workspace(self.directory, image,
+                                       self.state.get('isolated_resources'))
+
+    def discard_unexported_changes(self, reason=None):
+        """Record an explicit discard of unexported guest changes; the guest is gone for good."""
+        if self.state.get('discarded_unexported'):
+            return self.state.get('discard_evidence') or {}
+        now = time.time()
+        export_error = self.state.get('export_error')
+        evidence = {'export_error': export_error,
+                    'export_pending_at_discard': bool(self.state.get('export_pending')),
+                    'status_at_discard': self.state.get('status'),
+                    'discarded_at': now}
+        self.state['discarded_unexported'] = True
+        self.state['discard_evidence'] = evidence
+        self.state['discarded_at'] = now
+        self.state['discard_reason'] = reason or (
+            'Unexported isolated changes discarded'
+            + (f': {export_error}' if export_error else ''))
+        self.state['export_pending'] = False
+        self.save()
+        return evidence
+
+    def _finish_with_agent_outcome(self):
+        """Publish the completed prompt's outcome; False when no prompt completed yet."""
+        status = getattr(self, '_agent_status', None)
+        if status is None:
+            return False
+        final = getattr(self, '_agent_final', None)
+        self.state.update(status=status, progress=None,
+                          reason=None if status == 'ready_for_review'
+                          else (final or self.state.get('reason')))
+        self.state.pop('agent_outcome', None)
+        return True
 
     def save(self):
         temporary = self.directory / 'status.tmp'
@@ -226,13 +305,20 @@ class Run:
                 self.deadline = deadline
                 await self.prompt(instruction)
         except asyncio.CancelledError:
-            self.state.update(status='cancelled', reason=self.state.get('reason') or 'Supervisor cancelled')
+            # A prompt that already completed keeps its outcome even if the
+            # export that followed it was interrupted; execute() only loses
+            # prompts that were still running when cancellation arrived.
+            if not self._finish_with_agent_outcome():
+                self.state.update(status='cancelled', reason=self.state.get('reason') or 'Supervisor cancelled')
             raise
         except TimeoutError:
-            self.state.update(status='failed', reason='Worker deadline exceeded')
+            if not self._finish_with_agent_outcome():
+                self.state.update(status='failed', reason='Worker deadline exceeded')
         except Exception as error:
             reason = str(error)
-            if self.state.get('request_exhausted') or self.state.get('request_size_error'):
+            if self._finish_with_agent_outcome():
+                pass
+            elif self.state.get('request_exhausted') or self.state.get('request_size_error'):
                 self.state.update(status='needs_attention', reason=self.state.get('request_size_error') or BUDGET_EXHAUSTED,
                                   attention='Adjust the allowance or review partial work.')
             elif self.state['backend'] == 'live' and BUDGET_EXHAUSTED in reason:
@@ -317,8 +403,16 @@ class Run:
                 self.state['isolation_initialized'] = True
                 self.save()
             self.state['export_pending'] = True
+            self.state.pop('export_error', None)
             self.save()
-            session = workspace.agent(profile, self.gateway.url, self.gateway.token, self.update)
+            request_bytes = None
+            gateway_limits = getattr(self.gateway, 'limits', None) if self.gateway is not None else None
+            if isinstance(gateway_limits, dict):
+                request_bytes = gateway_limits.get('request_bytes')
+            if request_bytes is None:
+                request_bytes = (self.state.get('limits') or {}).get('request_bytes')
+            session = make_isolated_agent(workspace, profile, self.gateway.url, self.gateway.token,
+                                          self.update, request_bytes=request_bytes)
         else:
             session = OpenCode(profile, self.cwd, self.update)
         async with session as worker:
@@ -353,26 +447,120 @@ class Run:
             else:
                 status = 'failed'
             self.state['usage'].append(result.get('usage'))
+        # Hold the agent outcome internally (and as saved evidence) while the
+        # export runs: the externally observed status stays 'running' until
+        # this prompt task is done, so waiters never see a reviewable status
+        # that worker_result would reject as still running. The outcome is
+        # published only after the export settles; export_pending stays set
+        # until an export succeeds, keeping the candidate blocked meanwhile.
+        self._agent_status = status
+        self._agent_final = final
+        self.state['agent_outcome'] = status
+        self.save()
         if self.isolated:
-            await self.export_isolated()
-        self.state.update(status=status, progress=None, reason=None if status == 'ready_for_review' else final)
+            try:
+                await self.export_isolated()
+            except asyncio.CancelledError:
+                if self.state.get('export_pending') and not self.state.get('export_error'):
+                    self.state['export_error'] = 'Isolated export interrupted'
+                    self.save()
+                raise
+            except Exception as error:
+                self.state['export_pending'] = True
+                self.state['export_error'] = str(error)[:600]
+                self.save()
+        self._finish_with_agent_outcome()
+        self.save()
 
-    async def export_isolated(self):
-        if not self.state.get('export_pending'):
-            return
+    async def _run_sync_mirror(self, sync_mirror, snapshot, modes):
+        """Run the blocking mirror sync in a worker thread.
+
+        A cancellation of the awaiting task must not abandon the thread: the
+        shielded wait keeps waiting until the write finishes, then re-raises
+        the cancellation. Callers (release/close) therefore never proceed
+        while a mirror write is still running.
+        """
+        task = asyncio.ensure_future(asyncio.to_thread(sync_mirror, snapshot, self.cwd, modes))
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+                continue
+        if cancelled is not None:
+            raise cancelled
+        return task.result()
+
+    async def _export_isolated_once(self):
         from worker_bridge.isolation import sync_mirror
         from tempfile import TemporaryDirectory
-        with TemporaryDirectory(dir=self.directory) as temporary:
-            snapshot = Path(temporary) / 'candidate'
-            modes = await self.isolated_workspace().export(snapshot)
-            sync_mirror(snapshot, self.cwd, modes)
+        try:
+            with TemporaryDirectory(dir=self.directory) as temporary:
+                snapshot = Path(temporary) / 'candidate'
+                modes = await self.isolated_workspace().export(snapshot)
+                await self._run_sync_mirror(sync_mirror, snapshot, modes)
+        except asyncio.CancelledError:
+            if self.state.get('export_pending') and not self.state.get('export_error'):
+                self.state['export_error'] = 'Isolated export interrupted'
+                self.save()
+            raise
+        except Exception as error:
+            # Keep the guest authoritative and the candidate unreviewable:
+            # export_pending stays set with the failure recorded as evidence.
+            self.state['export_pending'] = True
+            self.state['export_error'] = (str(error) or type(error).__name__)[:600]
+            self.save()
+            return False
         self.state['export_pending'] = False
         self.state.pop('export_error', None)
         self.save()
+        return True
+
+    async def export_isolated(self):
+        """Export (or re-export) the guest candidate; False means still pending/discarded."""
+        if self.state.get('discarded_unexported'):
+            return False
+        if not self.state.get('export_pending'):
+            return True
+        task = getattr(self, '_export_task', None)
+        if task is None or task.done():
+            task = asyncio.create_task(self._export_isolated_once())
+            self._export_task = task
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                # Wait for the in-flight export to settle before propagating,
+                # so no caller releases the environment mid-write.
+                cancelled = error
+                continue
+            except Exception:
+                break
+        if task.done() and getattr(self, '_export_task', None) is task:
+            self._export_task = None
+        if cancelled is not None:
+            raise cancelled
+        if task.cancelled():
+            return False
+        error = task.exception()
+        if error is not None:
+            self.state['export_pending'] = True
+            self.state['export_error'] = (str(error) or type(error).__name__)[:600]
+            self.save()
+            return False
+        return bool(task.result())
 
     def launch(self, instruction, owner):
         if self.running or self.verifying:
             raise ValueError('Wait for this worker or its verification to finish')
+        if self.state.get('discarded_unexported'):
+            raise ValueError('The unexported isolated changes were discarded; start a new worker')
+        if self.state.get('environment_released'):
+            raise ValueError('The isolated environment was released; start a new worker')
+        self._agent_status = None
+        self._agent_final = None
         project.acquire(owner)
         self.lease_until = time.monotonic() + SUPERVISION_SECONDS
         self.prompt_started = asyncio.get_running_loop().time()
@@ -391,6 +579,8 @@ class Run:
             raise
 
     def candidate(self):
+        if self.state.get('discarded_unexported'):
+            raise ValueError('The unexported isolated candidate was discarded and cannot be reviewed')
         if self.isolated and self.state.get('export_pending'):
             raise ValueError('Recover and export the isolated candidate before review')
         base = self.state['base']
@@ -527,9 +717,19 @@ def reconcile_worker_costs(owner, runs):
     reconciliation_tasks[owner] = asyncio.create_task(reconcile())
 
 
+def observed_status(run):
+    """Externally observed status: 'running' until the prompt task is done.
+
+    A completed prompt whose export is still in flight must not look
+    reviewable yet, because worker_result rejects still-running workers.
+    """
+    return 'running' if run.running else run.state.get('status')
+
+
 def public(run):
     result = {'worker_id': run.worker_id, **{key: value for key, value in run.state.items()
                                             if key not in ('session', 'supervisor', 'assignment')}}
+    result['status'] = observed_status(run)
     if run.project_run:
         if 'privacy' in result.get('settings', {}):
             result['settings'] = {**result['settings'], 'privacy': {
@@ -575,7 +775,7 @@ async def worker_list(ctx: Context) -> dict:
             state = json.loads(status_file.read_text(encoding='utf-8'))
             if state.get('supervisor') == owner and 'supervisor' in state:
                 run = get(status_file.parent.name, owner)
-                workers.append({'worker_id': run.worker_id, 'status': run.state['status'],
+                workers.append({'worker_id': run.worker_id, 'status': observed_status(run),
                                 'backend': run.state['backend'], 'reason': run.state['reason']})
         return {'workers': workers}
 
@@ -595,7 +795,7 @@ async def worker_costs(ctx: Context, worker_ids: list[str] | None = None) -> dic
             if 'privacy' in settings:
                 settings = {**settings, 'privacy': {key: value for key, value in settings['privacy'].items()
                                                      if key != 'strict_key_fingerprint'}}
-            workers.append({'worker_id': run.worker_id, 'status': run.state['status'],
+            workers.append({'worker_id': run.worker_id, 'status': observed_status(run),
                             'settings': settings, **worker_accounting(run)})
         fields = ('requests', 'generations_with_usage', 'requests_without_usage',
                   'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
@@ -629,15 +829,16 @@ async def worker_protocol() -> str:
 
 
 @app.tool()
-async def worker_execution(ctx: Context, mode: str | None = None, image: str | None = None) -> dict:
+async def worker_execution(ctx: Context, mode: str | None = None, image: str | None = None,
+                           isolated_resources: dict | None = None) -> dict:
     """Inspect or configure project execution. Use isolated for untrusted code; changes require user authorization."""
     owner = supervisor(ctx)
     if PROJECT_ROOT is None or not owner:
         raise ValueError('Register a project first')
     with project.claim(owner):
         if mode is None:
-            if image is not None:
-                raise ValueError('Select the execution mode when changing the image')
+            if image is not None or isolated_resources is not None:
+                raise ValueError('Select the execution mode when changing the image or isolated resources')
             return load_execution_policy()
         if mode not in ('native', 'isolated'):
             raise ValueError('Select native or isolated execution')
@@ -652,7 +853,14 @@ async def worker_execution(ctx: Context, mode: str | None = None, image: str | N
             image = await asyncio.to_thread(resolve_image, image or current['image'])
         elif image is not None:
             raise ValueError('An image is only available for isolated execution')
+        elif isolated_resources is not None:
+            raise ValueError('Isolated resources are only available for isolated execution')
         policy = {'mode': mode, 'image': image or current['image']}
+        if mode == 'isolated':
+            raw_resources = (isolated_resources if isolated_resources is not None
+                             else current.get('isolated_resources'))
+            # Normalize at configuration time too (None yields backend defaults).
+            policy['isolated_resources'] = normalized_isolated_resources(raw_resources)
         integration.save(RUNS / 'execution.json', policy)
         return policy
 
@@ -724,7 +932,8 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                                output_tokens: int | None = None,
                                skill_guidance: list[SkillGuidance] | None = None,
                                skill_files: list[str] | None = None, privacy: dict | None = None,
-                               execution: str | None = None) -> dict:
+                               execution: str | None = None,
+                               isolated_resources: dict | None = None) -> dict:
     """Delegate in the opted-in repo. Include relevant portable instructions from named Codex skills; empty edit scope is read-only."""
     if PROJECT_ROOT is None:
         raise ValueError('Register the MCP server for a repository first')
@@ -766,6 +975,13 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
             raise ValueError('This project requires isolated execution')
         if effective['mode'] == 'strict_zdr' and selected_execution != 'isolated':
             raise ValueError('Strict privacy assignments require isolated execution')
+        if isolated_resources is not None and selected_execution != 'isolated':
+            raise ValueError('Isolated resources are only available for isolated execution')
+        effective_resources = None
+        if selected_execution == 'isolated':
+            raw_resources = (isolated_resources if isolated_resources is not None
+                             else execution_policy.get('isolated_resources'))
+            effective_resources = normalized_isolated_resources(raw_resources)
         image = None
         if selected_execution == 'isolated':
             from worker_bridge.isolation import resolve_image
@@ -789,15 +1005,19 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                                                              isolated=selected_execution == 'isolated')
         if skills:
             (directory / 'worker-guidance.md').write_text(guidance, encoding='utf-8')
-        run = Run(worker_id, directory, {'target': 'project', 'base': pinned, 'checkout': str(checkout_path),
-                  'edit_paths': paths, 'checks': commands, 'settings': settings, 'backend': 'live',
-                  'skills': list(skills), 'skill_manifest': manifest,
-                  'endpoint_limits': endpoint, 'limits': limits,
-                  'limit_overrides': {'request_bytes': request_bytes, 'output_tokens': output_tokens},
-                  'workspace': workspace['branch'] if workspace and not workspace.get('closed') else None,
-                  'request_limit': request_limit, 'usage': [], 'supervisor': owner,
-                  'assignment': assignment, 'timeout_seconds': timeout_seconds,
-                  'execution': selected_execution, 'image': image})
+        initial_state = {'target': 'project', 'base': pinned, 'checkout': str(checkout_path),
+                         'edit_paths': paths, 'checks': commands, 'settings': settings, 'backend': 'live',
+                         'skills': list(skills), 'skill_manifest': manifest,
+                         'endpoint_limits': endpoint, 'limits': limits,
+                         'limit_overrides': {'request_bytes': request_bytes, 'output_tokens': output_tokens},
+                         'workspace': workspace['branch'] if workspace and not workspace.get('closed') else None,
+                         'request_limit': request_limit, 'usage': [], 'supervisor': owner,
+                         'assignment': assignment, 'timeout_seconds': timeout_seconds,
+                         'execution': selected_execution, 'image': image}
+        # Native runs carry no isolated-resource setting, matching old state.
+        if selected_execution == 'isolated':
+            initial_state['isolated_resources'] = effective_resources
+        run = Run(worker_id, directory, initial_state)
         active[worker_id] = run
         run.launch(instruction, owner)
         return public(run)
@@ -851,6 +1071,8 @@ async def worker_message(worker_id: str, instruction: str, ctx: Context) -> dict
             raise ValueError('A saved session and bounded instruction are required')
         if run.state['status'] == 'accepted':
             raise ValueError('The candidate has already been accepted')
+        if run.state.get('discarded_unexported'):
+            raise ValueError('The unexported isolated changes were discarded; start a new worker')
         if run.state.get('environment_released'):
             raise ValueError('The isolated environment was released; start a new worker')
         if run.project_run:
@@ -860,8 +1082,9 @@ async def worker_message(worker_id: str, instruction: str, ctx: Context) -> dict
             saved = normalize_policy(run.state['settings'].get('privacy'))
             if merge_policy(load_project_policy(RUNS / 'privacy.json'), saved) != saved:
                 raise ValueError('The saved worker no longer satisfies the project privacy policy')
-            if run.isolated and run.state.get('export_pending'):
-                await run.export_isolated()
+            # An export_pending candidate does not block a correction: the
+            # guest workspace is authoritative, so the worker can fix a
+            # rejected export in place and the next prompt re-exports.
             scope = 'Keep the same edit scope and verification commands.'
         else:
             command = CLICK_TEST if run.click_trial else 'python -B -m unittest -v'
@@ -884,6 +1107,8 @@ async def worker_extend(worker_id: str, ctx: Context, extra_requests: int = 0,
     owner = supervisor(ctx)
     with project.claim(owner):
         run = get(worker_id, owner)
+        if run.state.get('discarded_unexported'):
+            raise ValueError('The unexported isolated changes were discarded; start a new worker')
         if not run.project_run or run.state['status'] == 'accepted':
             raise ValueError('Only an unaccepted project worker can be extended')
         if extra_requests < 0 or extra_seconds < 0:
@@ -946,10 +1171,19 @@ async def worker_review_window(ctx: Context, seconds: int = 180) -> dict:
 
 def compact_worker(run, accounting):
     verification = run.verification_job.result if run.verification_job else run.state.get('verification')
-    result = {'worker_id': run.worker_id, 'status': run.state['status']}
+    result = {'worker_id': run.worker_id, 'status': observed_status(run)}
     for field in ('reason', 'attention'):
         if run.state.get(field):
             result[field] = run.state[field]
+    if run.state.get('export_pending'):
+        result['export_pending'] = True
+        if run.state.get('export_error'):
+            result['export_error'] = run.state['export_error']
+        # Actionable evidence while still running: the finished prompt's
+        # outcome is preserved internally and published when the task ends.
+        outcome = run.state.get('agent_outcome') or getattr(run, '_agent_status', None)
+        if outcome:
+            result['agent_outcome'] = outcome
     if verification:
         result['verification'] = {'status': verification.get('status'), 'passed': verification.get('passed')}
     if accounting:
@@ -1105,26 +1339,68 @@ async def worker_cancel(worker_id: str, ctx: Context) -> dict:
         if run.isolated and run.state.get('export_pending'):
             try:
                 await run.export_isolated()
-            except (OSError, ValueError, TimeoutError) as error:
-                run.state['export_error'] = str(error)[:600]
-                run.save()
+            except Exception as error:
+                if not run.state.get('export_error'):
+                    run.state['export_error'] = str(error)[:600]
+                    run.save()
         return public(run)
 
 
-@app.tool()
-async def worker_release_environment(worker_id: str, ctx: Context) -> dict:
-    """Release an accepted or cancelled isolated workspace after preserving its candidate."""
-    owner = supervisor(ctx)
-    with project.claim(owner):
-        run = get(worker_id, owner)
-        if not run.isolated or run.running or run.verifying or run.state['status'] not in ('accepted', 'cancelled'):
-            raise ValueError('Close or accept the isolated worker before releasing its environment')
-        if run.state.get('export_pending'):
-            await run.export_isolated()
+async def release_isolated_environment(run, discard_unexported=False, discard_reason=None):
+    """Cleanly release a finished isolated workspace, or discard it explicitly.
+
+    Unexported guest changes are never lost silently: a still-pending export
+    blocks release unless the caller passes discard_unexported=True for a
+    cancelled or failed worker, in which case the reason and the export
+    failure are recorded before the environment is closed.
+    """
+    if not run.isolated:
+        raise ValueError('Only an isolated worker has an environment to release')
+    if run.running or run.verifying:
+        raise ValueError('Wait for the worker or its verification to finish before releasing its environment')
+    if run.state.get('environment_released'):
+        return {'worker_id': run.worker_id, 'environment_released': True,
+                'discarded_unexported': bool(run.state.get('discarded_unexported'))}
+    if run.state.get('discarded_unexported'):
         await run.isolated_workspace().close()
         run.state['environment_released'] = True
         run.save()
-        return {'worker_id': worker_id, 'environment_released': True}
+        return {'worker_id': run.worker_id, 'environment_released': True, 'discarded_unexported': True}
+    status = run.state.get('status')
+    if status not in ('accepted', 'cancelled', 'failed'):
+        raise ValueError('Close or accept the isolated worker before releasing its environment')
+    if run.state.get('export_pending'):
+        # Joins any in-flight export (including its mirror-sync thread)
+        # before anything is closed.
+        await run.export_isolated()
+    if run.state.get('export_pending'):
+        if discard_unexported and status in ('cancelled', 'failed'):
+            run.discard_unexported_changes(discard_reason)
+        else:
+            raise ValueError('The isolated candidate is not exported yet; recover the export or, '
+                             'for a cancelled or failed worker, pass discard_unexported=True to discard it')
+    await run.isolated_workspace().close()
+    run.state['environment_released'] = True
+    run.save()
+    return {'worker_id': run.worker_id, 'environment_released': True,
+            'discarded_unexported': bool(run.state.get('discarded_unexported'))}
+
+
+@app.tool()
+async def worker_release_environment(worker_id: str, ctx: Context, discard_unexported: bool = False,
+                                     discard_reason: str | None = None) -> dict:
+    """Release an accepted, cancelled or failed isolated workspace after preserving its candidate.
+
+    A candidate that could not be exported blocks release unless
+    discard_unexported=True is passed for a cancelled or failed worker; the
+    discard reason and export evidence are then recorded and the discarded
+    candidate can no longer be reviewed, resumed or accepted.
+    """
+    owner = supervisor(ctx)
+    with project.claim(owner):
+        run = get(worker_id, owner)
+        return await release_isolated_environment(run, discard_unexported=discard_unexported,
+                                                  discard_reason=discard_reason)
 
 
 def start_verification(run, owner, timeout_seconds):
@@ -1248,6 +1524,10 @@ async def worker_accept(worker_id: str, sha256: str, ctx: Context) -> dict:
         verification = run.state['verification'] or {}
         if run.project_run and load_execution_policy()['mode'] == 'isolated' and not run.isolated:
             raise ValueError('This project requires an isolated worker')
+        if run.state.get('discarded_unexported'):
+            raise ValueError('The unexported isolated candidate was discarded and cannot be accepted')
+        if run.isolated and run.state.get('export_pending'):
+            raise ValueError('Recover and export the isolated candidate before acceptance')
         reviewable = run.state['status'] == 'ready_for_review' or (run.project_run and
                      run.state['status'] == 'needs_attention' and run.state['reason'] == BUDGET_EXHAUSTED)
         if (not reviewable or run.running or run.verifying
@@ -1298,6 +1578,8 @@ async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, 
         evidence = run.state.get('verification') or {}
         if load_execution_policy()['mode'] == 'isolated' and not run.isolated:
             raise ValueError('This project requires an isolated worker')
+        if run.state.get('discarded_unexported'):
+            raise ValueError('The unexported isolated candidate was discarded and cannot be integrated')
         if (not run.project_run or run.state.get('workspace') not in (None, state['branch'])
                 or run.state['status'] != 'accepted' or run.running or run.verifying
                 or not evidence.get('passed') or evidence.get('sha256') != sha256):
@@ -1337,9 +1619,19 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
 
             kwargs = {}
             if pending.get('execution') == 'isolated' or load_execution_policy()['mode'] == 'isolated':
-                from worker_bridge.isolation import IsolatedWorkspace, resolve_image
+                from worker_bridge.isolation import resolve_image
                 image = pending.get('image') or await asyncio.to_thread(resolve_image, load_execution_policy()['image'])
-                workspace = IsolatedWorkspace(RUNS / pending['worker_id'], image)
+                resources = pending.get('isolated_resources')
+                if resources is None:
+                    try:
+                        worker_state = json.loads(
+                            (RUNS / pending['worker_id'] / 'status.json').read_text(encoding='utf-8'))
+                        resources = worker_state.get('isolated_resources')
+                    except Exception:
+                        resources = None
+                if resources is None:
+                    resources = load_execution_policy().get('isolated_resources')
+                workspace = make_isolated_workspace(RUNS / pending['worker_id'], image, resources)
                 async def isolated_check(cwd, argv, timeout=None, log=None):
                     return await workspace.verify(cwd, argv, timeout_seconds, log)
                 kwargs['execute_command'] = isolated_check
@@ -1393,26 +1685,49 @@ async def supervisor_clear_pending(ctx: Context) -> dict:
 
 
 @app.tool()
-async def supervisor_close(ctx: Context, retain_unpromoted: bool = False) -> dict:
-    """Release this chat's ownership while retaining its branch, worktree and promotion record."""
+async def supervisor_close(ctx: Context, retain_unpromoted: bool = False,
+                           discard_unexported: bool = False) -> dict:
+    """Release this chat's ownership while retaining its branch, worktree and promotion record.
+
+    Isolated environments are released only after a clean export, or after an
+    explicit discard_unexported=True for cancelled/failed workers whose
+    export is unrecoverable; unexported changes are never silently lost.
+    """
     owner = supervisor(ctx)
     with project.claim(owner):
         file, state = supervisor_state(owner)
+        runs = selected_runs(owner, None)
         if state['pending'] or any(run.running or run.verifying or run.state['status'] in (
-                'needs_attention', 'ready_for_review') for run in selected_runs(owner, None)):
+                'needs_attention', 'ready_for_review') for run in runs):
             raise ValueError('Finish or close pending integrations and worker candidates first')
         integration.require_clean(Path(state['checkout']))
         if state['integrated'] and state.get('promoted') != state['head'] and not retain_unpromoted:
             raise ValueError('Use retain_unpromoted to release the project while keeping its unpromoted branch')
-        # Accepted/cancelled guest sessions can no longer supply useful work.
-        # Preserve their reviewed host candidates and release disposable volumes.
-        for run in selected_runs(owner, None):
-            if run.isolated and not run.state.get('environment_released') and run.state['status'] in ('accepted', 'cancelled'):
-                if run.state.get('export_pending'):
+        releasable = [run for run in runs if run.isolated
+                      and not run.state.get('environment_released')
+                      and (run.state['status'] in ('accepted', 'cancelled', 'failed')
+                           or run.state.get('discarded_unexported'))]
+        # Retry every pending export first so a transient failure gets its
+        # chance, then refuse to close while any candidate remains unexported
+        # without an explicit discard. Nothing is closed before this check.
+        for run in releasable:
+            if not run.state.get('discarded_unexported') and run.state.get('export_pending'):
+                try:
                     await run.export_isolated()
-                await run.isolated_workspace().close()
-                run.state['environment_released'] = True
-                run.save()
+                except Exception as error:
+                    if not run.state.get('export_error'):
+                        run.state['export_error'] = str(error)[:600]
+                        run.save()
+        blocked = [run for run in releasable if run.state.get('export_pending')
+                   and not (discard_unexported and run.state['status'] in ('cancelled', 'failed'))]
+        if blocked:
+            raise ValueError('Isolated candidates are not exported yet; recover their export or pass '
+                             'discard_unexported=True to discard unexported cancelled/failed candidates')
+        # Accepted/cancelled/failed guest sessions can no longer supply useful
+        # work. Preserve their reviewed host candidates and release volumes;
+        # release_isolated_environment records any explicit discard first.
+        for run in releasable:
+            await release_isolated_environment(run, discard_unexported=discard_unexported)
         state['closed'] = True
         integration.save(file, state)
         return state

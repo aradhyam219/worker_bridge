@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.6
 
 - Add a living [experimentation and technical debt backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md), including the v1.0.5 optimization baseline and open engineering questions.
 - Add compact actionable group waits, bounded review leases, and lifecycle timestamps.
@@ -8,6 +8,10 @@
 - Enforce deny-data-collection routing and configurable strict ZDR policy.
 - Add opt-in Linux Docker execution with independent Git clones, a scoped stream relay, isolated verification and controlled environment release.
 - Prevent or remove recognized generated Python test artifacts while preserving candidate scope validation.
+- Add normalized `isolated_resources` to `worker_execution` and `worker_start_project` (`cpu` 0.05–16, default 2; `memory_mb` 128–16384, default 2048; `tmpfs_mb` 16–4096, default 512). These bound each sandbox only; they do not impose a fixed worker count, concurrency or spend cap.
+- Bound candidate archive depth, path and count, and relay request bytes and concurrency; run heavy archive and mirror work asynchronously off the supervision event loop.
+- Preserve the prompt outcome while `export_pending`, block candidate acceptance until export succeeds, and allow export to be retried.
+- Require explicit `discard_unexported` plus `discard_reason` on `worker_release_environment` for failed/cancelled workers, and an explicit discard option on `supervisor_close`; unexported candidates are never silently discarded.
 
 ## 1.0.5
 
