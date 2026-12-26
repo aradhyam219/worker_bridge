@@ -118,6 +118,7 @@ Credentials are stored in Windows Credential Manager. The local broker makes aut
 | [New-PC setup prompt](NEW_PC_SETUP_PROMPT.txt) | Copy-ready onboarding instructions |
 | [Update prompt](UPDATE_PROMPT.txt) | Copy-ready update instructions |
 | [Changelog](CHANGELOG.md) | Release history |
+| [Experimentation and technical debt](docs/EXPERIMENTATION_AND_TECH_DEBT.md) | Optimization evidence, future experiments and open engineering questions |
 
 ## For developers
 

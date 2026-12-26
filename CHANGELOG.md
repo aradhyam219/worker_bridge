@@ -1,9 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add a living [experimentation and technical debt backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md), including the v1.0.5 optimization baseline and open engineering questions.
+
 ## 1.0.5
 
 - Prefer Muse Ember 1.1 through Google Vertex after the supervised route comparisons.
 - Guide workers to reuse retained context, avoid redundant reads and unavailable commands, and optimize total token use through independent acceptance.
+- Redesign the README with a workflow diagram, feature overview, onboarding instructions and collapsible developer documentation.
 
 ## 1.0.4
 
