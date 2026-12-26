@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.5
+
+- Prefer Muse Ember 1.1 through Google Vertex after the supervised route comparisons.
+- Guide workers to reuse retained context, avoid redundant reads and unavailable commands, and optimize total token use through independent acceptance.
+
 ## 1.0.4
 
 - Prefer Muse Ember 1.1 through Meta for new worker assignments after the supervised comparison against DeepSeek Flash 1214.
