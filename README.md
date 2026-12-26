@@ -1,38 +1,145 @@
 # Worker Bridge
 
-Codex supervises Windows OpenCode workers through project-scoped stdio MCP. Each worker runs in a separate worktree of an opted-in repository. Workers support read-only investigation, bounded edits, saved sessions, cancellation, and independent verification. The log-filter fixture and pinned public Click checkout remain available as test targets.
+**One Codex conversation. A team of coding workers. You stay in control.**
 
-Worker Bridge is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)](docs/SETUP.md)
+[![Python](https://img.shields.io/badge/Python-3.11-3776AB)](docs/SETUP.md)
+[![Release](https://img.shields.io/github/v/tag/aradhyam219/worker_bridge?label=release)](https://github.com/aradhyam219/worker_bridge/tags)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](LICENSE)
 
-## Install or move to another computer
+Worker Bridge lets you continue working in your usual Codex chat while your supervisor delegates coding tasks to external AI models through OpenCode and OpenRouter.
 
-Read the [complete setup and migration manual](docs/SETUP.md). The Worker Bridge plugin includes a `setup` skill that can guide an unfamiliar Codex through installation, diagnostics, credential configuration, activation, updates and recovery. The Python engine installs locally and uses a versioned environment and persistent data directory. The first portable release targets Windows x64 with Python 3.11.
+The idea is simple. Give Codex responsibility for architecture, planning, task allocation, review and integration. Let capable, affordable workers handle appropriate implementation and investigation tasks, working independently or in parallel.
 
-## Use in another repository
+You talk to Codex naturally. It manages the workers, requests corrections, monitors spending and reviews their actual code.
 
-Use the installed `worker-bridge:worker-bridge` skill (or say `Activate Worker Bridge`) in the new project's Codex chat. Registration persists in the project's configuration. Once the connection is loaded, the supervisor starts user-facing messages with `Worker Bridge Active`, including on later turns. The skill can set up the registration for you. The command below is the same local setup for manual use.
+[Getting started](#getting-started) · [How it works](#how-it-works) · [Features](#what-you-get) · [Setup guide](docs/SETUP.md) · [Operating protocol](worker_bridge/protocol.md)
 
-From an installed release, register the repository with the launcher as described in the setup manual. For source development, the supervisor can run this from the bridge workspace after the user opts in to sending relevant committed code to the selected OpenRouter provider.
+## How it works
+
+```mermaid
+flowchart TD
+    U["You · Codex chat"] --> S["Codex supervisor"]
+    S --> B["Worker Bridge · MCP"]
+    B --> W1["OpenCode worker A"]
+    B --> W2["OpenCode worker B"]
+    B --> W3["OpenCode worker N"]
+    W1 --> R["OpenRouter · selected models"]
+    W2 --> R
+    W3 --> R
+    W1 --> A["Worktree A"]
+    W2 --> C["Worktree B"]
+    W3 --> D["Worktree N"]
+    A --> V["Supervisor review and independent verification"]
+    C --> V
+    D --> V
+    V --> I["Supervisor branch"]
+    I -->|"Your approval"| L["Your local branch"]
+    L -->|"Your instruction"| G["Remote repository"]
+```
+
+1. **Plan together.** Describe a task in your existing Codex conversation. Codex decides where delegation makes sense.
+2. **Delegate.** Workers receive focused assignments, relevant project and skill instructions, edit boundaries and verification commands.
+3. **Implement.** Workers investigate, edit and test independently. Codex can send follow-ups, extend allowances or stop a worker.
+4. **Review.** Codex inspects the actual changes and independently verifies the candidate before integrating it into a supervisor worktree.
+5. **Deliver.** Codex commits the reviewed result locally. You approve promotion to your branch and separately decide when to push remotely.
+
+## What you get
+
+| Feature | What it means in practice |
+| --- | --- |
+| Model flexibility | Choose supported OpenRouter models and provider routes. |
+| Adaptive delegation | Codex chooses worker count and reasoning effort based on the task, quality and cost. |
+| Isolated worktrees | Independent workers can work concurrently without touching your original checkout. |
+| Persistent sessions | Resume related assignments and corrections with existing worker context. |
+| Independent verification | Acceptance is bound to the exact candidate and passing checks. |
+| Cost visibility | Track spend by provider generation, including retries and rejected candidates. |
+| Context efficiency | Workers reuse relevant context, favor targeted file reads and avoid redundant commands. |
+| Skill guidance | Codex passes relevant portable instructions from its installed skills. |
+| Cancellation and recovery | Stop local worker processes, recover interrupted work and reconcile outstanding charges. |
+
+### Models and providers
+
+The current preferred worker is **Muse Ember 1.1 via Google Vertex** (`google-vertex/global`), selected after supervised coding trials. DeepSeek V4.1 Flash 1214 and 1017 through Pearl Research FP4 are also established options.
+
+You can request fresh model choices at any point. The supervisor considers quality, time to acceptance, reasoning effort, token prices and cache performance. Workers retain their selected model, route and reasoning effort across follow-ups.
+
+## Getting started
+
+> **Requirements:** Windows x64, Python 3.11, Git, Node.js/npm, Codex and an OpenRouter API key. See the [setup manual](docs/SETUP.md) for installation, credentials, migration and troubleshooting.
+
+### 1. Install
+
+```powershell
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.5
+codex plugin add worker-bridge@worker-bridge
+```
+
+Invoke `$worker-bridge:setup` in Codex to guide the rest of the installation. The engine uses a versioned local environment with persistent data and rollback support.
+
+Prefer to have Codex handle everything? Copy the [new-PC setup prompt](NEW_PC_SETUP_PROMPT.txt) into a chat. For existing installations, use the [update prompt](UPDATE_PROMPT.txt).
+
+### 2. Activate in your project
+
+Open your Git repository in Codex and say:
+
+> Activate Worker Bridge.
+
+The `worker-bridge:worker-bridge` skill helps register the project and verify the connection. Reopen the chat or client if tool discovery requires it. Connected conversations begin their replies with **Worker Bridge Active**.
+
+### 3. Start working
+
+Ask Codex to work on your project as usual. Before paid delegation, confirm that the relevant committed code may be sent to the selected external provider. Codex handles assignments, supervision and review.
+
+## Supervision and execution
+
+One supervising chat owns a project's unfinished work. Workers begin from an exact committed supervisor revision. Independent tasks can share that revision, while dependent tasks can start from a later supervisor commit. Your original checkout retains its local edits and untracked files.
+
+- The supervisor can assign read-only investigations or bounded edits to repository-relative paths.
+- Verification commands are explicit argument arrays. Protected paths and unexpected changes are checked at acceptance.
+- Workers start with 20 cumulative inference requests and five minutes per prompt by default. The supervisor can extend these allowances across corrections.
+- Request size and output limits derive from the chosen endpoint and can be adjusted between prompts.
+- The broker honors any OpenRouter key spending limit. The supervisor tracks costs and reports each $5 milestone.
+
+The [complete operating protocol](worker_bridge/protocol.md) describes lifecycle notifications, review, integration, escalation and context efficiency. Installed clients can retrieve it through `worker_protocol`.
+
+### Execution boundaries
+
+Workers execute permitted commands with the Windows user's authority. Git worktrees isolate edits, OpenCode tool rules govern permitted operations, and Windows Job Objects manage local process cleanup. Use trusted repositories, commands and providers. Upstream cancellation and billing depend on the provider route.
+
+Credentials are stored in Windows Credential Manager. The local broker makes authenticated requests to OpenRouter.
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [Setup and maintenance](docs/SETUP.md) | Installation, credentials, diagnostics, updates and migration |
+| [Operating protocol](worker_bridge/protocol.md) | How Codex manages workers and project changes |
+| [New-PC setup prompt](NEW_PC_SETUP_PROMPT.txt) | Copy-ready onboarding instructions |
+| [Update prompt](UPDATE_PROMPT.txt) | Copy-ready update instructions |
+| [Changelog](CHANGELOG.md) | Release history |
+
+## For developers
+
+<details>
+<summary><strong>Source registration and local integration details</strong></summary>
+
+From the bridge source workspace:
 
 ```powershell
 python -m worker_bridge.register 'C:/path/to/repository'
 ```
 
-Registration adds `openrouter_workers` to that repository's `.codex/config.toml`. It preserves the other settings and requires a trusted project in Codex. Open the repository in Codex Desktop and restart if the MCP tools are already loaded. One bridge installation serves multiple projects. Project registrations store its absolute path.
+Registration persists in the project's .codex/config.toml as openrouter_workers and preserves unrelated settings. One installation serves multiple projects. Project registrations store an absolute path and require a trusted project. The installed launcher provides the equivalent registration command.
 
-In the project chat, describe the task and choose a worker model. Muse Ember 1.1 through Google Vertex is the preferred default. Use `worker_models` to show current options on request and `supervisor_start` to create or recover a local integration worktree. The supervisor attaches that worktree and the workers' worktrees to the chat. Each worker starts from the supervisor's current committed revision by default. Independent workers can share a base, and dependent workers can start at a later supervisor commit. The worker stays on its original model, route, and reasoning effort through corrections.
+The supervisor starts or recovers its integration worktree with supervisor_start, attaches worker worktrees to the chat, and discovers route options with worker_models. Supply repository-relative files or directories ending in a slash, such as src/package/. An empty edit scope is read-only. Verification commands are argument arrays, for example ["python", "-B", "-m", "unittest", "-v"]. Ensure dependencies are available and generated artifacts are kept outside the worker checkout or removed inside the check. Review modifications to verification code and configuration before execution.
 
-An empty edit scope gives a read-only investigation. For implementation, the supervisor supplies repository-relative files or directories with trailing slashes, such as `src/package/`. The bridge checks the resulting paths and rejects protected configuration paths even inside an allowed directory. Supply independent verification commands as argument arrays, such as `["python", "-B", "-m", "unittest", "-v"]`. Run only trusted repository commands. Direct generated artifacts outside the worker checkout or remove them inside the check. Review planned edits to verifier code and configuration before executing them.
+Results include effective settings, request bytes, output allowances, independent check evidence and usage by provider generation. The supervisor can adjust allowances with worker_extend.
 
-The bridge starts the local broker automatically with the saved OpenRouter key and honors any spending limit configured for it. The supervisor sets and adjusts worker allowances as needed without asking the user to tune them. The starting allowances are 20 cumulative requests and five minutes per prompt. The supervisor can set either at dispatch or use `worker_extend` for an active or saved worker and resume the same session after an extension. Per-call output and request bytes default from the chosen route's advertised limits and chosen reasoning effort. The supervisor can set them at dispatch and revise them between prompts based on observed needs, progress, and spend. Bytes bound the serialized transport, and the provider meters the context using its tokenizer. Results include effective settings, request bytes, requested output tokens, check evidence, and usage by provider generation.
+</details>
 
-Library and test dependencies must be available to the commands in the new worktree. One chat owns the project's supervisor worktree and its unfinished work. The original checkout's edits and untracked files stay outside the worker and supervisor checkouts.
-
-Worktree isolation protects against conflicting edits. The worker's permitted commands still execute with the Windows user's authority. Use the bridge for trusted repositories, commands, and providers.
-
-## Supervision
-
-Read the [complete operating protocol](worker_bridge/protocol.md) before delegating. The installed engine also exposes it through `python $bridge protocol`, where `$bridge` points to its stable launcher.
+<details>
+<summary><strong>Local reproduction, paid pilot and public repository trial</strong></summary>
 
 ## Local reproduction
 
@@ -55,7 +162,7 @@ The first five tests construct their own local test server. For the Codex App Se
 The local credential broker reads the `worker-bridge-openrouter` generic credential in Windows Credential Manager. Source development can also read the original `codex-muse-ember-pilot` credential when the new entry is absent. With paid inference authorized, start it with the selected online model, provider route and effort. For example:
 
 ```powershell
-python -m worker_bridge.live_gateway serve --model deepseek/deepseek-v4.1-flash-1017 --route pearl-research/fp4 --effort high --pilot-key-cap 5
+python -m worker_bridge.live_gateway serve --model meta/muse-ember-1.1 --route google-vertex/global --effort high --pilot-key-cap 5
 python -m tests.mcp_pilot live
 ```
 
@@ -66,3 +173,9 @@ Run the live exercise from a separate shell while the broker is active. The opti
 Clone Click 8.2.1 to `.runtime/trial/source` with `git clone --depth 1 --branch 8.2.1 https://github.com/pallets/click.git .runtime/trial/source`. In the same MCP connection, use `worker_start` with `target=click` and `backend=live`. The bridge pins commit `fd183b2ced1cb5857784fe7fb22f4982f671f098`, creates a detached worktree, and permits editing only `src/click/core.py`. The frozen verifier exercises the CLI for [Click #2971](https://github.com/pallets/click/issues/2971). The supervisor checks its bytes and verifies the worker candidate independently.
 
 The workers use the desktop user's Windows execution context with OpenCode tool rules. Each OpenCode process tree has a Windows Job Object for cleanup. Windows releases the project lock and closes the job handles if the bridge exits. The supervising chat can use `worker_list` after reconnecting to discover interrupted runs. The fresh bridge records them as cancelled and retains their checkouts for review. The pilot has no separate Windows security boundary. The earlier Desktop build passed Stop with one worker. The parallel and crash checks use a fresh local bridge.
+
+</details>
+
+## License
+
+Worker Bridge is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
