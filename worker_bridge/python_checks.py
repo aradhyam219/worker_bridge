@@ -475,6 +475,37 @@ def _summarise_unittest(config):
     return passed, counts, origins, violations, reason
 
 
+def pytest_cache_args(args, cache_dir=None):
+    """Redirect the pytest cache outside the candidate unless already handled.
+
+    A disabled cache provider and an explicit cache_dir override keep the
+    supplied arguments exactly.  Otherwise the cache is placed under the
+    per-run cache root supplied by the host or guest environment.
+    """
+    args = [str(item) for item in args or []]
+    if not cache_dir:
+        return args
+    for index, token in enumerate(args):
+        value = None
+        if token in ('-p', '--plugin') and index + 1 < len(args):
+            value = args[index + 1]
+        elif token.startswith('--plugin='):
+            value = token.split('=', 1)[1]
+        elif token.startswith('-p') and len(token) > 2:
+            value = token[2:].lstrip('=')
+        if value == 'no:cacheprovider':
+            return args
+        override = None
+        if token in ('-o', '--override-ini') and index + 1 < len(args):
+            override = args[index + 1]
+        elif token.startswith(('--override-ini=', '-o=')):
+            override = token.split('=', 1)[1] if token.startswith('--override-ini=') \
+                else token[3:]
+        if override is not None and override.split('=', 1)[0].strip() == 'cache_dir':
+            return args
+    return ['-o', f'cache_dir={Path(cache_dir) / "pytest"}', *args]
+
+
 def _summarise_pytest(config):
     import pytest
     baseline = dict(sys.modules)
@@ -504,8 +535,10 @@ def _summarise_pytest(config):
             state['exit'] = int(exitstatus)
 
     reason = None
+    cache_dir = config.get('cache_dir') or os.environ.get('WORKER_BRIDGE_CACHE_DIR')
     try:
-        state['exit'] = int(pytest.main(list(config.get('args', [])), plugins=[Collector()]))
+        state['exit'] = int(pytest.main(pytest_cache_args(config.get('args', []), cache_dir),
+                                        plugins=[Collector()]))
     except SystemExit as error:
         state['exit'] = int(error.code) if isinstance(error.code, int) else 1
     except BaseException as error:

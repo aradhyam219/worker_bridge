@@ -85,12 +85,12 @@ async def verify(cwd, base, *, click_trial=False):
     return await verify_command(cwd, arguments, timeout=20)
 
 
-async def _run_verify_process(cwd, spawn_argv, timeout, log, stdin_data=None):
+async def _run_verify_process(cwd, spawn_argv, timeout, log, stdin_data=None, env=None):
     job = ManagedProcess()
     process = None
     try:
         process = await job.start(*spawn_argv,
-            cwd=cwd, env=child_env(),
+            cwd=cwd, env=child_env() if env is None else env,
             stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         if stdin_data is not None:
@@ -151,20 +151,21 @@ def _failed_check(cwd, argv, kind, reason, log, exit_code=2):
 async def verify_command(cwd, argv, timeout=120, log=None):
     from worker_bridge import python_checks
     info = python_checks.classify(argv)
-    if info is None:
-        exit_code, output = await _run_verify_process(cwd, argv, timeout, log)
-        return {'passed': exit_code == 0, 'exit_code': exit_code, 'output': output,
-                'check': {'kind': 'script', 'passed': exit_code == 0},
-                'verifier': python_checks.verifier_config(cwd, [argv])}
-    # Recognised unittest/pytest command: run the trusted runner by file
-    # path in an isolated interpreter.  Its stdin carries the only copy of
-    # the result nonce; its stdout is never trusted as evidence.
-    try:
-        planned = python_checks.plan(cwd, argv)
-    except Exception as error:
-        return _failed_check(cwd, argv, info['kind'], str(error), log)
-    nonce = secrets.token_hex(16)
-    with tempfile.TemporaryDirectory(prefix='worker-bridge-check-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='worker-bridge-cache-') as temporary:
+        env = child_env(Path(temporary) / 'cache', cwd)
+        if info is None:
+            exit_code, output = await _run_verify_process(cwd, argv, timeout, log, env=env)
+            return {'passed': exit_code == 0, 'exit_code': exit_code, 'output': output,
+                    'check': {'kind': 'script', 'passed': exit_code == 0},
+                    'verifier': python_checks.verifier_config(cwd, [argv])}
+        # Recognised unittest/pytest command: run the trusted runner by file
+        # path in an isolated interpreter.  Its stdin carries the only copy of
+        # the result nonce; its stdout is never trusted as evidence.
+        try:
+            planned = python_checks.plan(cwd, argv)
+        except Exception as error:
+            return _failed_check(cwd, argv, info['kind'], str(error), log)
+        nonce = secrets.token_hex(16)
         result_path = Path(temporary) / 'result.json'
         config = {'nonce': nonce, 'result_path': str(result_path), 'kind': planned['kind'],
                   'args': planned['args'], 'cwd': planned['cwd'],
@@ -172,7 +173,7 @@ async def verify_command(cwd, argv, timeout=120, log=None):
         spawn_argv = [planned['interpreter'], '-I', '-B', str(python_checks.TRUSTED_RUNNER)]
         stdin_data = (json.dumps(config) + '\n').encode()
         exit_code, output = await _run_verify_process(cwd, spawn_argv, timeout, log,
-                                                      stdin_data=stdin_data)
+                                                      stdin_data=stdin_data, env=env)
         evidence = None
         try:
             value = json.loads(result_path.read_text(encoding='utf-8'))

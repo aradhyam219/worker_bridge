@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import uuid
 
-from worker_bridge.acp import OpenCode, child_env
+from worker_bridge.acp import OpenCode, child_env, tool_cache_env
 from worker_bridge.fixture import git
 from worker_bridge.host_tools import docker_executable
 from worker_bridge.project import disposable_artifact
@@ -46,6 +46,7 @@ REQUEST_BYTES_LIMIT = (FRAME_LIMIT - 64 * 1024) * 3 // 4
 DEFAULT_REQUEST_BYTES = REQUEST_BYTES_LIMIT
 _BACKGROUND_TASKS = set()
 _CHUNK = 64 * 1024
+GUEST_CACHE_DIR = '/tmp/worker-bridge-cache'
 
 
 def normalize_resources(resources=None):
@@ -513,6 +514,11 @@ class IsolatedWorkspace:
                    '--tmpfs', f"/tmp:rw,nosuid,nodev,mode=1777,size={resources['tmpfs_mb']}m",
                    '--tmpfs', f'/home/worker:rw,nosuid,nodev,uid=65532,gid=65532,size={home_tmpfs_mb}m',
                    '--mount', f'type=volume,source={volume},target=/workspace']
+        # The cache root lives on the per-container tmpfs.  Passing it as
+        # container environment needs no guest image change and leaves the
+        # persistent workspace volume outside every tool cache.
+        for name, value in tool_cache_env(GUEST_CACHE_DIR, '/workspace', posix_paths=True).items():
+            command += ['--env', f'{name}={value}']
         if profile:
             command += ['--mount', f'type=volume,source={self.profile_volume},target=/profile']
         if stdin is not None and stdin != subprocess.DEVNULL:

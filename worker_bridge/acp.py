@@ -1,18 +1,50 @@
 import asyncio
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import tempfile
 
 from worker_bridge.host import ManagedProcess
 from worker_bridge.installation import ROOT, RUNTIME, EXE
 
 
-def child_env():
+def tool_cache_env(cache_root, candidate=None, create=False, posix_paths=False):
+    if posix_paths:
+        root = PurePosixPath(cache_root)
+        if candidate is not None and root.is_relative_to(PurePosixPath(candidate)):
+            raise ValueError('Tool cache directory must be outside the candidate checkout')
+    else:
+        root = Path(cache_root)
+        if candidate is not None and root.resolve().is_relative_to(Path(candidate).resolve()):
+            raise ValueError('Tool cache directory must be outside the candidate checkout')
+    subdirs = {'PIP_CACHE_DIR': 'pip', 'UV_CACHE_DIR': 'uv', 'RUFF_CACHE_DIR': 'ruff',
+               'MYPY_CACHE_DIR': 'mypy', 'HATCH_CACHE_DIR': 'hatch',
+               'POETRY_CACHE_DIR': 'poetry'}
+    temporary = root / 'tmp'
+    env = {name: str(root / subdir) for name, subdir in subdirs.items()}
+    env.update({
+        'PYTHONDONTWRITEBYTECODE': '1',
+        'PYTHONPYCACHEPREFIX': str(root / 'pycache'),
+        'XDG_CACHE_HOME': str(root),
+        'COVERAGE_FILE': str(root / 'coverage' / '.coverage'),
+        'TEMP': str(temporary), 'TMP': str(temporary), 'TMPDIR': str(temporary),
+        'WORKER_BRIDGE_CACHE_DIR': str(root),
+    })
+    if create:
+        for subdir in ('tmp', 'coverage', *subdirs.values()):
+            (root / subdir).mkdir(parents=True, exist_ok=True)
+    return env
+
+
+def child_env(cache_root=None, candidate=None):
     names = ('PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT',
              'USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
              'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'TEMP', 'TMP')
-    return {**{name: os.environ[name] for name in names if name in os.environ},
-            'PYTHONDONTWRITEBYTECODE': '1'}
+    env = {name: os.environ[name] for name in names if name in os.environ}
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    if cache_root is not None:
+        env.update(tool_cache_env(cache_root, candidate, create=True))
+    return env
 
 
 class OpenCode:
@@ -23,14 +55,22 @@ class OpenCode:
         self.pending = {}
         self.next_id = 0
         self.session = None
+        self._cache_directory = None
 
     async def __aenter__(self):
-        env = child_env()
-        if os.name == 'posix':
-            env['HOME'] = str(self.profile)
-        env.update({f'XDG_{name.upper()}_HOME': str(self.profile / name)
-                    for name in ('cache', 'config', 'data', 'state')})
-        env.update(OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_CLAUDE_CODE='1')
+        temporary = tempfile.TemporaryDirectory(prefix='worker-bridge-cache-')
+        self._cache_directory = temporary
+        try:
+            env = child_env(Path(temporary.name) / 'cache', self.cwd)
+            if os.name == 'posix':
+                env['HOME'] = str(self.profile)
+            env.update({f'XDG_{name.upper()}_HOME': str(self.profile / name)
+                        for name in ('config', 'data', 'state')})
+            env.update(OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_CLAUDE_CODE='1')
+        except BaseException:
+            temporary.cleanup()
+            self._cache_directory = None
+            raise
         self.job = ManagedProcess()
         try:
             self.process = await self.job.start(
@@ -41,14 +81,21 @@ class OpenCode:
             )
         except BaseException:
             self.job.close()
+            temporary.cleanup()
+            self._cache_directory = None
             raise
         self.reader = asyncio.create_task(self.read())
         return self
 
     async def __aexit__(self, *_):
-        self.job.close()
-        await asyncio.wait_for(self.process.wait(), 10)
-        await self.reader
+        try:
+            self.job.close()
+            await asyncio.wait_for(self.process.wait(), 10)
+            await self.reader
+        finally:
+            if self._cache_directory is not None:
+                self._cache_directory.cleanup()
+                self._cache_directory = None
 
     async def send(self, message):
         self.process.stdin.write((json.dumps({'jsonrpc': '2.0', **message}) + '\n').encode())
