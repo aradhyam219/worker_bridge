@@ -77,6 +77,7 @@ reconciliation_attempts = {}
 RECONCILIATION_INTERVAL = 10
 RECONCILIATION_BATCH_SIZE = 8
 WAIT_SECONDS = 120
+DEFAULT_WAIT_SECONDS = 20
 REVIEW_SECONDS = 600
 group_observations = {}
 
@@ -1378,9 +1379,42 @@ async def worker_review_window(ctx: Context, seconds: int = 180) -> dict:
                                                    if r.state.get('supervisor') == owner)}
 
 
+WAIT_DELTA_FIELDS = ('requests', 'reported_cost_usd', 'missing_cost',
+                     'unresolved_charges', 'requests_without_generation_id')
+
+
+def accounting_snapshot(accounts):
+    return {worker_id: {field: account.get(field, 0) for field in WAIT_DELTA_FIELDS}
+            for worker_id, account in accounts.items() if account}
+
+
+def accounting_deltas(accounts, baseline):
+    baseline = baseline or {}
+    totals = {field: Decimal(0) if field == 'reported_cost_usd' else 0
+              for field in WAIT_DELTA_FIELDS}
+    deltas = {}
+    for worker_id, account in accounts.items():
+        prior = baseline.get(worker_id) or {}
+        delta = {}
+        for field in WAIT_DELTA_FIELDS:
+            if field == 'reported_cost_usd':
+                change = Decimal(str(account.get(field, 0))) - Decimal(str(prior.get(field, 0)))
+                delta[field] = float(change)
+            else:
+                change = account.get(field, 0) - prior.get(field, 0)
+                delta[field] = change
+            totals[field] += change
+        deltas[worker_id] = delta
+    totals['reported_cost_usd'] = float(totals['reported_cost_usd'])
+    return deltas, totals
+
+
 def compact_worker(run, accounting):
     verification = run.verification_job.result if run.verification_job else run.state.get('verification')
     result = {'worker_id': run.worker_id, 'status': observed_status(run)}
+    progress = str(run.state.get('progress') or '').strip()
+    if progress:
+        result['progress'] = progress[:160]
     for field in ('reason', 'attention'):
         if run.state.get(field):
             result[field] = run.state[field]
@@ -1408,8 +1442,13 @@ def compact_worker(run, accounting):
 
 @app.tool()
 async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
-                            seconds: int = WAIT_SECONDS, detailed: bool = False) -> dict:
-    """Wait for status, attention, verification or cost milestones, up to 120 seconds. Detailed state is optional."""
+                            seconds: int = DEFAULT_WAIT_SECONDS, detailed: bool = False) -> dict:
+    """Wait for actionable events with a practical default below typical client timeouts.
+
+    Routine compact rows carry small progress and per wait cost and request deltas
+    alongside cumulative accounting. An explicit wait may run up to 120 seconds
+    within the existing bound. Detailed state is optional on demand.
+    """
     owner = supervisor(ctx)
     with project.claim(owner):
         runs = selected_runs(owner, None)
@@ -1451,12 +1490,20 @@ async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
                       milestone['reached_through_usd'], milestone['approaching_next'])
             return rows, accounts, signal, cost, milestone
 
-        initial = group_observations.get(owner)
+        stored = group_observations.get(owner)
+        if isinstance(stored, tuple) and len(stored) == 2 and isinstance(stored[1], dict):
+            initial, baseline = stored
+        elif stored is None:
+            initial = baseline = None
+        else:
+            initial, baseline = stored, {}
         until = time.monotonic() + min(max(seconds, 0), WAIT_SECONDS)
         try:
             renew_supervision(owner)
             while True:
                 rows, accounts, signal, cost, milestone = snapshot()
+                if baseline is None:
+                    baseline = accounting_snapshot(accounts)
                 unsettled = [run for run in runs if run.project_run and not run.running
                              and accounts[run.worker_id]['missing_cost']]
                 if unsettled:
@@ -1485,7 +1532,11 @@ async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
             if live_job and getattr(live_job, 'owner', None) == owner and not live_job.task.done():
                 live_job.interrupt('Supervisor group wait interrupted')
             raise
-        group_observations[owner] = signal
+        deltas, delta_total = accounting_deltas(accounts, baseline)
+        for row in rows:
+            if row['worker_id'] in deltas:
+                row['delta'] = deltas[row['worker_id']]
+        group_observations[owner] = (signal, accounting_snapshot(accounts))
         unsettled = [run for run in runs if run.project_run and not run.running
                      and accounts[run.worker_id]['missing_cost']]
         if unsettled:
@@ -1499,7 +1550,7 @@ async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
                            **{field: sum(a[field] for a in accounts.values()) for field in fields},
                            'tokens': combine_token_accounting(worker_accounting(run)['tokens']
                                                               for run in runs if run.project_run)},
-                 'milestone': milestone} if PROJECT_ROOT is not None else None
+                 'delta': delta_total, 'milestone': milestone} if PROJECT_ROOT is not None else None
         return {'workers': [public(run) for run in (runs if worker_ids is None else selected)] if detailed else
                            [row for row in rows if row['worker_id'] in selected_ids],
                 'events': changed, 'costs': costs,
