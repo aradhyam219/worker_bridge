@@ -1,148 +1,123 @@
 """CPU-aware startup admission (worker_bridge.startup) and its supervise wiring."""
 import asyncio
+import gc
+import os
 import threading
 import time
 import unittest
-from contextlib import asynccontextmanager
+import weakref
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 import tempfile
 
 from worker_bridge import server
-from worker_bridge.startup import (StartupGate, admitted_startup, effective_cpus,
-                                   parse_cpu_max, parse_slots, slots_from_env, startup_gate)
+from worker_bridge.startup import admitted_startup, startup_gate
 
 EXPECTED = 'openrouter/meta/muse-ember-1.1'
 INSTRUCTION = 'Fix the thing in the assigned scope.'
 TIMEOUT = 2
+ENV = 'WORKER_BRIDGE_STARTUP_SLOTS'
 
 
-class ParseSlotsTests(unittest.TestCase):
-    def test_default_and_invalid_are_disabled(self):
-        for value in (None, '', '   ', '0', '-3', 'banana', '2.5', 'auto2'):
-            with self.subTest(value=value):
-                self.assertIsNone(parse_slots(value, affinity=8, cpu_count=None, quota_cpus=None))
-
-    def test_positive_integer(self):
-        self.assertEqual(parse_slots('1'), 1)
-        self.assertEqual(parse_slots(' 3 '), 3)
-        self.assertEqual(slots_from_env({'WORKER_BRIDGE_STARTUP_SLOTS': '2'}), 2)
-        self.assertIsNone(slots_from_env({}))
-
-    def test_auto_is_min_of_sources_one_per_two_cpus(self):
-        # affinity 8, cpu_count 16, quota 6 -> effective 6 -> 3 slots
-        self.assertEqual(parse_slots('auto', affinity=8, cpu_count=16, quota_cpus=6), 3)
-        self.assertEqual(parse_slots('AUTO', affinity=8, cpu_count=None, quota_cpus=None), 4)
-        self.assertEqual(parse_slots('auto', affinity=None, cpu_count=5, quota_cpus=None), 2)
-        self.assertEqual(parse_slots('auto', affinity=None, cpu_count=None, quota_cpus=3.5), 1)
-
-    def test_auto_floors_at_one(self):
-        for hints in ({'affinity': 1, 'cpu_count': None, 'quota_cpus': None},
-                      {'affinity': None, 'cpu_count': 2, 'quota_cpus': None},
-                      {'affinity': None, 'cpu_count': None, 'quota_cpus': 0.5},
-                      {'affinity': None, 'cpu_count': None, 'quota_cpus': None}):
-            with self.subTest(hints=hints):
-                self.assertEqual(parse_slots('auto', **hints), 1)
-
-    def test_effective_cpus_takes_minimum_of_available_sources(self):
-        self.assertEqual(effective_cpus(affinity=8, cpu_count=4, quota_cpus=None), 4)
-        self.assertEqual(effective_cpus(affinity=None, cpu_count=None, quota_cpus=2.5), 2.5)
-        self.assertIsNone(effective_cpus(affinity=None, cpu_count=None, quota_cpus=None))
-        self.assertEqual(effective_cpus(affinity=None, cpu_count=None, quota_cpus=None,
-                                        cpu_max_text='300000 100000'), 3.0)
-
-    def test_parse_cpu_max_cgroup_v2(self):
-        self.assertEqual(parse_cpu_max('200000 100000\n'), 2.0)
-        self.assertEqual(parse_cpu_max('50000 100000'), 0.5)
-        self.assertEqual(parse_cpu_max('400000'), 4.0)
-        self.assertIsNone(parse_cpu_max('max 100000'))
-        self.assertIsNone(parse_cpu_max('garbage'))
-        self.assertIsNone(parse_cpu_max(''))
-        self.assertIsNone(parse_cpu_max(None))
+async def available_slots(semaphore):
+    """Count immediately-acquireable slots without relying on internals."""
+    held = 0
+    try:
+        while held < 16:
+            try:
+                await asyncio.wait_for(semaphore.acquire(), 0.05)
+            except TimeoutError:
+                break
+            held += 1
+        return held
+    finally:
+        for _ in range(held):
+            semaphore.release()
 
 
-class StartupGateTests(unittest.IsolatedAsyncioTestCase):
-    async def test_second_acquire_waits_with_one_slot(self):
-        gate = StartupGate(1)
-        first = await gate.acquire()
-        waiter = asyncio.create_task(gate.acquire())
-        await asyncio.sleep(0)
-        self.assertFalse(waiter.done())
-        self.assertEqual(gate.waiting, 1)
-        first.release()
-        second = await asyncio.wait_for(waiter, TIMEOUT)
-        second.release()
-        self.assertEqual(gate.available, 1)
-
-    async def test_two_slots_admit_two_before_waiting(self):
-        gate = StartupGate(2)
-        first = await gate.acquire()
-        second = await gate.acquire()
-        waiter = asyncio.create_task(gate.acquire())
-        await asyncio.sleep(0)
-        self.assertFalse(waiter.done())
-        first.release()
-        third = await asyncio.wait_for(waiter, TIMEOUT)
-        second.release()
-        third.release()
-        self.assertEqual(gate.available, 2)
-
-    async def test_double_release_does_not_create_a_slot(self):
-        gate = StartupGate(1)
-        token = await gate.acquire()
-        token.release()
-        token.release()
-        self.assertTrue(token.released)
-        self.assertEqual(gate.available, 1)
-        held = await gate.acquire()
-        waiter = asyncio.create_task(gate.acquire())
-        await asyncio.sleep(0)
-        self.assertFalse(waiter.done())
-        held.release()
-        (await asyncio.wait_for(waiter, TIMEOUT)).release()
-
-    async def test_cancelled_waiter_does_not_leak_or_block_next(self):
-        gate = StartupGate(1)
-        held = await gate.acquire()
-        waiter = asyncio.create_task(gate.acquire())
-        await asyncio.sleep(0)
-        waiter.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await waiter
-        held.release()
-        self.assertEqual(gate.waiting, 0)
-        nxt = await asyncio.wait_for(gate.acquire(), TIMEOUT)
-        nxt.release()
-        self.assertEqual(gate.available, 1)
-
-    async def test_wait_is_bounded_by_caller_deadline(self):
-        gate = StartupGate(1)
-        held = await gate.acquire()
-        loop = asyncio.get_running_loop()
-        with self.assertRaises(TimeoutError):
-            async with asyncio.timeout_at(loop.time() + 0.05):
-                await gate.acquire()
-        held.release()
-        token = await asyncio.wait_for(gate.acquire(), TIMEOUT)
-        token.release()
-
-    async def test_env_gate_is_cached_per_loop_and_value(self):
-        with mock.patch.dict('os.environ', {'WORKER_BRIDGE_STARTUP_SLOTS': '1'}):
-            first = startup_gate()
-            self.assertIs(first, startup_gate())
-            self.assertEqual(first.slots, 1)
-        with mock.patch.dict('os.environ', {'WORKER_BRIDGE_STARTUP_SLOTS': '2'}):
-            second = startup_gate()
-            self.assertIsNot(first, second)
-            self.assertEqual(second.slots, 2)
+class EnvGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_and_invalid_are_disabled(self):
+        for value in ('', '   ', '0', '-3', 'banana', '2.5', 'auto2'):
+            with self.subTest(value=value), \
+                    mock.patch.dict('os.environ', {ENV: value}):
+                self.assertIsNone(startup_gate())
         with mock.patch.dict('os.environ', {}, clear=True):
             self.assertIsNone(startup_gate())
 
-    async def test_env_auto_gate_uses_injected_cpu_hints(self):
-        with mock.patch.dict('os.environ', {'WORKER_BRIDGE_STARTUP_SLOTS': 'auto'}):
-            gate = startup_gate(affinity=8, cpu_count=16, quota_cpus=6)
-            self.assertEqual(gate.slots, 3)
+    async def test_positive_integer_and_per_value_cache(self):
+        with mock.patch.dict('os.environ', {ENV: ' 1 '}):
+            first = startup_gate()
+            self.assertIs(first, startup_gate())
+            self.assertEqual(await available_slots(first), 1)
+        with mock.patch.dict('os.environ', {ENV: '2'}):
+            second = startup_gate()
+            self.assertIsNot(first, second)
+            self.assertEqual(await available_slots(second), 2)
+
+    async def _auto_slots(self, affinity, cpu_count, cgroup):
+        def getaffinity(_pid):
+            if affinity is None:
+                raise OSError('no affinity')
+            return set(range(affinity))
+
+        patches = ExitStack()
+        patches.enter_context(mock.patch.dict('os.environ', {ENV: 'auto'}))
+        patches.enter_context(mock.patch.object(
+            os, 'sched_getaffinity', getaffinity, create=True))
+        patches.enter_context(mock.patch.object(
+            os, 'cpu_count', return_value=cpu_count))
+        if isinstance(cgroup, BaseException):
+            patches.enter_context(mock.patch.object(
+                Path, 'read_text', side_effect=cgroup))
+        else:
+            patches.enter_context(mock.patch.object(
+                Path, 'read_text', return_value=cgroup))
+        with patches:
+            return await available_slots(startup_gate())
+
+    async def test_auto_is_min_of_sources_one_per_two_cpus(self):
+        cases = [
+            # affinity, cpu_count, cpu.max -> effective -> slots
+            ((8, 16, '600000 100000'), 3),
+            ((8, None, 'max 100000'), 4),
+            ((None, 5, OSError('no cgroup')), 2),
+            ((None, None, '350000 100000'), 1),
+            ((None, None, OSError('no cgroup')), 1),  # fail-closed floor
+            ((1, 1, 'garbage'), 1),
+        ]
+        for (affinity, cpu_count, cgroup), expected in cases:
+            with self.subTest(affinity=affinity, cpu_count=cpu_count, cgroup=cgroup):
+                self.assertEqual(
+                    await self._auto_slots(affinity, cpu_count, cgroup), expected)
+
+
+class PerLoopGateTests(unittest.TestCase):
+    def test_gate_reused_within_a_loop_only(self):
+        async def capture_two():
+            with mock.patch.dict('os.environ', {ENV: '1'}):
+                return startup_gate(), startup_gate()
+
+        first, again = asyncio.run(capture_two())
+        self.assertIs(first, again)
+        other, _ = asyncio.run(capture_two())
+        self.assertIsNot(first, other)
+
+    def test_closed_loop_is_not_retained(self):
+        async def capture():
+            with mock.patch.dict('os.environ', {ENV: '1'}):
+                startup_gate()
+                return weakref.ref(asyncio.get_running_loop())
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop_ref = loop.run_until_complete(capture())
+        finally:
+            loop.close()
+        del loop
+        gc.collect()
+        self.assertIsNone(loop_ref())
 
 
 class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
@@ -164,7 +139,7 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
             return worker
 
     async def test_slot_released_before_body_so_startups_overlap_prompts(self):
-        gate = StartupGate(1)
+        gate = asyncio.Semaphore(1)
         calls = []
         first_body = asyncio.Event()
         allow_first_body = asyncio.Event()
@@ -183,31 +158,20 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(first_body.wait(), TIMEOUT)
         # First startup is done (session open) but its body/prompt is blocked:
         # a one-slot second startup may now proceed.
-        second = await asyncio.wait_for(self._admitted_once(gate, calls), TIMEOUT)
-        self.assertEqual(second.session, 'sess')
+        second = await asyncio.wait_for(self._run_admitted(gate, calls, 'second'), TIMEOUT)
+        self.assertEqual(second.session, 'sess-second')
         self.assertFalse(allow_first_body.is_set())
         allow_first_body.set()
         await asyncio.wait_for(first, TIMEOUT)
-        self.assertEqual(gate.available, 1)
-
-    async def _admitted_once(self, gate, calls):
-        @asynccontextmanager
-        async def session():
-            calls.append('open2')
-            yield SimpleNamespace(session='sess')
-
-        async with admitted_startup(gate, None, session) as worker:
-            return worker
+        self.assertEqual(await available_slots(gate), 1)
 
     async def test_before_runs_under_slot(self):
-        gate = StartupGate(1)
+        gate = asyncio.Semaphore(1)
         calls = []
         before_release = asyncio.Event()
 
-        async def first():
-            return await self._run_admitted(gate, calls, 'first', before_gate=before_release)
-
-        task = asyncio.create_task(first())
+        task = asyncio.create_task(
+            self._run_admitted(gate, calls, 'first', before_gate=before_release))
         await asyncio.sleep(0)
         second = asyncio.create_task(self._run_admitted(gate, calls, 'second'))
         await asyncio.sleep(0)
@@ -217,9 +181,10 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(second, TIMEOUT)
         self.assertEqual(calls, [('first', 'before'), ('first', 'open'), ('first', 'body'),
                                  ('second', 'before'), ('second', 'open'), ('second', 'body')])
+        self.assertEqual(await available_slots(gate), 1)
 
-    async def test_before_error_releases_slot(self):
-        gate = StartupGate(1)
+    async def test_before_error_releases_slot_exactly_once(self):
+        gate = asyncio.Semaphore(1)
         calls = []
 
         async def boom():
@@ -233,19 +198,20 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             async with admitted_startup(gate, boom, session):
                 pass
-        token = await asyncio.wait_for(gate.acquire(), TIMEOUT)
-        token.release()
+        # Exactly one slot is available again (not zero, not inflated).
+        self.assertEqual(await available_slots(gate), 1)
+        worker = await asyncio.wait_for(self._run_admitted(gate, calls, 'only'), TIMEOUT)
+        self.assertEqual(worker.session, 'sess-only')
 
     async def test_session_open_error_releases_slot(self):
-        gate = StartupGate(1)
+        gate = asyncio.Semaphore(1)
         calls = []
         with self.assertRaises(RuntimeError):
             await self._run_admitted(gate, calls, 'first', session_error=RuntimeError('open failed'))
-        token = await asyncio.wait_for(gate.acquire(), TIMEOUT)
-        token.release()
+        self.assertEqual(await available_slots(gate), 1)
 
     async def test_cancel_during_before_releases_slot(self):
-        gate = StartupGate(1)
+        gate = asyncio.Semaphore(1)
         started = asyncio.Event()
         never = asyncio.Event()
 
@@ -257,17 +223,56 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
         async def session():
             yield SimpleNamespace(session='sess')
 
-        task = asyncio.create_task(self._enter(gate, before, session))
+        async def enter():
+            async with admitted_startup(gate, before, session):
+                pass
+
+        task = asyncio.create_task(enter())
         await asyncio.wait_for(started.wait(), TIMEOUT)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        token = await asyncio.wait_for(gate.acquire(), TIMEOUT)
-        token.release()
+        self.assertEqual(await available_slots(gate), 1)
 
-    async def _enter(self, gate, before, session):
-        async with admitted_startup(gate, before, session):
-            pass
+    async def test_cancel_during_open_releases_slot(self):
+        gate = asyncio.Semaphore(1)
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        @asynccontextmanager
+        async def session():
+            started.set()
+            await never.wait()
+            yield SimpleNamespace(session='sess')
+
+        async def enter():
+            async with admitted_startup(gate, None, session):
+                pass
+
+        task = asyncio.create_task(enter())
+        await asyncio.wait_for(started.wait(), TIMEOUT)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(await available_slots(gate), 1)
+
+    async def test_cancel_while_waiting_for_slot_does_not_leak(self):
+        gate = asyncio.Semaphore(1)
+        calls = []
+        before_release = asyncio.Event()
+        first = asyncio.create_task(
+            self._run_admitted(gate, calls, 'first', before_gate=before_release))
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(self._run_admitted(gate, calls, 'waiter'))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        before_release.set()
+        await asyncio.wait_for(first, TIMEOUT)
+        self.assertEqual(await available_slots(gate), 1)
+        worker = await asyncio.wait_for(self._run_admitted(gate, calls, 'next'), TIMEOUT)
+        self.assertEqual(worker.session, 'sess-next')
 
     async def test_disabled_gate_still_runs_startup(self):
         calls = []
