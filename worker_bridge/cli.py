@@ -11,6 +11,8 @@ import sys
 
 from worker_bridge.installation import HOME, RUNTIME, EXE
 
+ZEN_RETENTION_WARNING = 'Free · Third-party availability · Data retention may apply'
+
 
 def credential(action, *, allow_unresolved=False):
     from worker_bridge.host import read_key
@@ -172,10 +174,44 @@ def _policy_locked(args, root, project_id, runs):
         elif args.clear_confirmation:
             candidate['strict_account_confirmed'] = False
             candidate['strict_key_fingerprint'] = None
+        # getattr defaults keep pre-Zen callers (old arg objects) working.
+        zen_models = getattr(args, 'zen_models', None)
+        accept_zen_retention = getattr(args, 'accept_zen_retention', False)
+        disable_zen = getattr(args, 'disable_zen', False)
+        blocked_models = getattr(args, 'blocked_models', None)
+        clear_blocked_models = getattr(args, 'clear_blocked_models', False)
+        consenting_zen = False
+        if disable_zen and zen_models is not None:
+            raise ValueError('--disable-zen cannot be combined with --zen-models')
+        if accept_zen_retention and zen_models is None:
+            raise ValueError('--accept-zen-retention requires --zen-models')
+        if zen_models is not None:
+            if not accept_zen_retention:
+                raise ValueError('--zen-models requires --accept-zen-retention (%s)'
+                                 % ZEN_RETENTION_WARNING)
+            parsed_zen = [model for model in (part.strip() for part in zen_models.split(',')) if model]
+            if not parsed_zen:
+                raise ValueError('--zen-models must contain at least one explicit Zen model ID')
+            candidate['zen_models'] = parsed_zen
+            consenting_zen = True
+        elif disable_zen:
+            candidate.pop('zen_models', None)
+        if clear_blocked_models and blocked_models is not None:
+            raise ValueError('--clear-blocked-models cannot be combined with --blocked-models')
+        if blocked_models is not None:
+            parsed_blocked = [model for model in
+                              (part.strip() for part in blocked_models.split(',')) if model]
+            if not parsed_blocked:
+                raise ValueError('--blocked-models must contain at least one explicit model ID')
+            candidate['blocked_models'] = parsed_blocked
+        elif clear_blocked_models:
+            candidate.pop('blocked_models', None)
         candidate = normalize_policy(candidate)
         require_approval_when_protected(project_id, 'privacy', current, candidate,
                                         _load_approval(args.approval_file), project_root=root, runs_dir=runs)
         saved = save_project_policy(file, candidate)
+        if consenting_zen:
+            print('Warning: Zen consent recorded. %s.' % ZEN_RETENTION_WARNING, file=sys.stderr)
         print(json.dumps({key: value for key, value in saved.items()
                           if key != 'strict_key_fingerprint'}, indent=2))
     else:
@@ -287,6 +323,17 @@ def main():
     privacy.add_argument('--confirm-strict', action='store_true',
                          help='Bind strict ZDR to the locally configured credential fingerprint')
     privacy.add_argument('--clear-confirmation', action='store_true')
+    privacy.add_argument('--zen-models',
+                         help='Comma-separated explicit Zen model IDs to consent to '
+                              '(requires --accept-zen-retention)')
+    privacy.add_argument('--accept-zen-retention', action='store_true',
+                         help='Acknowledge: Free · Third-party availability · Data retention may apply')
+    privacy.add_argument('--disable-zen', action='store_true',
+                         help='Revoke all Zen model consent for this project')
+    privacy.add_argument('--blocked-models',
+                         help='Comma-separated explicit full model IDs to block')
+    privacy.add_argument('--clear-blocked-models', action='store_true',
+                         help='Remove all model blocks for this project')
     privacy.add_argument('--approval-file', type=Path)
     execution = policy_sub.add_parser('execution')
     execution.add_argument('repository', type=Path)

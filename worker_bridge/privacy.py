@@ -4,12 +4,27 @@ import re
 
 from worker_bridge import state_store
 
+_MODEL_ID = re.compile(r'[a-z0-9_.-]+(?:/[a-z0-9_.-]+)+(?::[a-z0-9_.-]+)?')
+
+
+def _normalize_model_ids(value, field):
+    """Sorted explicit full model IDs, or None when absent/empty (omitted)."""
+    if value is None:
+        return None
+    if (not isinstance(value, list)
+            or any(not isinstance(model, str) or not _MODEL_ID.fullmatch(model)
+                   for model in value)):
+        raise ValueError('%s must contain explicit full model IDs' % field)
+    models = sorted(set(value))
+    return models or None
+
 
 def normalize_policy(policy=None):
     if policy is None:
         policy = {}
     if not isinstance(policy, dict) or set(policy) - {
-            'mode', 'allowed_routes', 'strict_account_confirmed', 'strict_key_fingerprint'}:
+            'mode', 'allowed_routes', 'strict_account_confirmed', 'strict_key_fingerprint',
+            'zen_models', 'blocked_models'}:
         raise ValueError('Unknown privacy policy fields')
     mode = policy.get('mode', 'standard')
     if mode not in ('standard', 'strict_zdr'):
@@ -31,8 +46,25 @@ def normalize_policy(policy=None):
                        for route in routes)):
             raise ValueError('allowed_routes must contain explicit provider route IDs')
         routes = sorted(set(routes))
-    return {'mode': mode, 'allowed_routes': routes, 'strict_account_confirmed': confirmed,
-            'strict_key_fingerprint': fingerprint}
+    zen_models = _normalize_model_ids(policy.get('zen_models'), 'zen_models')
+    if zen_models:
+        # Imported here, only for a non-empty consent list: a missing Zen
+        # module or an unlisted model must fail closed, never default-allow.
+        try:
+            from worker_bridge.zen import MODELS
+        except Exception as error:
+            raise ValueError('Zen model consent cannot be verified without worker_bridge.zen') from error
+        if not set(zen_models).issubset(MODELS):
+            raise ValueError('zen_models must contain explicit approved Zen model IDs')
+    blocked_models = _normalize_model_ids(policy.get('blocked_models'), 'blocked_models')
+    normalized = {'mode': mode, 'allowed_routes': routes, 'strict_account_confirmed': confirmed,
+                  'strict_key_fingerprint': fingerprint}
+    # Omit empty new fields so policies without Zen/block consent keep the old shape.
+    if zen_models:
+        normalized['zen_models'] = zen_models
+    if blocked_models:
+        normalized['blocked_models'] = blocked_models
+    return normalized
 
 
 def patch_policy(current_policy, patch):
@@ -40,8 +72,9 @@ def patch_policy(current_policy, patch):
 
     Omitted fields keep their current values (including strict confirmation
     and its fingerprint); a field present with ``None`` is an explicit clear
-    (only meaningful for ``allowed_routes`` -- ``None`` for the other fields
-    fails normalization rather than silently resetting to a default).
+    (meaningful for ``allowed_routes``/``zen_models``/``blocked_models`` --
+    ``None`` for the other fields fails normalization rather than silently
+    resetting to a default).
     No monotonicity check is done here; see :func:`policy_relaxations`.
     Clearing ``strict_account_confirmed`` also clears the fingerprint, since
     a fingerprint without confirmation is not a valid policy.
@@ -49,14 +82,22 @@ def patch_policy(current_policy, patch):
     if not isinstance(patch, dict):
         raise ValueError('Privacy policy patch must be an object')
     unknown = set(patch) - {'mode', 'allowed_routes', 'strict_account_confirmed',
-                            'strict_key_fingerprint'}
+                            'strict_key_fingerprint', 'zen_models', 'blocked_models'}
     if unknown:
         raise ValueError('Unknown privacy policy fields')
-    merged = dict(normalize_policy(current_policy))
+    current = normalize_policy(current_policy)
+    merged = dict(current)
     merged.update(patch)
     if merged.get('strict_account_confirmed') is False and 'strict_account_confirmed' in patch:
         merged['strict_key_fingerprint'] = patch.get('strict_key_fingerprint')
-    return normalize_policy(merged)
+    normalized = normalize_policy(merged)
+    # MCP patching (the only caller of patch_policy) must never add Zen
+    # consent, even with a signed approval: that consent is human-CLI only.
+    # Narrowing/removing zen_models (revocation) remains allowed.
+    if not set(normalized.get('zen_models', ())).issubset(current.get('zen_models', ())):
+        raise ValueError('Zen model consent cannot be added via MCP; use the human-only '
+                         'local policy CLI')
+    return normalized
 
 
 def policy_relaxations(old_policy, new_policy):
@@ -68,6 +109,10 @@ def policy_relaxations(old_policy, new_policy):
     if old['allowed_routes'] is not None and (
             new['allowed_routes'] is None or not set(new['allowed_routes']).issubset(old['allowed_routes'])):
         relaxations.append('allowed_routes')
+    if not set(new.get('zen_models', ())).issubset(old.get('zen_models', ())):
+        relaxations.append('zen_models')
+    if not set(old.get('blocked_models', ())).issubset(new.get('blocked_models', ())):
+        relaxations.append('blocked_models')
     if new['strict_account_confirmed'] and not old['strict_account_confirmed']:
         relaxations.append('strict_account_confirmed')  # a new confirmation is never self-service
     elif old['strict_account_confirmed'] and not new['strict_account_confirmed']:
@@ -103,6 +148,10 @@ def merge_policy(project_policy, worker_policy=None):
     if (worker['strict_account_confirmed'] and not project['strict_account_confirmed']
             or worker['strict_key_fingerprint'] != project['strict_key_fingerprint']):
         raise ValueError('Confirm the account ZDR-only setting in the project privacy policy first')
+    if not set(worker.get('zen_models', ())).issubset(project.get('zen_models', ())):
+        raise ValueError('A worker cannot broaden the project Zen model consent')
+    if not set(project.get('blocked_models', ())).issubset(worker.get('blocked_models', ())):
+        raise ValueError('A worker cannot remove project model blocks')
     return worker
 
 
