@@ -27,7 +27,7 @@ from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
 from worker_bridge import integration, isolation_floor, project as git_project, state_store
 from worker_bridge.provider import MODEL, ScriptedProvider, config
-from worker_bridge.verification import SUPERVISION_SECONDS, Verification
+from worker_bridge.verification import SUPERVISION_SECONDS, Verification, read_only_report
 
 
 if SOURCE:
@@ -1566,7 +1566,9 @@ def start_verification(run, owner, timeout_seconds):
         raise ValueError('Wait for the worker or existing verification to finish')
     if timeout_seconds < 1:
         raise ValueError('Set a positive verification deadline')
-    _, digest = run.candidate()
+    patch, digest = run.candidate()
+    integrity_only = bool(run.project_run and read_only_report(
+        run.state.get('edit_paths'), run.state.get('checks'), patch))
     project.acquire(owner)
     try:
         def finished(result):
@@ -1593,7 +1595,8 @@ def start_verification(run, owner, timeout_seconds):
         else:
             kwargs['execution'] = 'native'
         run.verification_job = Verification(run.cwd, run.state['checks'], lambda: run.candidate()[1],
-                                            digest, run.directory, timeout_seconds, finished, **kwargs)
+                                            digest, run.directory, timeout_seconds, finished,
+                                            integrity_only=integrity_only, **kwargs)
         run.state['verification'] = {**run.verification_job.result, 'sha256': digest}
         run.save()
     except BaseException:
@@ -1699,6 +1702,14 @@ async def worker_accept(worker_id: str, sha256: str, ctx: Context) -> dict:
             raise ValueError('The unexported isolated candidate was discarded and cannot be accepted')
         if run.isolated and run.state.get('export_pending'):
             raise ValueError('Recover and export the isolated candidate before acceptance')
+        if verification.get('integrity_only') or verification.get('kind') == 'integrity_only':
+            # Integrity-only acceptance is for explicit read-only reports only:
+            # no patch, empty edit_paths and no checks, fingerprint re-verified
+            # by the candidate/sha256 checks below. Edits with no tests fail.
+            if not run.project_run or not read_only_report(
+                    run.state.get('edit_paths'), run.state.get('checks'), run.candidate()[0]):
+                raise ValueError('Integrity-only verification applies only to a read-only report '
+                                 'with no patch, no edit paths and no checks')
         reviewable = run.state['status'] == 'ready_for_review' or (run.project_run and
                      run.state['status'] == 'needs_attention' and run.state['reason'] == BUDGET_EXHAUSTED)
         if (not reviewable or run.running or run.verifying

@@ -10,15 +10,26 @@ from worker_bridge.python_checks import config_digest, verifier_config
 SUPERVISION_SECONDS = 60
 
 
+def read_only_report(edit_paths, checks, patch):
+    """Explicit read-only report: nothing editable, nothing to run, no patch."""
+    return not edit_paths and not checks and not patch
+
+
 class Verification:
     def __init__(self, cwd, commands, fingerprint, expected, directory, timeout, finished,
-                 execute_command=verify_command, execution='native', image=None, verifier=None):
+                 execute_command=verify_command, execution='native', image=None, verifier=None,
+                 integrity_only=False):
         self.lease_until = time.monotonic() + SUPERVISION_SECONDS
         self.reason = None
+        # Integrity-only applies only with no commands; the generic empty
+        # case (and edits with no tests) must still fail below.
+        self.integrity_only = bool(integrity_only and not commands)
         verifier = verifier or verifier_config(cwd, commands, execution=execution, image=image)
         self.result = {'status': 'running', 'passed': False, 'fingerprint': expected,
                        'checks': [], 'timeout_seconds': timeout, 'started_at': time.time(),
                        'verifier': verifier, 'verifier_digest': config_digest(verifier)}
+        if self.integrity_only:
+            self.result.update(integrity_only=True, kind='integrity_only', label='integrity-only')
         self.logs = directory / ('checks-' + uuid.uuid4().hex)
         self.logs.mkdir()
 
@@ -32,6 +43,8 @@ class Verification:
                 self.result['checks'].append({'argv': argv, **result})
                 if fingerprint() != expected:
                     raise ValueError('Candidate changed during verification')
+            if not commands and fingerprint() != expected:
+                raise ValueError('Candidate changed during verification')
 
         self.task = asyncio.create_task(self.execute(check, timeout))
         self.task.add_done_callback(lambda _: finished(self.result))
@@ -48,6 +61,10 @@ class Verification:
                 pending.result()
             passed = bool(self.result['checks']) and all(
                 result.get('passed') for result in self.result['checks'])
+            if self.integrity_only and not self.result['checks']:
+                # Fingerprint held (checked in check()); no tests were run,
+                # so this passes as integrity-only only, never as a test pass.
+                passed = True
             self.result.update(status='passed' if passed else 'failed', passed=passed)
         except asyncio.CancelledError:
             self.result.update(status='cancelled', reason=self.reason or 'Supervisor cancelled')

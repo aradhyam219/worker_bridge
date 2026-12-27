@@ -276,6 +276,9 @@ async def main():
             await ready(worker)
             report = await invoke('worker_result', worker_id=worker, verify_candidate=True)
             assert not report['patch'] and 'VALUE is 3' in report['summary'], report
+            assert (report['verification']['passed'] and report['verification'].get('integrity_only')
+                    and report['verification'].get('label') == 'integrity-only'
+                    and not report['verification']['checks']), report['verification']
             assert updated_skill_marker in json.dumps(fake.requests[-1]['messages'])
             assert initial_skill_marker not in json.dumps(fake.requests[-1]['messages'])
             assert (await invoke('worker_accept', worker_id=worker, sha256=report['sha256']))['status'] == 'accepted'

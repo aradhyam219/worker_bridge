@@ -12,7 +12,7 @@ from unittest.mock import patch
 from worker_bridge import python_checks
 from worker_bridge.fixture import git, verify_command
 from worker_bridge.project import candidate as project_candidate
-from worker_bridge.verification import Verification
+from worker_bridge.verification import Verification, read_only_report
 
 PY = sys.executable
 try:
@@ -443,6 +443,60 @@ class BindingTests(ProjectCase):
         after = python_checks.verifier_config(self.root, [[PY, '-m', 'unittest']])
         self.assertNotEqual(python_checks.config_digest(before), python_checks.config_digest(after))
         self.assertTrue(after['explicit_roots'])
+
+
+class IntegrityOnlyTests(ProjectCase):
+    async def run_job(self, commands, fingerprint=lambda: 'x', expected='x', integrity_only=False):
+        done = asyncio.Event()
+        job = Verification(self.root, commands, fingerprint, expected, Path(self.directory.name),
+                           30, lambda result: done.set(), integrity_only=integrity_only)
+        await asyncio.wait_for(done.wait(), 30)
+        return job.result
+
+    def test_read_only_report_distinction(self):
+        self.assertTrue(read_only_report([], [], b''))
+        self.assertTrue(read_only_report(None, None, ''))
+        self.assertFalse(read_only_report(['app.py'], [], b''))  # edit with no tests
+        self.assertFalse(read_only_report([], [[PY, '-B', 'verify.py']], b''))
+        self.assertFalse(read_only_report([], [], b'patch'))
+
+    async def test_integrity_only_empty_passes_labelled_without_checks(self):
+        result = await self.run_job([], integrity_only=True)
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(result['fingerprint'], 'x')
+        self.assertEqual(result['checks'], [])
+        self.assertTrue(result['integrity_only'])
+        self.assertEqual(result['kind'], 'integrity_only')
+        self.assertEqual(result['label'], 'integrity-only')
+
+    async def test_generic_empty_still_fails(self):
+        result = await self.run_job([])
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['status'], 'failed')
+        self.assertFalse(result.get('integrity_only'))
+
+    async def test_integrity_only_changed_fingerprint_fails(self):
+        calls = []
+        def fingerprint():
+            calls.append(1)
+            return 'x' if len(calls) == 1 else 'y'
+        result = await self.run_job([], fingerprint=fingerprint, integrity_only=True)
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['checks'], [])
+
+    async def test_integrity_only_does_not_rescue_commands(self):
+        # A supplied check still decides: failing command and empty test
+        # discovery fail even if integrity_only was requested.
+        result = await self.run_job([[PY, '-c', 'raise SystemExit(1)']], integrity_only=True)
+        self.assertFalse(result['passed'], result)
+        self.assertFalse(result.get('integrity_only'))
+        self.write('tests/.keep', '')
+        result = await self.run_job(
+            [[PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.']], integrity_only=True)
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['checks'][0]['check']['counts']['run'], 0)
 
 
 if __name__ == '__main__':
