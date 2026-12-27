@@ -25,7 +25,7 @@ from worker_bridge.privacy import (load_project_policy, save_project_policy, mer
 from worker_bridge.approvals import require_approval
 from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
-from worker_bridge import integration, project as git_project
+from worker_bridge import integration, isolation_floor, project as git_project
 from worker_bridge.provider import MODEL, ScriptedProvider, config
 from worker_bridge.verification import SUPERVISION_SECONDS, Verification
 
@@ -784,6 +784,7 @@ def claim_project_work(owner):
             recovery.save()
         elif state['supervisor'] != owner and state['status'] in ('running', 'needs_attention', 'ready_for_review'):
             raise ValueError('Another supervising chat has unfinished work in this repository')
+    return supervisor_state
 
 
 @app.tool()
@@ -940,6 +941,16 @@ def load_execution_policy():
         'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5-verifier1'}
 
 
+def open_supervisor_state():
+    """The current open supervisor session state (one read), or None.
+
+    Closed/missing sessions have no floor; project policy controls them.
+    Callers that already loaded this state pass it directly instead.
+    """
+    state = integration.load(RUNS / 'supervisor.json')
+    return state if state and not state.get('closed') else None
+
+
 @app.tool()
 async def worker_privacy(ctx: Context, policy: dict | None = None, approval: dict | None = None) -> dict:
     """Read or patch the project routing policy. Changes require prior user authorization.
@@ -1089,6 +1100,11 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                 git_project.require_commit(PROJECT_ROOT, base)
                 if not integration.ancestor(PROJECT_ROOT, base, pinned_head):
                     raise ValueError('Worker base is outside the supervisor history')
+        # Session floor, checked after all awaits against the workspace state
+        # already loaded above (no re-read): native dispatch is refused while
+        # this open session is pinned, even under a native-default policy.
+        # A closed/absent session has no pin; policy controls it.
+        isolation_floor.require(workspace, selected_execution, image, 'dispatch')
         worker_id = uuid.uuid4().hex
         directory = RUNS / worker_id
         directory.mkdir()
@@ -1167,9 +1183,15 @@ async def worker_message(worker_id: str, instruction: str, ctx: Context) -> dict
         if run.state.get('environment_released'):
             raise ValueError('The isolated environment was released; start a new worker')
         if run.project_run:
-            claim_project_work(owner)
+            current_supervisor = claim_project_work(owner)
             if load_execution_policy()['mode'] == 'isolated' and not run.isolated:
                 raise ValueError('The project now requires isolation; start a new isolated worker')
+            # A stale native worker (started before the pin existed) cannot
+            # resume in a pinned open session, even under a native policy.
+            # Reuses the supervisor state claim_project_work already loaded.
+            isolation_floor.require(current_supervisor,
+                                    'isolated' if run.isolated else 'native',
+                                    run.state.get('image'), 'resuming a worker')
             saved = normalize_policy(run.state['settings'].get('privacy'))
             if merge_policy(load_project_policy(RUNS / 'privacy.json'), saved) != saved:
                 raise ValueError('The saved worker no longer satisfies the project privacy policy')
@@ -1509,6 +1531,12 @@ def start_verification(run, owner, timeout_seconds):
             finally:
                 project.release()
 
+        # Verification executes candidate code: refuse native verification
+        # for a stale native worker while the open session is pinned.
+        if run.project_run:
+            isolation_floor.require(open_supervisor_state(),
+                                    'isolated' if run.isolated else 'native',
+                                    run.state.get('image'), 'verifying a worker')
         kwargs = {}
         if run.isolated:
             workspace = run.isolated_workspace()
@@ -1618,6 +1646,10 @@ async def worker_accept(worker_id: str, sha256: str, ctx: Context) -> dict:
         verification = run.state['verification'] or {}
         if run.project_run and load_execution_policy()['mode'] == 'isolated' and not run.isolated:
             raise ValueError('This project requires an isolated worker')
+        if run.project_run:
+            isolation_floor.require(open_supervisor_state(),
+                                    'isolated' if run.isolated else 'native',
+                                    run.state.get('image'), 'accepting a worker')
         if run.state.get('discarded_unexported'):
             raise ValueError('The unexported isolated candidate was discarded and cannot be accepted')
         if run.isolated and run.state.get('export_pending'):
@@ -1672,6 +1704,8 @@ async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, 
         evidence = run.state.get('verification') or {}
         if load_execution_policy()['mode'] == 'isolated' and not run.isolated:
             raise ValueError('This project requires an isolated worker')
+        isolation_floor.require(state, 'isolated' if run.isolated else 'native',
+                                run.state.get('image'), 'integrating a worker')
         if run.state.get('discarded_unexported'):
             raise ValueError('The unexported isolated candidate was discarded and cannot be integrated')
         if (not run.project_run or run.state.get('workspace') not in (None, state['branch'])
@@ -1701,6 +1735,13 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
         pending = state['pending']
         if pending is None or pending.get('commit') or (integration_check and not integration_check.task.done()):
             raise ValueError('Stage an integration and finish any running verification first')
+        # A native pending candidate on top of this session's isolated
+        # integrations must still be verified in isolation with the pin.
+        pending_isolated = pending.get('execution') == 'isolated'
+        if pending_isolated and not pending.get('image'):
+            raise ValueError('The pending isolated integration has no recorded image; '
+                             'resolve its image explicitly instead of falling back')
+        pinned = isolation_floor.pinned_image(state)
         project.acquire(owner)
         try:
             def finished(result):
@@ -1711,9 +1752,18 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                     project.release()
 
             kwargs = {}
-            if pending.get('execution') == 'isolated' or load_execution_policy()['mode'] == 'isolated':
+            if pending_isolated or pinned or load_execution_policy()['mode'] == 'isolated':
                 from worker_bridge.isolation import resolve_image
-                image = pending.get('image') or await asyncio.to_thread(resolve_image, load_execution_policy()['image'])
+                if pending_isolated:
+                    image = pending['image']
+                elif pinned:
+                    image = pinned
+                else:
+                    image = await asyncio.to_thread(
+                        resolve_image, load_execution_policy()['image'])
+                # pinned_image above already fails on contradictory/missing
+                # images in this session; a pending image differing from the
+                # pin is likewise refused by construction there.
                 resources = pending.get('isolated_resources')
                 if resources is None:
                     try:

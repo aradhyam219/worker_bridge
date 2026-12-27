@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from contextlib import ExitStack
 
-from worker_bridge import project
+from worker_bridge import isolation_floor, project
 from worker_bridge.fixture import git
 
 
@@ -36,6 +36,10 @@ def start(root, file, owner):
     if existing and not existing.get('closed'):
         if existing['owner'] != owner:
             raise ValueError('Another supervising chat owns the supervisor worktree')
+        # Restart of this open session: infer/persist its pin from its own rows.
+        # Closed/archived sessions are never inherited; policy controls new ones.
+        if isolation_floor.refresh(existing):
+            save(file, existing)
         return existing
     if existing:
         archive = file.parent / 'supervisor-history' / (existing['branch'].rsplit('/', 1)[-1] + '.json')
@@ -82,6 +86,12 @@ def stage(file, state, run, patch, digest, expected_head, commands):
         raise ValueError('Worker base is outside the supervisor history')
     if any(row['worker_id'] == run.worker_id and row['sha256'] == digest for row in state['integrated']):
         raise ValueError('This candidate is already integrated')
+    # Defense in depth for direct callers: this session's pin (from prior
+    # integrations in this state) blocks native staging and other images.
+    if run.state.get('execution') == 'isolated' and not run.state.get('image'):
+        raise ValueError('An isolated integration must record its execution image')
+    isolation_floor.require(state, run.state.get('execution'),
+                            run.state.get('image'), 'integration')
     require_clean(cwd)
     path = run.directory / (digest + '.patch')
     path.write_bytes(patch)
@@ -90,6 +100,7 @@ def stage(file, state, run, patch, digest, expected_head, commands):
     if run.state.get('execution') == 'isolated':
         pending.update(execution='isolated', image=run.state['image'])
     state['pending'] = pending
+    isolation_floor.refresh(state)
     save(file, state)
     try:
         # Three-way merge in a private Git index first. Conflicts leave the worktree clean for
@@ -149,18 +160,26 @@ def fingerprint(state):
 
 
 def recover(file, state):
+    # Persist this open session's pin when inferred from its pending/integrated
+    # rows (restart/recovery of an existing session; no other files are read).
+    changed = isolation_floor.refresh(state)
     pending = state['pending']
     if pending is None:
+        if changed:
+            save(file, state)
         return
     current = head(state)
     if pending.get('commit') == current:
         state['integrated'].append({**pending, 'commit': current})
         state.update(head=current, pending=None)
+        isolation_floor.refresh(state)
         save(file, state)
     elif current != pending['base']:
         raise ValueError('The supervisor branch moved outside the recorded integration')
     elif pending['status'] == 'applying':
         pending['status'] = 'needs_resolution'
+        save(file, state)
+    elif changed:
         save(file, state)
 
 
@@ -170,6 +189,13 @@ def commit(file, state, sha256, subject, body):
         raise ValueError('A one-line subject and separate commit body are required')
     if pending is None:
         raise ValueError('No integration is pending')
+    # A native pending candidate must not commit on top of an earlier
+    # isolated integration, even if it was staged before checks existed.
+    if pending.get('execution') == 'isolated' and not pending.get('image'):
+        raise ValueError('An isolated integration must record its execution image')
+    isolation_floor.require({'integrated': state.get('integrated') or []},
+                            pending.get('execution'), pending.get('image'),
+                            'committing an integration')
     current, tree = fingerprint(state)
     verification = pending.get('verification') or {}
     from worker_bridge.python_checks import verifier_config
@@ -216,6 +242,7 @@ def promote(file, state, approved_commit, expected_destination, approval=None):
         raise ValueError('The destination and approved commit have diverged')
     if current != approved_commit:
         git(destination, 'merge', '--ff-only', '--no-overwrite-ignore', approved_commit)
+    isolation_floor.refresh(state)
     state['promoted'] = approved_commit
     save(file, state)
     return {'destination': str(destination), 'branch': state['destination_branch'], 'commit': approved_commit}
