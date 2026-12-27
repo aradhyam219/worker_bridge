@@ -138,6 +138,28 @@ Include independent verification in the containment design. Compare startup time
 memory, disk usage, test execution and time to acceptance with native execution.
 The findings and design choices require a separate discussion before implementation.
 
+## Post-port follow-up priorities
+
+From `docs/POST_PORT_REVIEW.md` (proposed order items 4–6, plus the savings
+method and item 6's closing modularization note). Phases 4, 5 and 6 are
+**HIGH priority future work**; phase 7 is **LOW priority**. Existing backlog
+above/below is preserved unchanged.
+
+| Phase | Priority | Work |
+| --- | --- | --- |
+| 4. Make isolation practical | HIGH | Reproducible dependency-image example: pinned packages, same nonroot guest contract, runtime networking disabled. Native execution remains trusted on both systems; a same-user process may still reach host credentials despite a filtered environment. Local preflight for tracked secrets reporting only locations, with coverage limits stated. Restrict broker payloads to supported fields and text by default; check nested content before forwarding. Provider fetching an external URL is plausible, not demonstrated. The model necessarily receives submitted text. |
+| 5. Keep parallel work responsive | HIGH | Git calls in async paths (e.g. `worker_start_project`) can block the loop sending five-second heartbeats; guest watchdog expires after 30s. First test a slow operation alongside a healthy worker before changing concurrency. Move blocking work off the event loop retaining project serialization, cancellation cleanup and revision checks; test responsiveness and watchdog cleanup on real disconnects. |
+| 6. Control overhead, retention, chores and benchmarking | HIGH | Default routine responses to compact progress/cost deltas, detail on demand. Prefer vetted skill files when reusable, short inline guidance when smaller. Group waits interruptible and aligned with MCP timeouts. Tool caches outside the candidate instead of silently ignoring whole directories. Preview-first cleanup for closed, clean, bridge-owned checkouts; retain unpromoted commits and accounting. Benchmarking: later only, solo Codex vs Worker Bridge (never native subagents — explicitly excluded), five matched tasks, fresh sessions, identical revisions, independent acceptance; count supervisor input/cached input/output, corrections, failures, elapsed time through acceptance and external spend separately, missing counters explicit, quality/completion alongside cost; start with a single paired pilot. |
+| 7. Modularization and docs | LOW | Extract `server.py` components incrementally only after regression coverage; update docs/release notes with each extraction. No rush while the runtime contract is still moving. |
+
+**Deferred separately:** Windows-specific executable resolution and validation
+(item 2 in the review: trusted absolute tool paths per machine, excluding
+project/current-directory search entries, trusted installation start directory,
+refreshing existing registrations). Windows executable selection is
+unconfirmed at runtime and remains a code-review concern; test registration,
+replacement and tool selection on Windows and Linux when that phase is taken
+up — not folded into phases 4–7 above.
+
 ## Experiment reporting
 
 - Record model, provider, effective reasoning effort, base revision, assignments,
