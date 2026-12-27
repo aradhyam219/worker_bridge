@@ -16,6 +16,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 import uuid
@@ -23,6 +24,7 @@ import uuid
 from worker_bridge.acp import BROKER_ENV, OpenCode, child_env, tool_cache_env
 from worker_bridge.async_work import drain_to_thread
 from worker_bridge.fixture import git
+from worker_bridge.host import lock as _file_lock
 from worker_bridge.host_tools import docker_executable
 from worker_bridge.project import disposable_artifact
 
@@ -66,6 +68,23 @@ VOLUME_BUSY_TIMEOUT = 10.0
 VOLUME_BUSY_RETRY_DELAY = 0.25
 _VOLUME_BUSY_MARKERS = (b'is being used', b'has active endpoints', b'active endpoints',
                         b'volume is busy', b'in use')
+_VERIFY_VOLUME_PREFIX = 'worker-bridge-verify-'
+_VERIFY_VOLUME_RE = re.compile(r'worker-bridge-verify-([0-9a-f]{32})')
+VERIFY_VOLUME_KIND = 'ephemeral-verify'
+VERIFY_LABEL_OWNER = 'worker-bridge.owner'
+VERIFY_LABEL_KIND = 'worker-bridge.kind'
+VERIFY_LABEL_ID = 'worker-bridge.verify-id'
+VERIFY_MARKER_DIRNAME = '.verify-volumes'
+VERIFY_CLEANUP_LIMIT = 4
+VERIFY_CLEANUP_SCAN_LIMIT = 16
+VERIFY_CLEANUP_TIMEOUT = 5  # per docker call cap
+VERIFY_CLEANUP_TOTAL_TIMEOUT = 10  # whole reclaim pass, before any check
+VERIFY_RETRY_DELAY = 0.25
+_VERIFY_TRANSIENT_MARKERS = (b'cannot connect to the docker daemon',
+                             b'failed to connect to the docker daemon',
+                             b'docker daemon is not running',
+                             b'is the docker daemon running',
+                             b'connection refused')
 
 
 def normalize_resources(resources=None):
@@ -471,6 +490,125 @@ def _volume_busy(error):
     return any(marker in lowered for marker in _VOLUME_BUSY_MARKERS)
 
 
+def _transient_infra_error(error):
+    """True only for explicit Docker-daemon connectivity failures.
+
+    Walks the ``__cause__`` chain (``approved_image`` wraps daemon errors) but
+    never treats a candidate/check failure, a timeout, or a generic exit as
+    transient.  Callers only consult this before any check has started.
+    """
+    current = error
+    seen = 0
+    while current is not None and seen < 4:
+        seen += 1
+        texts = []
+        for attr in ('stderr', 'stdout'):
+            value = getattr(current, attr, None)
+            if value:
+                texts.append(value)
+        with suppress(Exception):
+            texts.append(str(current))
+        for text in texts:
+            if isinstance(text, str):
+                text = text.encode(errors='replace')
+            lowered = text.lower()
+            if any(marker in lowered for marker in _VERIFY_TRANSIENT_MARKERS):
+                return True
+        if isinstance(current, OSError) and current.errno in (11, 32, 104, 110, 111):
+            return True  # EAGAIN/EPIPE/ECONNRESET/ETIMEDOUT/ECONNREFUSED
+        current = getattr(current, '__cause__', None)
+    return False
+
+
+def _verify_volume_id(name):
+    if not isinstance(name, str):
+        return None
+    match = _VERIFY_VOLUME_RE.fullmatch(name)
+    return match.group(1) if match else None
+
+
+def _verify_labels_ok(name, labels, owner, excluded=()):
+    """Exact fail-closed label proof for one uniquely named scratch volume:
+    precisely the three labels stamped at creation, nothing more/less."""
+    suffix = _verify_volume_id(name)
+    if suffix is None or name in excluded or not owner or not isinstance(labels, Mapping):
+        return False
+    return dict(labels) == {VERIFY_LABEL_OWNER: owner,
+                            VERIFY_LABEL_KIND: VERIFY_VOLUME_KIND,
+                            VERIFY_LABEL_ID: suffix}
+
+
+async def _retry_transient_once(action):
+    """Retry one pre-check action once, only on a provably transient
+    Docker-daemon failure.  Callers wrap only ``prepare`` and labelled
+    volume creation — never process launch, where a check may already
+    have started.  Cancellation is not caught here and propagates."""
+    try:
+        return await action()
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        if not _transient_infra_error(error):
+            raise
+        await asyncio.sleep(VERIFY_RETRY_DELAY)
+        return await action()
+
+
+class _VerifyMarker:
+    """Persistent host ownership marker, locked for one verify's lifetime.
+
+    The marker lives in the workspace's private directory.  Holding its lock
+    proves the owner is alive; a marker that can be locked in cleanup, whose
+    contents match its filename/owner, is an owner that is provably gone
+    (a crash releases the lock).  The file is deleted only once the volume
+    is known gone, otherwise it stays for the next verifier to reclaim.
+    """
+
+    def __init__(self, path, handle):
+        self.path = Path(path)
+        self.handle = handle
+
+    @property
+    def volume(self):
+        return self.path.name
+
+    @classmethod
+    def create(cls, directory, owner, volume):
+        if _verify_volume_id(volume) is None or not owner or '\n' in str(owner):
+            raise ValueError(f'Invalid ephemeral verification volume: {volume!r}')
+        marker_dir = Path(directory) / VERIFY_MARKER_DIRNAME
+        if marker_dir.is_symlink():
+            raise ValueError('Ephemeral verification marker directory is a link')
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        if marker_dir.is_symlink():
+            raise ValueError('Ephemeral verification marker directory is a link')
+        path = marker_dir / volume
+        handle = path.open('x+')  # exclusive: a link/existing file fails closed
+        try:
+            handle.write(f'owner={owner}\nvolume={volume}\ncontainer={volume}-run\n')
+            handle.flush()
+            handle.seek(0)
+            _file_lock(handle)
+        except BaseException:
+            with suppress(Exception):
+                handle.close()
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+            raise
+        return cls(path, handle)
+
+    def finish(self, remove_file=False):
+        # Closing the handle releases the host lock (POSIX and Windows);
+        # unlink after close so it also works on Windows.  Idempotent, and
+        # best-effort so it is safe to call synchronously from a cancelled
+        # task's finally block where awaiting may not be possible.
+        with suppress(Exception):
+            self.handle.close()
+        if remove_file:
+            with suppress(OSError):
+                self.path.unlink(missing_ok=True)
+            with suppress(OSError):
+                self.path.parent.rmdir()  # only succeeds when empty
+
+
 async def remove_container(name, timeout=CONTAINER_REMOVE_TIMEOUT):
     try:
         await drain_to_thread(docker, 'rm', '-f', name, timeout=timeout)
@@ -512,6 +650,144 @@ async def remove_volume(name, timeout=VOLUME_REMOVE_TIMEOUT, retry_timeout=VOLUM
             await asyncio.sleep(min(retry_delay, remaining))
 
 
+def _verify_volume_labels(name, timeout):
+    """Docker labels for one volume, None if provably absent; else may raise."""
+    try:
+        raw = docker('volume', 'inspect', name, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        stderr = error.stderr or b''
+        if isinstance(stderr, str):
+            stderr = stderr.encode(errors='replace')
+        if b'no such volume' in stderr.lower():
+            return None
+        raise
+    entries = json.loads(raw)
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict) \
+            or entries[0].get('Name') != name:
+        raise ValueError(f'Unexpected volume inspect result for {name}')
+    labels = entries[0].get('Labels')
+    return labels if isinstance(labels, Mapping) else {}
+
+
+def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
+    """Reclaim at most a bounded number of proven-abandoned verify volumes.
+
+    A volume is removed only when *all* proofs hold: a private host marker
+    in this workspace whose locked contents match, labels proving this
+    workspace owns the uniquely named scratch volume, the marker lock free
+    (owner provably dead), and no container using the volume.  Any doubt,
+    docker error, or busy volume leaves the marker for a later start.
+    Persistent workspace/profile and foreign volumes have no such marker
+    here (and are also excluded by name) so they are never touched.  With
+    no markers no docker call is made at all.
+    """
+    # One total bound for the whole pass: every docker call gets only the
+    # time left, and the pass stops when it is spent (markers stay for a
+    # later start).  Closing a marker handle releases its lock.
+    deadline = time.monotonic() + VERIFY_CLEANUP_TOTAL_TIMEOUT
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('verify volume cleanup bound spent')
+        return min(VERIFY_CLEANUP_TIMEOUT, left)
+
+    marker_dir = Path(directory) / VERIFY_MARKER_DIRNAME
+    if marker_dir.is_symlink():
+        return 0
+    try:
+        candidates = []
+        for path in marker_dir.iterdir():
+            if _verify_volume_id(path.name) is None or path.name in excluded \
+                    or path.is_symlink() or not path.is_file():
+                continue
+            with suppress(OSError):
+                candidates.append((path.stat().st_mtime, path.name, path))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+    except Exception:
+        return 0
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)  # never follow a swapped-in link
+    removed = 0
+    for _mtime, _name, path in candidates[:VERIFY_CLEANUP_SCAN_LIMIT]:
+        if removed >= VERIFY_CLEANUP_LIMIT or time.monotonic() >= deadline:
+            break
+        try:
+            handle = os.fdopen(os.open(path, flags), 'r+')
+        except Exception:
+            continue
+        marker_gone = False
+        try:
+            try:
+                fields = {}
+                for line in handle.read().splitlines():
+                    if '=' in line:
+                        key, value = line.split('=', 1)
+                        fields[key] = value
+            except Exception:
+                continue
+            if fields != {'owner': owner, 'volume': path.name,
+                          'container': f'{path.name}-run'}:
+                continue
+            try:
+                handle.seek(0)
+                _file_lock(handle)  # locked => owner still alive, skip
+            except Exception:
+                continue
+            try:
+                labels = _verify_volume_labels(path.name, remaining())
+            except Exception:
+                continue
+            if labels is None:
+                marker_gone = True
+                removed += 1
+                continue
+            if not _verify_labels_ok(path.name, labels, owner, excluded):
+                continue
+            try:
+                users = docker('ps', '-a', '--filter', f'volume={path.name}',
+                               '--format', '{{.Names}}', timeout=remaining())
+            except Exception:
+                continue
+            if users.strip():
+                continue
+            try:
+                docker('volume', 'rm', path.name, timeout=remaining())
+            except subprocess.CalledProcessError as error:
+                stderr = error.stderr or b''
+                if isinstance(stderr, str):
+                    stderr = stderr.encode(errors='replace')
+                if b'no such volume' not in stderr.lower():
+                    continue
+            except Exception:
+                continue
+            marker_gone = True
+            removed += 1
+        finally:
+            with suppress(Exception):
+                handle.close()
+            if marker_gone:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+    if removed:
+        with suppress(OSError):
+            marker_dir.rmdir()
+    return removed
+
+
+async def _remove_verify_volume(volume, marker, attempted):
+    """Remove a verify volume we created, then finish its marker."""
+    gone = not attempted
+    if attempted:
+        try:
+            await remove_volume(volume)
+            gone = True
+        except Exception:
+            gone = False
+    if marker is not None:
+        with suppress(Exception):
+            marker.finish(gone)
+
+
 def _seed_bundle(trusted_base, bundle):
     trusted_base = Path(trusted_base)
     tracked = trusted_modes(trusted_base)
@@ -549,6 +825,7 @@ class IsolatedWorkspace:
         self.resources = normalize_resources(resources)
         self.isolated_resources = self.resources
         identity = hashlib.sha256(os.fsencode(str(self.directory))).hexdigest()[:32]
+        self.identity = identity
         self.volume = f'worker-bridge-{identity}-workspace'
         self.profile_volume = f'worker-bridge-{identity}-profile'
         self.actor_name = f'worker-bridge-{identity}-agent'
@@ -700,11 +977,15 @@ class IsolatedWorkspace:
     def agent(self, profile, broker_url, broker_token, on_update=lambda event: None, request_bytes=None):
         return IsolatedAgent(self, profile, broker_url, broker_token, on_update, request_bytes=request_bytes)
 
+    async def _cleanup_abandoned_verify_volumes(self):
+        await drain_to_thread(_cleanup_abandoned_verify_volumes_sync, self.directory,
+                              self.identity, (self.volume, self.profile_volume))
+
     async def verify(self, snapshot, argv, timeout, log):
         from worker_bridge.python_checks import (RUNNER_VERSION, classify, parse_trailer_file,
                                                   valid_trailer, verifier_config)
         info = classify(argv)
-        await self.prepare()
+        await _retry_transient_once(self.prepare)
         snapshot = Path(snapshot)
         if info is not None and await asyncio.to_thread(image_verifier_version, self.image) != RUNNER_VERSION:
             # Fresh image metadata is required for test checks: an outdated
@@ -719,16 +1000,38 @@ class IsolatedWorkspace:
         timeout = int(timeout if timeout is not None else 24 * 60 * 60)
         if timeout < 1:
             raise ValueError('Isolated verification timeout must be positive')
-        volume = 'worker-bridge-verify-' + uuid.uuid4().hex
+        volume = _VERIFY_VOLUME_PREFIX + uuid.uuid4().hex
         name = volume + '-run'
         temp = Path(tempfile.mkdtemp(dir=self.directory))
         prepared = False
+        marker = None
+        volume_attempted = False
         try:
+            # Immutable inputs are prepared once into this archive; retries
+            # above only re-run prepare/volume creation, never snapshot reads.
             archive = temp / 'verify.tar'
             original, expected_modes = await _run_sync(
                 _prepare_verification, snapshot, archive,
                 on_abandon=lambda: shutil.rmtree(temp, ignore_errors=True))
             prepared = True
+            # Bounded best-effort reclaim; fail-closed inside (any doubt
+            # keeps the marker), so it needs no broad catch here.
+            await self._cleanup_abandoned_verify_volumes()
+            # Synchronous marker creation: no await point, so a cancel
+            # cannot strand a half-created marker or lose its handle.
+            marker = _VerifyMarker.create(self.directory, self.identity, volume)
+            suffix = _verify_volume_id(volume)
+
+            async def create_volume():
+                nonlocal volume_attempted
+                volume_attempted = True
+                await drain_to_thread(docker, 'volume', 'create',
+                                      '--label', f'{VERIFY_LABEL_OWNER}={self.identity}',
+                                      '--label', f'{VERIFY_LABEL_KIND}={VERIFY_VOLUME_KIND}',
+                                      '--label', f'{VERIFY_LABEL_ID}={suffix}', volume,
+                                      timeout=VOLUME_REMOVE_TIMEOUT)
+
+            await _retry_transient_once(create_volume)
             with archive.open('rb') as source, Path(log).open('wb') as output:
                 process = await self.command(name, volume, 'verify', str(timeout), *argv,
                                              stdin=source, stdout=output, stderr=subprocess.STDOUT)
@@ -759,8 +1062,19 @@ class IsolatedWorkspace:
         finally:
             with suppress(Exception):
                 await _cleanup_await(remove_container(name))
-            with suppress(Exception):
-                await _cleanup_await(remove_volume(volume))
+            task = asyncio.current_task()
+            if marker is not None and task is not None and task.cancelling():
+                # Cancellation in flight: finish the marker synchronously
+                # now (no await, no leak) while volume removal continues
+                # tracked in the background via _cleanup_await.
+                with suppress(Exception):
+                    marker.finish(remove_file=True)
+                if volume_attempted:
+                    with suppress(Exception):
+                        await _cleanup_await(remove_volume(volume))
+            elif marker is not None or volume_attempted:
+                with suppress(Exception):
+                    await _cleanup_await(_remove_verify_volume(volume, marker, volume_attempted))
             if prepared:
                 await _discard_tree(temp)
 

@@ -4,10 +4,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from worker_bridge import python_checks
 from worker_bridge.fixture import git, verify_command
@@ -497,6 +498,336 @@ class IntegrityOnlyTests(ProjectCase):
             [[PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.']], integrity_only=True)
         self.assertFalse(result['passed'], result)
         self.assertEqual(result['checks'][0]['check']['counts']['run'], 0)
+
+
+class AbandonedVerifyVolumeTests(unittest.TestCase):
+    def setUp(self):
+        import worker_bridge.isolation as isolation
+        self.isolation = isolation
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.owner = 'a' * 32
+
+    def volume_name(self, number=1):
+        return f'worker-bridge-verify-{number:032x}'
+
+    def labels(self, volume, owner=None):
+        return {self.isolation.VERIFY_LABEL_OWNER: self.owner if owner is None else owner,
+                self.isolation.VERIFY_LABEL_KIND: self.isolation.VERIFY_VOLUME_KIND,
+                self.isolation.VERIFY_LABEL_ID: self.isolation._verify_volume_id(volume)}
+
+    def dead_marker(self, volume):
+        marker = self.isolation._VerifyMarker.create(self.root, self.owner, volume)
+        marker.finish(remove_file=False)
+        return self.root / self.isolation.VERIFY_MARKER_DIRNAME / volume
+
+    def cleanup(self, fake, excluded=()):
+        with patch.object(self.isolation, 'docker', fake):
+            return self.isolation._cleanup_abandoned_verify_volumes_sync(
+                self.root, self.owner, excluded)
+
+    def make_fake(self, labels=None, users='', inspect_error=None, rm_error=None):
+        calls = []
+
+        def fake(*args, timeout=60):
+            calls.append(args)
+            if args[:2] == ('volume', 'inspect'):
+                if inspect_error is not None:
+                    raise inspect_error
+                found = labels(args[2]) if callable(labels) else labels
+                return json.dumps([{'Name': args[2], 'Labels': found}])
+            if args[:2] == ('volume', 'rm'):
+                if rm_error is not None:
+                    raise rm_error
+                return ''
+            if args[:2] == ('ps', '-a'):
+                volume = args[args.index('--filter') + 1].removeprefix('volume=')
+                return users(volume) if callable(users) else users
+            raise AssertionError(args)
+
+        return fake, calls
+
+    def docker_error(self, text):
+        return subprocess.CalledProcessError(1, ['docker'], stderr=text)
+
+    def test_proven_abandoned_volume_removed_and_marker_cleared(self):
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+        fake, calls = self.make_fake(labels=lambda name: self.labels(name))
+        self.assertEqual(self.cleanup(fake), 1)
+        self.assertIn(('volume', 'rm', volume), calls)
+        self.assertFalse(path.exists())
+
+    def test_active_container_blocks_removal(self):
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+        fake, calls = self.make_fake(labels=lambda name: self.labels(name),
+                                     users=lambda name: f'{name}-run\n')
+        self.assertEqual(self.cleanup(fake), 0)
+        self.assertTrue(path.exists())
+        self.assertFalse(any(call[:2] == ('volume', 'rm') for call in calls))
+
+    def test_locked_marker_owner_alive_blocks_removal(self):
+        volume = self.volume_name()
+        live = self.isolation._VerifyMarker.create(self.root, self.owner, volume)
+        try:
+            fake, calls = self.make_fake(labels=lambda name: self.labels(name))
+            self.assertEqual(self.cleanup(fake), 0)
+            self.assertFalse(any(call[:2] == ('volume', 'rm') for call in calls))
+        finally:
+            live.finish(remove_file=False)
+
+    def test_foreign_or_unlabelled_volume_never_removed(self):
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+        fake, calls = self.make_fake(labels=lambda name: self.labels(name, owner='b' * 32),
+                                     users='')
+        self.assertEqual(self.cleanup(fake), 0)
+        self.assertTrue(path.exists())
+        self.assertFalse(any(call[:2] == ('ps', '-a') for call in calls))
+
+    def test_docker_uncertainty_fails_closed(self):
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+        fake, _calls = self.make_fake(inspect_error=self.docker_error(b'daemon hiccup'))
+        self.assertEqual(self.cleanup(fake), 0)
+        self.assertTrue(path.exists())
+
+    def test_missing_volume_clears_marker_without_rm(self):
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+        fake, calls = self.make_fake(inspect_error=self.docker_error(b'no such volume'))
+        self.assertEqual(self.cleanup(fake), 1)
+        self.assertFalse(path.exists())
+        self.assertFalse(any(call[:2] == ('volume', 'rm') for call in calls))
+
+    def test_no_marker_means_no_docker_call(self):
+        def fake(*args, timeout=60):
+            raise AssertionError(args)
+        self.assertEqual(self.cleanup(fake), 0)
+
+    def test_persistent_volume_names_are_excluded(self):
+        persistent = f'worker-bridge-{self.owner}-workspace'
+        self.assertFalse(self.isolation._verify_labels_ok(
+            persistent, self.labels(self.volume_name()), self.owner))
+        marker_dir = self.root / self.isolation.VERIFY_MARKER_DIRNAME
+        marker_dir.mkdir()
+        (marker_dir / persistent).write_text(
+            f'owner={self.owner}\nvolume={persistent}\n', encoding='utf-8')
+
+        def fake(*args, timeout=60):
+            raise AssertionError(args)
+        self.assertEqual(self.cleanup(fake, excluded=(persistent,)), 0)
+
+    def test_extra_label_blocks_removal(self):
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+
+        def labels(name):
+            return {**self.labels(name), 'extra': 'label'}
+
+        fake, calls = self.make_fake(labels=labels)
+        self.assertEqual(self.cleanup(fake), 0)
+        self.assertTrue(path.exists())
+        self.assertFalse(any(call[:2] == ('volume', 'rm') for call in calls))
+
+    @unittest.skipUnless(hasattr(os, 'symlink'), 'symlinks unavailable')
+    def test_symlinked_marker_is_never_followed(self):
+        volume = self.volume_name()
+        target = self.root / 'elsewhere.txt'
+        target.write_text(f'owner={self.owner}\nvolume={volume}\ncontainer={volume}-run\n',
+                          encoding='utf-8')
+        marker_dir = self.root / self.isolation.VERIFY_MARKER_DIRNAME
+        marker_dir.mkdir()
+        try:
+            os.symlink(target, marker_dir / volume)
+        except (OSError, NotImplementedError):
+            self.skipTest('cannot create symlinks here')
+
+        def fake(*args, timeout=60):
+            raise AssertionError(args)
+
+        self.assertEqual(self.cleanup(fake), 0)
+        self.assertTrue(target.exists())
+
+    def test_total_time_bound_stops_before_removal(self):
+        import time
+        volume = self.volume_name()
+        path = self.dead_marker(volume)
+        calls = []
+
+        def fake(*args, timeout=60):
+            calls.append(args)
+            if args[:2] == ('volume', 'inspect'):
+                time.sleep(0.15)
+                return json.dumps([{'Name': args[2], 'Labels': self.labels(args[2])}])
+            return ''
+
+        with patch.object(self.isolation, 'VERIFY_CLEANUP_TOTAL_TIMEOUT', 0.05):
+            self.assertEqual(self.cleanup(fake), 0)
+        self.assertTrue(path.exists())
+        self.assertFalse(any(call[:2] == ('volume', 'rm') for call in calls))
+        self.assertFalse(any(call[:2] == ('ps', '-a') for call in calls))
+
+    def test_cleanup_is_bounded_per_start(self):
+        paths = [self.dead_marker(self.volume_name(number)) for number in range(1, 7)]
+        fake, calls = self.make_fake(labels=lambda name: self.labels(name))
+        self.assertEqual(self.cleanup(fake), self.isolation.VERIFY_CLEANUP_LIMIT)
+        self.assertEqual(sum(call[:2] == ('volume', 'rm') for call in calls),
+                         self.isolation.VERIFY_CLEANUP_LIMIT)
+        self.assertEqual(sum(path.exists() for path in paths),
+                         6 - self.isolation.VERIFY_CLEANUP_LIMIT)
+
+
+class _FakeProcess:
+    def __init__(self, returncode):
+        self.returncode = returncode
+
+    async def wait(self):
+        return self.returncode
+
+
+class IsolatedVerifyRetryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import worker_bridge.isolation as isolation
+        self.isolation = isolation
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.base = Path(self.directory.name)
+        self.workspace_dir = self.base / 'workspace'
+        self.workspace_dir.mkdir()
+        self.snapshot = self.base / 'snapshot'
+        self.snapshot.mkdir()
+        (self.snapshot / 'app.py').write_text('VALUE = 1\n', encoding='utf-8')
+        self.log = self.base / 'check.log'
+        self.argv = [PY, '-c', 'pass']
+
+    def transient(self):
+        return subprocess.CalledProcessError(
+            1, ['docker'], stderr=b'Cannot connect to the Docker daemon at unix:///run/docker.sock. '
+                                   b'Is the docker daemon running?')
+
+    def make_workspace(self, command_effects, create_outcomes):
+        workspace = self.isolation.IsolatedWorkspace(self.workspace_dir)
+        workspace.prepare = AsyncMock()
+        workspace.command = AsyncMock(side_effect=command_effects)
+        calls = []
+        outcomes = list(create_outcomes)
+
+        def fake_docker(*args, timeout=60):
+            calls.append(args)
+            if args[:2] == ('volume', 'create'):
+                outcome = outcomes.pop(0) if outcomes else ''
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+            return ''
+
+        async def fake_export(volume, destination):
+            destination = Path(destination)
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / 'app.py').write_text(
+                (self.snapshot / 'app.py').read_text(encoding='utf-8'), encoding='utf-8')
+            return {'app.py': 0o100644}
+
+        workspace._export = AsyncMock(side_effect=fake_export)
+        return workspace, calls, fake_docker
+
+    async def run_verify(self, workspace, fake_docker):
+        with patch.object(self.isolation, 'docker', fake_docker):
+            return await workspace.verify(self.snapshot, self.argv, 30, self.log)
+
+    def create_calls(self, calls):
+        return [call for call in calls if call[:2] == ('volume', 'create')]
+
+    async def test_transient_volume_create_retried_once_same_volume(self):
+        workspace, calls, fake = self.make_workspace(
+            [_FakeProcess(0)], [self.transient(), ''])
+        unchanged = (self.snapshot / 'app.py').read_bytes()
+        result = await self.run_verify(workspace, fake)
+        self.assertTrue(result['passed'], result)
+        creates = self.create_calls(calls)
+        self.assertEqual(len(creates), 2)
+        self.assertEqual(creates[0], creates[1])
+        joined = ' '.join(creates[0])
+        self.assertIn(f'{self.isolation.VERIFY_LABEL_OWNER}={workspace.identity}', joined)
+        self.assertIn(self.isolation.VERIFY_LABEL_KIND, joined)
+        self.assertEqual(workspace.command.await_count, 1)
+        self.assertEqual((self.snapshot / 'app.py').read_bytes(), unchanged)
+        marker_dir = self.workspace_dir / self.isolation.VERIFY_MARKER_DIRNAME
+        self.assertFalse(marker_dir.exists() and list(marker_dir.glob('*')))
+
+    async def test_transient_prepare_retried_once(self):
+        workspace, calls, fake = self.make_workspace([_FakeProcess(0)], [''])
+        workspace.prepare = AsyncMock(side_effect=[self.transient(), None])
+        result = await self.run_verify(workspace, fake)
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(workspace.prepare.await_count, 2)
+        self.assertEqual(workspace.command.await_count, 1)
+        self.assertEqual(len(self.create_calls(calls)), 1)
+
+    async def test_spawn_failure_is_never_retried(self):
+        # Launch is ambiguous (a check may have started): even a transient
+        # spawn error is not retried, and the marker is still cleaned up.
+        workspace, calls, fake = self.make_workspace(
+            [self.transient(), _FakeProcess(0)], [''])
+        with self.assertRaises(subprocess.CalledProcessError):
+            await self.run_verify(workspace, fake)
+        self.assertEqual(workspace.command.await_count, 1)
+        self.assertEqual(len(self.create_calls(calls)), 1)
+        marker_dir = self.workspace_dir / self.isolation.VERIFY_MARKER_DIRNAME
+        self.assertFalse(marker_dir.exists() and list(marker_dir.glob('*')))
+
+    async def test_invalid_runner_label_not_retried(self):
+        workspace, calls, fake = self.make_workspace([_FakeProcess(0)], [''])
+        argv = [PY, '-m', 'unittest', 'discover', '-s', 'tests']
+        with patch.object(self.isolation, 'image_verifier_version', return_value=None) as probe:
+            with patch.object(self.isolation, 'docker', fake):
+                result = await workspace.verify(self.snapshot, argv, 30, self.log)
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['exit_code'], 1)
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(workspace.prepare.await_count, 1)
+        self.assertEqual(workspace.command.await_count, 0)
+        self.assertEqual(self.create_calls(calls), [])
+
+    async def test_failing_check_is_never_retried(self):
+        workspace, _calls, fake = self.make_workspace([_FakeProcess(1)], [''])
+        result = await self.run_verify(workspace, fake)
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['exit_code'], 1)
+        self.assertEqual(workspace.command.await_count, 1)
+
+    async def test_non_transient_create_failure_not_retried(self):
+        denied = subprocess.CalledProcessError(1, ['docker'], stderr=b'permission denied')
+        workspace, calls, fake = self.make_workspace([_FakeProcess(0)], [denied])
+        with self.assertRaises(subprocess.CalledProcessError):
+            await self.run_verify(workspace, fake)
+        self.assertEqual(len(self.create_calls(calls)), 1)
+        self.assertEqual(workspace.command.await_count, 0)
+
+    async def test_transient_failure_retried_at_most_once(self):
+        workspace, calls, fake = self.make_workspace(
+            [_FakeProcess(0)], [self.transient(), self.transient(), ''])
+        with self.assertRaises(subprocess.CalledProcessError):
+            await self.run_verify(workspace, fake)
+        self.assertEqual(len(self.create_calls(calls)), 2)
+        self.assertEqual(workspace.command.await_count, 0)
+
+    async def test_cancellation_is_never_retried(self):
+        workspace, _calls, fake = self.make_workspace([asyncio.CancelledError()], [''])
+        with self.assertRaises(asyncio.CancelledError):
+            await self.run_verify(workspace, fake)
+        self.assertEqual(workspace.command.await_count, 1)
+        # No marker leak on the cancelled path (removal may finish tracked
+        # in the background, so settle briefly before asserting).
+        marker_dir = self.workspace_dir / self.isolation.VERIFY_MARKER_DIRNAME
+        for _ in range(100):
+            if not marker_dir.exists() or not list(marker_dir.glob('*')):
+                break
+            await asyncio.sleep(0.01)
+        self.assertFalse(marker_dir.exists() and list(marker_dir.glob('*')))
 
 
 if __name__ == '__main__':
