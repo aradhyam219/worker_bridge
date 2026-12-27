@@ -27,6 +27,7 @@ class TrustedExecutableTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(host_tools.register_project_root, None)
         self.root = Path(self._tmp.name).resolve()
         self.project = self.root / 'project'
         self.good = self.root / 'good-bin'
@@ -125,6 +126,70 @@ class TrustedExecutableTests(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(captured['args'][0], str(self.good / 'docker'))
         self.assertNotEqual(captured['args'][0], 'docker')
+
+    def _trusted_cwd(self):
+        trusted = self.root / 'trusted-home'
+        trusted.mkdir(exist_ok=True)
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(trusted)
+
+    def test_registered_project_excluded_from_trusted_cwd(self):
+        # Installed cwd is trusted (not the project), so cwd exclusion
+        # alone no longer protects docker/git lookups in this process.
+        from worker_bridge import isolation
+        self._trusted_cwd()
+        host_tools.register_project_root(self.project)
+        path = os.pathsep.join([str(self.project), str(self.good)])
+        env = {'PATH': path}
+        self.assertEqual(git_executable(environ=env), str(self.good / 'git'))
+        self.assertEqual(docker_executable(environ=env), str(self.good / 'docker'))
+        with mock.patch.dict(os.environ, {'PATH': path}), \
+                mock.patch.object(isolation.subprocess, 'run') as run:
+            run.return_value.stdout = b'ok\n'
+            self.assertEqual(isolation.docker('ps'), 'ok')
+        self.assertEqual(run.call_args.args[0][0], str(self.good / 'docker'))
+
+    def test_registered_project_excluded_for_git_in_worktree(self):
+        # fixture.git passes only the worktree as excluded; the worktree
+        # lives outside the registered project, which must still be skipped.
+        self._trusted_cwd()
+        host_tools.register_project_root(self.project)
+        worktree = self.root / 'worktrees' / 'worker-1' / 'project'
+        worktree.mkdir(parents=True)
+        path = os.pathsep.join([str(self.project), str(self.good)])
+        self.assertEqual(git_executable(environ={'PATH': path}, excluded=(worktree,)),
+                         str(self.good / 'git'))
+
+    def test_root_cwd_does_not_exclude_system_bin(self):
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir('/')
+        self.assertEqual(
+            find_trusted_executable('git', environ=self.env(str(self.good)),
+                                    excluded=(Path('/'),)),
+            str(self.good / 'git'))
+
+    def test_registration_replaces_rather_than_accumulates(self):
+        self._trusted_cwd()
+        host_tools.register_project_root(self.project)
+        path = os.pathsep.join([str(self.project), str(self.good)])
+        self.assertEqual(git_executable(environ={'PATH': path}), str(self.good / 'git'))
+        other = self.root / 'other-project'
+        _executable(other / 'git')
+        host_tools.register_project_root(other)
+        # An unrelated later registration must not keep excluding this project.
+        self.assertEqual(git_executable(environ={'PATH': path}), str(self.project / 'git'))
+
+    def test_identify_registers_project(self):
+        from worker_bridge import project as project_module
+        self._trusted_cwd()
+        (self.project / '.git').mkdir()
+        path = os.pathsep.join([str(self.project), str(self.good)])
+        with mock.patch.object(project_module, 'git',
+                               side_effect=[str(self.project), str(self.project / '.git')]):
+            project_module.identify(self.project)
+        self.assertEqual(docker_executable(environ={'PATH': path}), str(self.good / 'docker'))
 
 
 class RegistrationCwdTests(unittest.TestCase):

@@ -2,9 +2,10 @@
 
 Linux: resolve ``git``/``docker`` only from absolute PATH entries,
 skipping relative/empty entries and anything inside the current
-directory or a caller-supplied excluded (project) tree.  Results are
-cached by (tool, PATH, excluded roots) so repeated Git calls stay fast.
-Windows is deferred: delegate to ``shutil.which`` unchanged.
+directory, the registered project tree, or a caller-supplied excluded
+tree.  Results are cached by (tool, PATH, excluded roots) so repeated
+Git calls stay fast.  Windows is deferred: delegate to
+``shutil.which`` unchanged.
 """
 import os
 import shutil
@@ -15,6 +16,35 @@ from pathlib import Path
 
 def _within(path, root):
     return path == root or root in path.parents
+
+
+# Resolved root of the project registered in this process, or None.  The
+# installed server starts from a trusted cwd, so the project tree is no
+# longer the cwd; registering it here keeps every host-tool lookup (git
+# in a worktree, docker, CLI image resolution) from using executables
+# shipped inside that project.  Only the most recently registered
+# project is excluded, so unrelated projects keep their usual lookup.
+_registered_project = None
+
+
+def register_project_root(root):
+    """Exclude the registered project tree from trusted lookups.
+
+    Pass None to clear.  No-op on non-Linux platforms (Windows lookup is
+    unchanged).  A filesystem-root project excludes nothing: '/' would
+    otherwise exclude every absolute PATH entry such as /usr/bin.
+    """
+    global _registered_project
+    if sys.platform != 'linux':
+        return
+    if root is None:
+        _registered_project = None
+        return
+    try:
+        resolved = Path(root).resolve()
+    except OSError:
+        return
+    _registered_project = None if resolved == Path(resolved.anchor) else resolved
 
 
 @lru_cache(maxsize=128)
@@ -57,22 +87,24 @@ def find_trusted_executable(name, *, environ=None, excluded=()):
     env = os.environ if environ is None else environ
     path_value = env.get('PATH') or os.defpath
     roots = []
+
+    def add(resolved):
+        # A '/' root (e.g. cwd) must not exclude all of /usr/bin etc.
+        if resolved != Path(resolved.anchor) and resolved not in roots:
+            roots.append(resolved)
+
     try:
-        roots.append(Path.cwd().resolve())
+        add(Path.cwd().resolve())
     except OSError:
         pass
+    if _registered_project is not None:
+        add(_registered_project)
     for root in excluded:
         try:
-            resolved = Path(root).resolve()
+            add(Path(root).resolve())
         except OSError:
             continue
-        if resolved not in roots:
-            roots.append(resolved)
     return _search(name, path_value, tuple(roots))
-
-
-# Short alias kept for callers/tests that prefer resolve_* naming.
-trusted_executable = find_trusted_executable
 
 
 def host_tool(name, *, environ=None, excluded=()):

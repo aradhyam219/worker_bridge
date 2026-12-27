@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 from worker_bridge.fixture import git
+from worker_bridge.host_tools import register_project_root
 from worker_bridge.installation import RUNTIME
 
 
@@ -24,6 +25,9 @@ def identify(path):
     root = Path(git(path, 'rev-parse', '--show-toplevel')).resolve(strict=True)
     common = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(strict=True)
     key = hashlib.sha256(os.path.normcase(str(common)).encode()).hexdigest()[:24]
+    # From now on this process serves this project: never resolve host
+    # git/docker from inside it, even for worktrees outside it.
+    register_project_root(root)
     return root, key
 
 
