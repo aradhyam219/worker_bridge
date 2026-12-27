@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Operational reliability and supervision
+
+This work is separate from the Linux port.
+
+- Check overlapping edit scopes with `worker_check_scope`. Dispatch also warns about overlaps. The supervisor still resolves conflicting changes.
+- Retry OpenCode setup once if it selects the unexpected `opencode/big-pickle` default before a project prompt and the charge ledger stays settled. Preserve the requested session and model. Never replay a prompt on that basis.
+- Wait for Docker guest readiness and retry transient volume release failures within bounded deadlines. Respect provider cooldowns and retry eligible catalog reads.
+- Return compact recovery guidance. Supervisors own documentation and review simplification after verifying behavior. CI exercises the dependency image and tests cover broker tool continuations.
+
+### Earlier post-port work
+
 Post-port follow-up phases 4 to 7 are separate from the port. Release 1.1.0 history below is unchanged.
 
 - Add a reproducible dependency image example. See the [isolation dependency image example](docs/ISOLATION.md).

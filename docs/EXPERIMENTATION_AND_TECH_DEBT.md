@@ -149,6 +149,13 @@ Source material sits in `docs/POST_PORT_REVIEW.md` under proposed order items 4 
 | 6. Control overhead, retention, chores, and benchmarking | HIGH | Implemented in this branch as separate post-port follow-up, except the benchmark run. Routine waits default to compact progress with per-wait cost deltas. Detail stays available on demand. Tool caches live outside the candidate, on per-container tmpfs for isolated guests. Cleanup is preview-first for closed, clean, bridge-owned checkouts. Unpromoted commits block eligibility, and accounting records are retained. The paired benchmark was NOT run. See [PAIRED_BENCHMARK](PAIRED_BENCHMARK.md). Running it remains high-priority outstanding work. The plan uses solo Codex and Worker Bridge on matched tasks with fresh sessions, identical revisions, and independent acceptance. Count supervisor tokens, worker tokens, corrections, failures, and elapsed time through acceptance. Report external spend separately. Keep missing counters explicit. Report quality beside cost. Start with a single paired pilot. |
 | 7. Modularization and docs | LOW | Progress helpers now live in `worker_bridge/reporting.py`. Token accounting and prompt diagnostics live in `worker_bridge/telemetry.py`. Broker validation, async dispatch helpers, cleanup, and preflight live in dedicated modules. Future modularization is LOW priority. It has no rush while the runtime contract keeps moving. Update docs with each future extraction. |
 
+### Operational reliability follow-up
+
+- [ ] Reproduce unexpected OpenCode model selection under concurrent startup and resume. The guarded retry limits the impact. The original cause remains unconfirmed.
+- [ ] Evaluate resource-aware dispatch on slow Docker storage. Verify that cleanup after a crash can prove ownership and preserve unexported work before removing abandoned resources.
+- [ ] Test interrupted provider and verifier sessions. Reuse the exact candidate for verification and require settled accounting before considering any further inference. Leave ambiguous charges and overlapping intent to the supervisor.
+- [ ] Measure supervisor API-equivalent cost through acceptance in the paired pilot, including retries, correction and integration review. Check for missed defects alongside savings.
+
 ## Cross-platform validation debt
 
 Whenever a change leaves a platform or runtime unverified, add an item under that target. Track each target independently. Check off an item only after recording the evidence for that target.
@@ -185,6 +192,12 @@ Use this format for new entries.
 - [ ] **Windows / locks.** Run cleanup preview and apply in a disposable project. Confirm setup and active locks serialize the work. Confirm a stale digest refuses removal. Confirm exact preview ids are required for id-based apply. Confirm damaged records and an interrupted journal block the plan. Confirm accounting records remain after worktree removal.
 - [ ] **Windows / waits.** Confirm the default wait returns compact progress within a typical client timeout. Confirm per-chat deltas advance only after a successful wait. Confirm a cancelled wait leaves the baseline unchanged. Confirm unresolved charges remain visible in the next delta. Confirm `detailed=true` returns full detail on demand.
 - [ ] **Windows / cancellation.** Start dispatch beside a healthy worker. Interrupt the dispatch call. Confirm failed dispatch cleanup finishes without abandoning a started mutation. Confirm cancellation of a group wait interrupts owned work. Confirm guest watchdog cleanup after a real disconnect.
+
+#### Operational reliability
+
+- [ ] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
+- [ ] **Windows / Docker Desktop.** Exercise cold start, guest exit before readiness, cancellation and delayed volume release. Confirm preserved work survives and unrelated containers stay untouched.
+- [ ] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed.
 
 ## Experiment reporting
 
