@@ -776,22 +776,48 @@ def spending_milestone(cost):
 def claim_project_work(owner):
     """Keep a project with one supervisor through review, even between worker prompts."""
     supervisor_state = integration.load(RUNS / 'supervisor.json')
-    if supervisor_state and not supervisor_state.get('closed') and supervisor_state['owner'] != owner:
+    # Only an open supervisor session defines the current ownership generation.
+    # A missing/closed supervisor has no current generation to compare against,
+    # so historical workers from earlier sessions cannot poison this claim.
+    open_supervisor = supervisor_state if supervisor_state and not supervisor_state.get('closed') else None
+    if open_supervisor and open_supervisor.get('owner') != owner:
         raise ValueError('Another supervising chat has unfinished work in this repository')
+    current_generation = open_supervisor.get('ownership_generation') if open_supervisor else None
     for file in sorted(RUNS.glob('*/status.json')):
         # Fail closed with the path identified: ownership/accounting must be
         # known before any unsafe write; damaged records are never skipped.
         state = state_store.load(file, 'worker')
+        unfinished = state['status'] in ('running', 'needs_attention', 'ready_for_review')
         if state['status'] == 'running' and (file.parent.name not in active or not active[file.parent.name].running):
+            # Holding the project lock proves no live bridge owns this record:
+            # a persisted 'running' is interrupted, not active. Cancel it
+            # explicitly (evidence in the record is preserved), unless its
+            # verification is still marked running, its isolated candidate is
+            # unexported, or its billing is unsettled -- those refuse takeover
+            # and leave the record untouched for recovery/diagnosis.
+            verification = state.get('verification') or {}
+            if isinstance(verification, dict) and verification.get('status') == 'running':
+                raise ValueError(f"Worker {file.parent.name} has verification still marked running; "
+                                 'refusing takeover of an interrupted worker until it is resolved')
+            if state.get('export_pending') and not state.get('discarded_unexported'):
+                raise ValueError(f"Worker {file.parent.name} has an unexported isolated candidate; "
+                                 'refusing takeover of an interrupted worker until it is exported')
             recovery = Run(file.parent.name, file.parent, state)
+            if worker_accounting(recovery, include_tokens=False)['unresolved_charges']:
+                raise ValueError(f"Worker {file.parent.name} has unsettled billing; "
+                                 'refusing takeover of an interrupted worker until charges settle')
             recovery.state.update(status='cancelled', progress=None,
                                   reason='Previous bridge exited. Partial work was preserved.')
             recovery.save()
-        elif state['supervisor'] != owner and state['status'] in ('running', 'needs_attention', 'ready_for_review'):
+        elif state['supervisor'] != owner and unfinished:
             raise ValueError('Another supervising chat has unfinished work in this repository')
-        elif (state.get('supervisor') == owner and supervisor_state.get('ownership_generation') is not None
+        elif (unfinished and open_supervisor is not None and state.get('supervisor') == owner
+              and current_generation is not None
               and state.get('ownership_generation') is not None
-              and state['ownership_generation'] != supervisor_state['ownership_generation']):
+              and state['ownership_generation'] != current_generation):
+            # Stale-generation rejection is limited to unfinished workers of
+            # the current open session; terminal historical workers are
+            # evidence only and must not block future sessions forever.
             raise ValueError('Stale ownership generation: this worker was transferred to a new '
                              'supervising chat; the previous owner cannot write to it')
 

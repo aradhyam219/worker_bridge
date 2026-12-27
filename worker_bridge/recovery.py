@@ -232,6 +232,43 @@ def _supervisor_view(supervisor):
     }
 
 
+def _in_current_session(state, supervisor, from_owner):
+    """Relevant = owned by ``from_owner`` in the current supervisor session.
+
+    Workers predating ownership generations (no generation stamped) belong to
+    the session that created them; a stamped worker from an older generation
+    is historical evidence from a closed session -- transfers must not move
+    it and it must not block the current session.  Without a supervisor
+    record, ownership by supervisor id alone is the only available test.
+    """
+    if from_owner is None or state.get('supervisor') != from_owner:
+        return from_owner is None
+    if supervisor is None:
+        return True
+    generation = state.get('ownership_generation')
+    if generation is None:
+        return True
+    try:
+        return int(generation) == int(supervisor.get('ownership_generation') or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _cancel_interrupted(state):
+    """Explicitly cancel a persisted-'running' worker interrupted by a crash.
+
+    Callers hold the project lock, so no live bridge owns the record.  All
+    other evidence (summary, usage, attempts, checkout) is left untouched.
+    Returns True when the record changed.
+    """
+    if state.get('status') != 'running':
+        return False
+    state.update(status='cancelled', progress=None,
+                 reason='Previous bridge exited. Partial work was preserved.',
+                 interrupted_at=time.time())
+    return True
+
+
 def _blockers(supervisor, workers, from_owner, *, drift=None, allow_drift=False,
               allow_pending=False, journal_error=None, only=None):
     blockers = []
@@ -247,12 +284,15 @@ def _blockers(supervisor, workers, from_owner, *, drift=None, allow_drift=False,
             blockers.append(f'damaged worker record {wid}: {row["error"]} (preserved, not overwritten)')
             continue
         relevant = wid in only if only is not None else \
-            (from_owner is None or row['state'].get('supervisor') == from_owner)
+            _in_current_session(row['state'], supervisor, from_owner)
         if not relevant:
             continue
         state = row['state']
-        if state.get('status') == 'running':
-            blockers.append(f'worker {wid} is running')
+        # A persisted 'running' under the project lock is an interrupted
+        # worker, not a live one: it no longer blocks takeover forever.  The
+        # journaled transfer/archive-restart cancels it explicitly via
+        # _cancel_interrupted.  Still-running verification, an unexported
+        # candidate and unsettled billing below do block.
         verification = state.get('verification') or {}
         if isinstance(verification, dict) and verification.get('status') == 'running':
             blockers.append(f'worker {wid} verification is still running')
@@ -316,6 +356,7 @@ def diagnose(runs, project_root=None):
         'retained': _retained(supervisor) if supervisor and not supervisor.get('closed') else None,
         'workers': worker_views,
         'unfinished_workers': [w['worker_id'] for w in worker_views if w['status'] in UNFINISHED],
+        'interrupted_workers': [w['worker_id'] for w in worker_views if w['status'] == 'running'],
         'damaged': damaged,
         'transfer_journal': journal,
         'journal_error': journal_error,
@@ -324,10 +365,10 @@ def diagnose(runs, project_root=None):
     }
 
 
-def _relevant_ids(workers, from_owner, only=None):
+def _relevant_ids(workers, from_owner, only=None, supervisor=None):
     return [row['worker_id'] for row in workers if row['state'] and _valid_worker_id(row['worker_id'])
             and (row['worker_id'] in only if only is not None
-                 else from_owner is None or row['state'].get('supervisor') == from_owner)]
+                 else _in_current_session(row['state'], supervisor, from_owner))]
 
 
 def _check_journal_workers(runs, workers, journal):
@@ -370,6 +411,7 @@ def _apply_transfer(runs, *, from_owner, to_owner, generation, worker_ids, super
             raise RecoveryError(f'worker {wid} record unreadable during transfer: {error}')
         if state.get('supervisor') == to_owner and state.get('ownership_generation') == generation:
             continue
+        _cancel_interrupted(state)
         state['supervisor'] = to_owner
         state['ownership_generation'] = generation
         integration.save(file, state)
@@ -439,7 +481,7 @@ def transfer(runs, new_owner, *, expect_owner=None):
                 from_owner = expect_owner
             generation = 1 + max([int(row['state'].get('ownership_generation') or 0)
                                   for row in workers if row['state']] or [0])
-        worker_ids = _relevant_ids(workers, from_owner)
+        worker_ids = _relevant_ids(workers, from_owner, supervisor=supervisor)
         if not supervisor and not worker_ids:
             raise RecoveryError('Nothing to transfer: no supervisor record and no owned workers')
         blockers = _blockers(supervisor, workers, from_owner)
@@ -508,7 +550,7 @@ def archive_restart(runs, project_root=None, *, new_owner=None, expect_owner=Non
         from_owner = supervisor.get('owner')
         generation = int(supervisor.get('ownership_generation', 0)) + 1
         to_owner = new_owner or from_owner
-        worker_ids = _relevant_ids(workers, from_owner)
+        worker_ids = _relevant_ids(workers, from_owner, supervisor=supervisor)
         blockers = _blockers(supervisor, workers, from_owner, allow_drift=True, allow_pending=True)
         if blockers:
             raise RecoveryError('Archive-restart refused: ' + '; '.join(blockers), blockers)
@@ -529,7 +571,9 @@ def archive_restart(runs, project_root=None, *, new_owner=None, expect_owner=Non
         state, error = _safe_load(file)
         if error or not isinstance(state, dict) or not _valid_worker_id(wid):
             raise RecoveryError(f'worker {wid} unreadable during archive-restart: {error}')
-        if state.get('supervisor') != to_owner or state.get('ownership_generation') != generation:
+        if state.get('supervisor') != to_owner or state.get('ownership_generation') != generation \
+                or state.get('status') == 'running':
+            _cancel_interrupted(state)
             state['supervisor'] = to_owner
             state['ownership_generation'] = generation
             integration.save(file, state)

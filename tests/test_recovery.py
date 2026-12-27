@@ -120,12 +120,61 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(json.loads(archives[0].read_text())['owner'], 'old-owner')
         self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
 
-    def test_transfer_refuses_running_worker(self):
-        worker_id = self.worker('running')
-        with self.assertRaises(recovery.RecoveryError) as caught:
-            recovery.transfer(self.runs, 'new-owner')
-        self.assertTrue(any('running' in b for b in caught.exception.blockers))
-        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'old-owner')
+    def test_transfer_safely_cancels_interrupted_running_worker(self):
+        # Under the project lock a persisted 'running' is a crashed bridge's
+        # leftover, not a live worker: transfer cancels it explicitly,
+        # preserves its evidence, and does not block takeover forever.
+        worker_id = self.worker('running', summary='partial evidence')
+        before = (self.runs / worker_id / 'status.json').read_bytes()
+        report = recovery.diagnose(self.runs, self.root)
+        self.assertIn(worker_id, report['interrupted_workers'])
+        self.assertEqual((self.runs / worker_id / 'status.json').read_bytes(), before)  # read-only
+        result = recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(result['transferred_workers'], [worker_id])
+        moved = self.load_worker(worker_id)
+        self.assertEqual(moved['status'], 'cancelled')
+        self.assertEqual(moved['supervisor'], 'new-owner')
+        self.assertEqual(moved['ownership_generation'], 1)
+        self.assertEqual(moved['summary'], 'partial evidence')
+        self.assertIn('Previous bridge exited', moved['reason'])
+        self.assertIn('interrupted_at', moved)
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    def test_transfer_refuses_interrupted_running_with_unresolved_evidence(self):
+        # Interruption alone is safe to cancel; still-running verification,
+        # an unexported candidate, or unsettled billing still refuse, and
+        # the record is left untouched.
+        cases = ({'verification': {'status': 'running'}}, {'export_pending': True},
+                 {'billing': 'unresolved'})
+        for extra in cases:
+            with self.subTest(extra=extra):
+                kwargs = dict(extra)
+                billing = kwargs.pop('billing', 'resolved')
+                worker_id = self.worker('running', billing=billing, **kwargs)
+                before = (self.runs / worker_id / 'status.json').read_bytes()
+                with self.assertRaises(recovery.RecoveryError):
+                    recovery.transfer(self.runs, 'new-owner')
+                self.assertEqual((self.runs / worker_id / 'status.json').read_bytes(), before)
+                self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    def test_transfer_ignores_historical_generation_workers(self):
+        # Workers stamped with an older generation than the open supervisor
+        # session are historical runs: not transferred, not blocking (even
+        # with unresolved billing or a leftover 'running'), bytes untouched.
+        self.state['ownership_generation'] = 1
+        integration.save(self.supervisor_file, self.state)
+        historical = self.worker('accepted', ownership_generation=0, billing='unresolved')
+        historical_running = self.worker('running', ownership_generation=0, billing='unresolved')
+        current = self.worker('needs_attention', ownership_generation=1)
+        before = {wid: (self.runs / wid / 'status.json').read_bytes()
+                  for wid in (historical, historical_running)}
+        result = recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(result['transferred_workers'], [current])
+        self.assertEqual(result['generation'], 2)
+        for wid, content in before.items():
+            self.assertEqual((self.runs / wid / 'status.json').read_bytes(), content)
+        moved = self.load_worker(current)
+        self.assertEqual((moved['supervisor'], moved['ownership_generation']), ('new-owner', 2))
 
     def test_transfer_refuses_running_verification(self):
         self.worker(verification={'status': 'running'})
@@ -337,6 +386,59 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.load_worker(worker_id)['supervisor'], 'new-owner')
         self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
 
+    def test_archive_restart_cancels_interrupted_running_worker(self):
+        worker_id = self.worker('running', summary='partial evidence')
+        recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        moved = self.load_worker(worker_id)
+        self.assertEqual(moved['status'], 'cancelled')
+        self.assertEqual(moved['supervisor'], 'new-owner')
+        self.assertEqual(moved['summary'], 'partial evidence')
+        self.assertIn('Previous bridge exited', moved['reason'])
+
+    # -- server claim_project_work ------------------------------------------------
+    def test_claim_no_supervisor_record_and_historical_generation(self):
+        from worker_bridge import server
+        saved_active = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(saved_active)))
+        with patch.object(server, 'RUNS', self.runs):
+            # No supervisor.json: must not crash on supervisor_state.get, and
+            # a terminal worker's generation has nothing to compare against.
+            self.supervisor_file.unlink()
+            self.worker('accepted', supervisor='chat-1', ownership_generation=5)
+            server.claim_project_work('chat-1')
+            # Open session gen 2: terminal historical worker (gen 1) does not
+            # poison future work, but an unfinished stale-generation worker
+            # of the same owner is still rejected.
+            self.state.update(owner='chat-1', ownership_generation=2)
+            integration.save(self.supervisor_file, self.state)
+            self.worker('accepted', supervisor='chat-1', ownership_generation=1)
+            server.claim_project_work('chat-1')
+            self.worker('needs_attention', supervisor='chat-1', ownership_generation=1)
+            with self.assertRaisesRegex(ValueError, 'Stale ownership generation'):
+                server.claim_project_work('chat-1')
+
+    def test_claim_interrupted_running_safety(self):
+        from worker_bridge import server
+        saved_active = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(saved_active)))
+        self.state.update(owner='chat-1', ownership_generation=1)
+        integration.save(self.supervisor_file, self.state)
+        with patch.object(server, 'RUNS', self.runs):
+            clean = self.worker('running', supervisor='chat-1', ownership_generation=1,
+                                summary='partial evidence')
+            server.claim_project_work('chat-1')
+            cancelled = self.load_worker(clean)
+            self.assertEqual(cancelled['status'], 'cancelled')
+            self.assertEqual(cancelled['summary'], 'partial evidence')
+            blocked = self.worker('running', supervisor='chat-1', ownership_generation=1,
+                                  verification={'status': 'running'})
+            before = (self.runs / blocked / 'status.json').read_bytes()
+            with self.assertRaisesRegex(ValueError, 'verification'):
+                server.claim_project_work('chat-1')
+            self.assertEqual((self.runs / blocked / 'status.json').read_bytes(), before)
+
     # -- CLI -------------------------------------------------------------------
     def test_cli_status_and_transfer_under_project_key(self):
         self.worker()
@@ -371,7 +473,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())['supervisor']['owner'], 'old-owner')
 
     def test_cli_refusal_returns_one(self):
-        self.worker('running')
+        self.worker(verification={'status': 'running'})
         _, key = project.identify(self.root)
         runtime = self.base_dir / 'runtime'
         expected_runs = runtime / 'projects' / key / 'runs'
