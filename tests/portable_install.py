@@ -37,7 +37,7 @@ async def verify(home):
     data = tomllib.loads(first.decode())
     assert data['mcp_servers']['another'] == {'command': 'example'}
     entry = data['mcp_servers']['openrouter_workers']
-    assert entry['cwd'] == source.as_posix() and entry['env']['WORKER_BRIDGE_HOME'] == home.as_posix()
+    assert entry['cwd'] == home.as_posix() and entry['env']['WORKER_BRIDGE_HOME'] == home.as_posix()
     assert entry['args'][:3] == ['-I', '-m', 'worker_bridge.server']
     config.write_bytes(first.replace(b'startup_timeout_sec = 20', b'startup_timeout_sec = 11') + b'\n[unrelated]\nvalue = 3\n')
     run(*command, '--replace')

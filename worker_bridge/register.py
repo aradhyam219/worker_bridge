@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from worker_bridge.acp import EXE, ROOT, RUNTIME
-from worker_bridge.installation import SOURCE, require_active_release
+from worker_bridge.installation import HOME, SOURCE, require_active_release
 from worker_bridge.project import identify
 
 
@@ -35,12 +35,13 @@ def register(path, *, replace=False):
     settings = {
         'command': Path(sys.executable).as_posix(),
         'args': ['-m', 'worker_bridge.server', '--project', project.as_posix()],
-        'cwd': (ROOT if SOURCE else project).as_posix(),
+        # Installed registrations start from the trusted installation
+        # directory, never the (untrusted) project directory.
+        'cwd': (ROOT if SOURCE else HOME).as_posix(),
         'startup_timeout_sec': 20,
         'tool_timeout_sec': 150,
     }
     if not SOURCE:
-        from worker_bridge.installation import HOME
         settings['args'].insert(0, '-I')
         settings['env'] = {'WORKER_BRIDGE_HOME': HOME.as_posix()}
     if sys.platform == 'linux':

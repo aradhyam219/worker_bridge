@@ -9,6 +9,7 @@ from pathlib import Path
 
 from worker_bridge.acp import RUNTIME, child_env
 from worker_bridge.host import ManagedProcess
+from worker_bridge.host_tools import git_executable
 
 
 FIXTURE = Path(__file__).resolve().parent / 'fixtures'
@@ -24,7 +25,8 @@ CLICK_CHECK_SOURCE = FIXTURE / 'click_pilot_checks.py'
 def git(cwd, *args, env=None, raw=False, input_bytes=None):
     env = dict(os.environ if env is None else env)
     env.pop('OPENROUTER_API_KEY', None)
-    result = subprocess.run(['git', '-c', f'core.hooksPath={os.devnull}', '-C', str(cwd), *args],
+    executable = git_executable(environ=env, excluded=(cwd,))
+    result = subprocess.run([executable, '-c', f'core.hooksPath={os.devnull}', '-C', str(cwd), *args],
                             check=True, input=input_bytes,
                             stdin=subprocess.DEVNULL if input_bytes is None else None, capture_output=True,
                             encoding=None if raw else 'utf-8', timeout=30, env=env)

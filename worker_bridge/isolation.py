@@ -22,6 +22,7 @@ import uuid
 
 from worker_bridge.acp import OpenCode, child_env
 from worker_bridge.fixture import git
+from worker_bridge.host_tools import docker_executable
 from worker_bridge.project import disposable_artifact
 
 
@@ -141,7 +142,7 @@ def docker(*args, timeout=60):
                      'https_proxy', 'http_proxy', 'no_proxy'):
             if name in os.environ:
                 env[name] = os.environ[name]
-    return subprocess.run(['docker', *args], check=True, capture_output=True,
+    return subprocess.run([docker_executable(environ=env), *args], check=True, capture_output=True,
                           stdin=subprocess.DEVNULL, timeout=timeout, env=env).stdout.decode().strip()
 
 
@@ -502,7 +503,7 @@ class IsolatedWorkspace:
     async def command(self, name, volume, *args, profile=False, stdin=None, stdout=None, stderr=None):
         resources = normalize_resources(getattr(self, 'resources', None))
         home_tmpfs_mb = max(16, min(128, resources['tmpfs_mb']))
-        command = ['docker', 'run', '--rm', '--name', name, '--network', 'none',
+        command = [docker_executable(excluded=(self.directory,)), 'run', '--rm', '--name', name, '--network', 'none',
                    '--platform', 'linux/amd64',
                    '--read-only', '--user', '65532:65532', '--cap-drop', 'ALL', '--security-opt',
                    'no-new-privileges', '--pids-limit', '256',
