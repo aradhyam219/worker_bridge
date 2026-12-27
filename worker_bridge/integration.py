@@ -189,8 +189,19 @@ def commit(file, state, sha256, subject, body):
     return revision
 
 
-def promote(file, state, approved_commit, expected_destination):
+def promote(file, state, approved_commit, expected_destination, approval=None):
     destination = Path(state['destination'])
+    # Protected deployments (externally pinned Ed25519 public key): promotion
+    # additionally requires a signature binding this exact project/operation
+    # and the expected-destination -> approved-commit pair. Ordinary local
+    # mode is unchanged: this separate CLI, run by the human with the exact
+    # commit/destination arguments, is the approval channel -- not proof
+    # against a same-user process that could run it (see approvals.py).
+    from worker_bridge.approvals import pin_runs_dir_for_state_file, require_approval_when_protected
+    # Canonical ID is the identify() key, identical across linked worktrees.
+    require_approval_when_protected(
+        project.identify(destination)[1], 'promote', expected_destination, approved_commit, approval,
+        project_root=destination, runs_dir=pin_runs_dir_for_state_file(file))
     project.require_commit(destination, approved_commit)
     project.require_commit(destination, expected_destination)
     if approved_commit not in {row['commit'] for row in state['integrated']}:
@@ -217,6 +228,9 @@ def main():
     parser.add_argument('project', type=Path)
     parser.add_argument('--approved-commit', required=True)
     parser.add_argument('--expected-destination', required=True)
+    parser.add_argument('--approval-file', type=Path,
+                        help='JSON {expires_at, signature} from an external signer (required only in '
+                             'protected mode with a pinned approval public key)')
     args = parser.parse_args()
     _, key = project.identify(args.project)
     runs = server.RUNTIME / 'projects' / key / 'runs'
@@ -234,7 +248,12 @@ def main():
                     break
             else:
                 raise ValueError('This commit is outside the recorded supervisor integrations')
-            print(json.dumps(promote(file, state, args.approved_commit, args.expected_destination)))
+            approval = None
+            if args.approval_file is not None:
+                from worker_bridge.approvals import load_approval_file
+                approval = load_approval_file(args.approval_file)
+            print(json.dumps(promote(file, state, args.approved_commit, args.expected_destination,
+                                     approval=approval)))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Local promotion stopped: {error}\n')
 

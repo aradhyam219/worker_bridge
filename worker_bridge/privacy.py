@@ -34,6 +34,58 @@ def normalize_policy(policy=None):
             'strict_key_fingerprint': fingerprint}
 
 
+def patch_policy(current_policy, patch):
+    """Apply a partial project-policy patch mechanically.
+
+    Omitted fields keep their current values (including strict confirmation
+    and its fingerprint); a field present with ``None`` is an explicit clear
+    (only meaningful for ``allowed_routes`` -- ``None`` for the other fields
+    fails normalization rather than silently resetting to a default).
+    No monotonicity check is done here; see :func:`policy_relaxations`.
+    Clearing ``strict_account_confirmed`` also clears the fingerprint, since
+    a fingerprint without confirmation is not a valid policy.
+    """
+    if not isinstance(patch, dict):
+        raise ValueError('Privacy policy patch must be an object')
+    unknown = set(patch) - {'mode', 'allowed_routes', 'strict_account_confirmed',
+                            'strict_key_fingerprint'}
+    if unknown:
+        raise ValueError('Unknown privacy policy fields')
+    merged = dict(normalize_policy(current_policy))
+    merged.update(patch)
+    if merged.get('strict_account_confirmed') is False and 'strict_account_confirmed' in patch:
+        merged['strict_key_fingerprint'] = patch.get('strict_key_fingerprint')
+    return normalize_policy(merged)
+
+
+def policy_relaxations(old_policy, new_policy):
+    """Fields whose change weakens or rebinds ``old_policy`` (empty = tightening/no-op)."""
+    old, new = normalize_policy(old_policy), normalize_policy(new_policy)
+    relaxations = []
+    if old['mode'] == 'strict_zdr' and new['mode'] != 'strict_zdr':
+        relaxations.append('mode')
+    if old['allowed_routes'] is not None and (
+            new['allowed_routes'] is None or not set(new['allowed_routes']).issubset(old['allowed_routes'])):
+        relaxations.append('allowed_routes')
+    if new['strict_account_confirmed'] and not old['strict_account_confirmed']:
+        relaxations.append('strict_account_confirmed')  # a new confirmation is never self-service
+    elif old['strict_account_confirmed'] and not new['strict_account_confirmed']:
+        relaxations.append('strict_account_confirmed')
+    if new['strict_key_fingerprint'] != old['strict_key_fingerprint']:
+        relaxations.append('strict_key_fingerprint')
+    return relaxations
+
+
+def assert_monotonic_policy(old_policy, new_policy):
+    """Reject any weakening; MCP callers may bypass only with a signed approval."""
+    relaxations = policy_relaxations(old_policy, new_policy)
+    if relaxations:
+        raise ValueError('Privacy policy cannot be weakened via MCP (%s); use the '
+                         'human-only local policy CLI or a signed out-of-band approval'
+                         % ', '.join(relaxations))
+    return normalize_policy(new_policy)
+
+
 def merge_policy(project_policy, worker_policy=None):
     """A worker may narrow its project's policy, never relax it."""
     project = normalize_policy(project_policy)

@@ -20,7 +20,9 @@ from worker_bridge.fixture_script import scripted_answer
 from worker_bridge.live_gateway import (BUDGET_EXHAUSTED, LiveGateway, call_limits, catalog,
                                         endpoint_limits, generation_costs, model_settings, read_usage, write_usage,
                                         route_privacy)
-from worker_bridge.privacy import load_project_policy, save_project_policy, merge_policy, normalize_policy
+from worker_bridge.privacy import (load_project_policy, save_project_policy, merge_policy, normalize_policy,
+                                  patch_policy, policy_relaxations)
+from worker_bridge.approvals import require_approval
 from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
 from worker_bridge import integration, project as git_project
@@ -56,6 +58,16 @@ app = FastMCP('OpenRouter workers', instructions=(
     'Use worker_list after reconnecting.'))
 RUNS = RUNTIME / 'runs'
 PROJECT_ROOT = None
+PROJECT_KEY = None  # canonical project.identify(root)[1]; set once in main, not per-request
+
+
+def approval_project_id():
+    """Canonical approval binding ID, identical across linked worktrees of a project.
+
+    Uses the key captured at startup (no repeated git on the hot path); falls
+    back to the root path only when no key was captured (e.g. unit tests).
+    """
+    return PROJECT_KEY if PROJECT_KEY else str(PROJECT_ROOT)
 active = {}
 integration_check = None
 reconciliation_tasks = {}
@@ -735,6 +747,10 @@ def public(run):
     result = {'worker_id': run.worker_id, **{key: value for key, value in run.state.items()
                                             if key not in ('session', 'supervisor', 'assignment')}}
     result['status'] = observed_status(run)
+    # Worker-generated text (summary, reasons, verification logs, patches) is
+    # untrusted data: label it without changing the established field shapes.
+    result['untrusted'] = True
+    result['trust'] = 'untrusted_worker_output'
     if run.project_run:
         if 'privacy' in result.get('settings', {}):
             result['settings'] = {**result['settings'], 'privacy': {
@@ -833,10 +849,35 @@ async def worker_protocol() -> str:
     return Path(__file__).with_name('protocol.md').read_text(encoding='utf-8')
 
 
+def execution_relaxations(current, candidate, current_image=None):
+    """Execution weakenings MCP may never make alone (see worker_execution).
+
+    ``current_image`` is the validated (resolved) ID of the currently
+    configured image, so selecting that same image -- including via its
+    default tag -- is not a change, while any different custom image is,
+    even on first opt-in from native.
+    """
+    relaxations = []
+    if current.get('mode') == 'isolated' and candidate.get('mode') != 'isolated':
+        relaxations.append('downgrade from isolated to native')
+    configured = current_image if current_image is not None else current.get('image')
+    if candidate.get('mode') == 'isolated' and candidate.get('image') != configured:
+        relaxations.append('selecting a different (custom) isolated image')
+    return relaxations
+
+
 @app.tool()
 async def worker_execution(ctx: Context, mode: str | None = None, image: str | None = None,
-                           isolated_resources: dict | None = None) -> dict:
-    """Inspect or configure project execution. Use isolated for untrusted code; changes require user authorization."""
+                           isolated_resources: dict | None = None, approval: dict | None = None) -> dict:
+    """Inspect or configure project execution. Use isolated for untrusted code; changes require user authorization.
+
+    Monotonic over MCP: tightening (native -> isolated with the currently
+    configured image, including its default resolved ID) is allowed, but
+    downgrading isolated -> native, or selecting any different custom image
+    (even on first opt-in), requires a signed out-of-band approval
+    (protected deployments) or the human-only local policy CLI. The stored
+    image is the validated image ID, never a mutable tag.
+    A model-supplied boolean is never proof of approval."""
     owner = supervisor(ctx)
     if PROJECT_ROOT is None or not owner:
         raise ValueError('Register a project first')
@@ -853,9 +894,15 @@ async def worker_execution(ctx: Context, mode: str | None = None, image: str | N
         if integration_check and not integration_check.task.done():
             raise ValueError('Finish the integration verification first')
         current = load_execution_policy()
+        current_image = current['image']
         if mode == 'isolated':
             from worker_bridge.isolation import resolve_image
+            # Pin validated image IDs, not mutable tags. Resolve the current
+            # image too so re-selecting it (e.g. the default tag) is recognized
+            # as the same image; only a genuinely different image is a change.
             image = await asyncio.to_thread(resolve_image, image or current['image'])
+            if image != current['image']:
+                current_image = await asyncio.to_thread(resolve_image, current['image'])
         elif image is not None:
             raise ValueError('An image is only available for isolated execution')
         elif isolated_resources is not None:
@@ -866,6 +913,24 @@ async def worker_execution(ctx: Context, mode: str | None = None, image: str | N
                              else current.get('isolated_resources'))
             # Normalize at configuration time too (None yields backend defaults).
             policy['isolated_resources'] = normalized_isolated_resources(raw_resources)
+        # Recheck across the awaits above: another (lost-MCP/restarted) writer
+        # may have changed policy or started work while image resolution ran.
+        if load_execution_policy() != current:
+            raise ValueError('Execution policy changed during this update; retry with the current policy')
+        if any(run.running or run.verifying for run in selected_runs(owner, None)):
+            raise ValueError('Finish or cancel active work before changing execution')
+        if integration_check and not integration_check.task.done():
+            raise ValueError('Finish the integration verification first')
+        relaxations = execution_relaxations(current, policy, current_image=current_image)
+        if relaxations:
+            # Raises unless a valid Ed25519 approval binds this exact change;
+            # ordinary local mode has no pinned key, so this always refuses.
+            try:
+                require_approval(approval_project_id(), 'execution', current, policy, approval,
+                                 project_root=PROJECT_ROOT, runs_dir=RUNS)
+            except ValueError as error:
+                raise ValueError('Execution cannot be weakened via MCP (%s): %s'
+                                 % (', '.join(relaxations), error)) from error
         integration.save(RUNS / 'execution.json', policy)
         return policy
 
@@ -876,8 +941,16 @@ def load_execution_policy():
 
 
 @app.tool()
-async def worker_privacy(ctx: Context, policy: dict | None = None) -> dict:
-    """Read or set the project routing policy. Changes require prior user authorization."""
+async def worker_privacy(ctx: Context, policy: dict | None = None, approval: dict | None = None) -> dict:
+    """Read or patch the project routing policy. Changes require prior user authorization.
+
+    ``policy`` is a partial patch: omitted fields (including a strict
+    confirmation and fingerprint) are preserved, an explicit ``None`` clears
+    only ``allowed_routes``. Over MCP the patch may only tighten: weakening
+    the mode, broadening/clearing routes, removing or newly self-setting
+    ``strict_account_confirmed``, or rebinding the fingerprint requires a
+    signed out-of-band approval for the exact old/new policy (protected
+    deployments) or the human-only local policy CLI (ordinary local mode)."""
     owner = supervisor(ctx)
     if PROJECT_ROOT is None or not owner:
         raise ValueError('Register a project first')
@@ -893,9 +966,23 @@ async def worker_privacy(ctx: Context, policy: dict | None = None) -> dict:
                 raise ValueError('Finish the integration verification first')
             if 'strict_key_fingerprint' in policy:
                 raise ValueError('Credential fingerprints are assigned by the bridge')
-            if policy.get('strict_account_confirmed'):
-                policy = {**policy, 'strict_key_fingerprint': hashlib.sha256(strict_key().encode()).hexdigest()}
-            result = save_project_policy(file, policy)
+            current = load_project_policy(file)
+            candidate = patch_policy(current, policy)
+            if candidate['strict_account_confirmed'] and not candidate['strict_key_fingerprint']:
+                # Bridge-assigned only; a newly confirmed account is bound to
+                # the locally configured credential before approval checks.
+                candidate = {**candidate,
+                             'strict_key_fingerprint': hashlib.sha256(strict_key().encode()).hexdigest()}
+                candidate = normalize_policy(candidate)
+            relaxations = policy_relaxations(current, candidate)
+            if relaxations:
+                try:
+                    require_approval(approval_project_id(), 'privacy', current, candidate, approval,
+                                     project_root=PROJECT_ROOT, runs_dir=RUNS)
+                except ValueError as error:
+                    raise ValueError('Privacy policy cannot be weakened via MCP (%s): %s'
+                                     % (', '.join(relaxations), error)) from error
+            result = save_project_policy(file, candidate)
         return {key: value for key, value in result.items() if key != 'strict_key_fingerprint'}
 
 
@@ -1514,7 +1601,8 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
         if run.project_run:
             patch_path = run.directory / f'{digest}.patch'
             patch_path.write_bytes(patch)
-            return {**public(run), 'patch': patch.decode('utf-8', errors='replace') if len(patch) <= 18000 else None,
+            return {**public(run), 'patch_trust': 'untrusted_worker_output',
+                    'patch': patch.decode('utf-8', errors='replace') if len(patch) <= 18000 else None,
                     'patch_path': str(patch_path), 'sha256': digest,
                     'verification_logs': [row['log'] for row in (run.state['verification'] or {}).get('checks', [])
                                           if 'log' in row]}
@@ -1743,13 +1831,17 @@ async def supervisor_close(ctx: Context, retain_unpromoted: bool = False,
 
 
 def main():
-    global PROJECT_ROOT, RUNS
+    global PROJECT_ROOT, PROJECT_KEY, RUNS
     parser = argparse.ArgumentParser()
     parser.add_argument('--project', type=Path)
     args = parser.parse_args()
     if args.project is not None:
-        PROJECT_ROOT, key = git_project.identify(args.project)
-        RUNS = RUNTIME / 'projects' / key / 'runs'
+        PROJECT_ROOT, PROJECT_KEY = git_project.identify(args.project)
+        RUNS = RUNTIME / 'projects' / PROJECT_KEY / 'runs'
+        # Pin a configured approval key durably at startup (once), so dropping
+        # the environment variable in a later process cannot shed protection.
+        from worker_bridge.approvals import load_pinned_public_key
+        load_pinned_public_key(PROJECT_ROOT, runs_dir=RUNS)
     app.run()
 
 

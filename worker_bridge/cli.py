@@ -65,6 +65,128 @@ def doctor():
     return 0 if result['git'] and result['opencode'] and result['mcp'] else 1
 
 
+def _project_identity(repository):
+    """(root, canonical key, runs dir) from a single identify() call.
+
+    The key (from the common Git directory) is identical for linked
+    worktrees, so CLI, promotion and MCP approvals bind the same project.
+    """
+    from worker_bridge import project
+    root, key = project.identify(repository)
+    return root, key, RUNTIME / 'projects' / key / 'runs'
+
+
+def _project_runs(repository):
+    return _project_identity(repository)[2]
+
+
+def _assert_no_unfinished_work(runs):
+    """Fail closed if disk state shows unfinished work (covers a lost MCP server)."""
+    for status_file in sorted(runs.glob('*/status.json')):
+        try:
+            state = json.loads(status_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f'Cannot verify unfinished work: unreadable {status_file}') from error
+        if state.get('status') in ('running', 'needs_attention', 'ready_for_review') \
+                or state.get('export_pending'):
+            raise ValueError('Finish or cancel active work before changing policy')
+    supervisor_file = runs / 'supervisor.json'
+    if supervisor_file.is_file():
+        try:
+            state = json.loads(supervisor_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f'Cannot verify unfinished work: unreadable {supervisor_file}') from error
+        if not state.get('closed') and state.get('pending'):
+            raise ValueError('Finish the pending supervisor integration before changing policy')
+
+
+def _policy_lock(runs):
+    """Same locking discipline as promotion: setup lock + active release, then active.lock."""
+    from contextlib import ExitStack
+    from worker_bridge import server
+    from worker_bridge.installation import HOME, SOURCE, require_active_release
+    stack = ExitStack()
+    if not SOURCE:
+        stack.enter_context(server.lock_file(HOME / 'setup.lock'))
+        require_active_release()
+    stack.enter_context(server.lock_file(runs / 'active.lock'))
+    return stack
+
+
+def _load_approval(path):
+    if path is None:
+        return None
+    from worker_bridge.approvals import load_approval_file
+    return load_approval_file(path)
+
+
+def policy(args):
+    """Human-only local policy CLI: the separate channel for relaxations MCP cannot make.
+
+    Ordinary trusted-local limit: this is channel separation, not proof of
+    human consent -- any same-user process (including a compromised model
+    with shell access) could run it. Protected deployments pin an Ed25519
+    public key outside the project (see worker_bridge.approvals); then even
+    this CLI requires ``--approval-file`` with a valid external signature
+    binding the exact project, operation and old/new state.
+    """
+    root, project_id, runs = _project_identity(args.repository)
+    with _policy_lock(runs):
+        _assert_no_unfinished_work(runs)
+        return _policy_locked(args, root, project_id, runs)
+
+
+def _policy_locked(args, root, project_id, runs):
+    if args.policy_command == 'privacy':
+        from worker_bridge.approvals import require_approval_when_protected
+        from worker_bridge.privacy import load_project_policy, normalize_policy, save_project_policy
+        file = runs / 'privacy.json'
+        current = load_project_policy(file)
+        candidate = dict(current)
+        if args.mode is not None:
+            candidate['mode'] = args.mode
+        if args.clear_routes:
+            candidate['allowed_routes'] = None
+        elif args.routes is not None:
+            candidate['allowed_routes'] = [route for route in
+                                           (part.strip() for part in args.routes.split(',')) if route]
+        if args.confirm_strict:
+            import hashlib
+            from worker_bridge.host import strict_key
+            candidate['strict_account_confirmed'] = True
+            candidate['strict_key_fingerprint'] = hashlib.sha256(strict_key().encode()).hexdigest()
+        elif args.clear_confirmation:
+            candidate['strict_account_confirmed'] = False
+            candidate['strict_key_fingerprint'] = None
+        candidate = normalize_policy(candidate)
+        require_approval_when_protected(project_id, 'privacy', current, candidate,
+                                        _load_approval(args.approval_file), project_root=root, runs_dir=runs)
+        saved = save_project_policy(file, candidate)
+        print(json.dumps({key: value for key, value in saved.items()
+                          if key != 'strict_key_fingerprint'}, indent=2))
+    else:
+        from worker_bridge import integration
+        from worker_bridge.approvals import require_approval_when_protected
+        file = runs / 'execution.json'
+        current = integration.load(file) or {'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5'}
+        candidate = dict(current)
+        if args.mode is not None:
+            candidate['mode'] = args.mode
+        if args.image is not None:
+            candidate['image'] = args.image
+        if candidate['mode'] != 'isolated':
+            candidate.pop('isolated_resources', None)
+        if candidate['mode'] == 'isolated' or args.image is not None:
+            # Pin the validated image ID, never a mutable tag (also binds approvals).
+            from worker_bridge.isolation import resolve_image
+            candidate['image'] = resolve_image(candidate['image'])
+        require_approval_when_protected(project_id, 'execution', current, candidate,
+                                        _load_approval(args.approval_file), project_root=root, runs_dir=runs)
+        integration.save(file, candidate)
+        print(json.dumps(candidate, indent=2))
+    return 0
+
+
 def smoke():
     import asyncio
     import uuid
@@ -119,6 +241,24 @@ def main():
     commands.add_parser('smoke')
     commands.add_parser('build-isolation', help='Prepare the pinned Linux worker image locally')
     commands.add_parser('promote', help='Promote an explicitly approved local commit')
+    policy_command = commands.add_parser(
+        'policy', help='Human-only local policy changes MCP cannot make (channel separation, not '
+                       'consent proof in ordinary local mode; signed approval required if a key is pinned)')
+    policy_sub = policy_command.add_subparsers(dest='policy_command', required=True)
+    privacy = policy_sub.add_parser('privacy')
+    privacy.add_argument('repository', type=Path)
+    privacy.add_argument('--mode', choices=['standard', 'strict_zdr'])
+    privacy.add_argument('--routes', help='Comma-separated provider route IDs')
+    privacy.add_argument('--clear-routes', action='store_true')
+    privacy.add_argument('--confirm-strict', action='store_true',
+                         help='Bind strict ZDR to the locally configured credential fingerprint')
+    privacy.add_argument('--clear-confirmation', action='store_true')
+    privacy.add_argument('--approval-file', type=Path)
+    execution = policy_sub.add_parser('execution')
+    execution.add_argument('repository', type=Path)
+    execution.add_argument('--mode', choices=['native', 'isolated'])
+    execution.add_argument('--image')
+    execution.add_argument('--approval-file', type=Path)
     args = parser.parse_args()
     try:
         if args.command == 'doctor':
@@ -138,6 +278,8 @@ def main():
                     for file in sorted([*RUNTIME.glob('projects/*/runs/active.lock'), *RUNTIME.glob('runs/active.lock')]):
                         stack.enter_context(lock_file(file))
                     credential(args.action, allow_unresolved=args.allow_unresolved)
+        elif args.command == 'policy':
+            return policy(args)
         elif args.command == 'protocol':
             print(Path(__file__).with_name('protocol.md').read_text(encoding='utf-8'))
         elif args.command == 'smoke':
