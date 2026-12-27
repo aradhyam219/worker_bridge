@@ -1,11 +1,9 @@
-import copy
+import contextlib
 import email.message
 import inspect
 import io
 import json
-import sys
 import tempfile
-import types
 import unittest
 import urllib.error
 import urllib.request
@@ -13,93 +11,38 @@ from pathlib import Path
 from unittest.mock import patch
 
 from worker_bridge import live_gateway as gateway
+from worker_bridge import zen
 
 MODEL = 'opencode/big-pickle'
 ROUTE = 'opencode-zen'
-MODELS = ('opencode/big-pickle', 'opencode/deepseek-v4.1-flash-free',
-          'opencode/muse-spark-1.3-contributor-free')
-ENDPOINT = 'https://opencode.ai/zen/v1/chat/completions'
+GOOD_LIMITS = {'context': 128000, 'prompt': 100000, 'completion': 8192}
+ENDPOINT = zen.BASE_URL + '/chat/completions'
 SECRET = 'SECRET_MARKER_9f27'
 
 
-def privacy(**overrides):
-    value = {'mode': 'standard', 'zen_models': [MODEL], 'blocked_models': []}
+def policy(**overrides):
+    value = {'mode': 'standard', 'zen_models': [MODEL]}
     value.update(overrides)
     return value
 
 
-def fake_normalize(policy=None):
-    if policy is None:
-        policy = {}
-    if not isinstance(policy, dict):
-        raise ValueError('Privacy policy must be an object')
-    allowed = {'mode', 'allowed_routes', 'strict_account_confirmed',
-               'strict_key_fingerprint', 'blocked_models', 'zen_models'}
-    if set(policy) - allowed:
-        raise ValueError('Unknown privacy policy fields')
-    mode = policy.get('mode', 'standard')
-    if mode not in ('standard', 'strict_zdr'):
-        raise ValueError('Privacy mode must be standard or strict_zdr')
-    return {'mode': mode, 'allowed_routes': policy.get('allowed_routes'),
-            'strict_account_confirmed': policy.get('strict_account_confirmed', False),
-            'strict_key_fingerprint': policy.get('strict_key_fingerprint'),
-            'blocked_models': policy.get('blocked_models'),
-            'zen_models': policy.get('zen_models')}
-
-
-def make_zen(limits=None):
-    module = types.ModuleType('worker_bridge.zen')
-    module.ROUTE = ROUTE
-    module.MODELS = MODELS
-    module.ENDPOINT = ENDPOINT
-    module._limits = dict(limits or {'context': 128000, 'prompt': 100000, 'completion': 8192})
-    module.validate_calls = []
-    module.endpoint_calls = []
-    module.open_calls = []
-
-    def validate_selection(model, route, policy):
-        module.validate_calls.append((model, route, copy.deepcopy(policy)))
-        if route != ROUTE or model not in MODELS:
-            raise ValueError('Expected a free OpenCode Zen model ID')
-        if not isinstance(policy, dict):
-            raise ValueError('OpenCode Zen model is not approved in local policy')
-        if policy.get('mode') == 'strict_zdr':
-            raise ValueError('OpenCode Zen does not support strict ZDR')
-        if model in (policy.get('blocked_models') or []):
-            raise ValueError('The selected model is blocked')
-        if model not in (policy.get('zen_models') or []):
-            raise ValueError('OpenCode Zen model is not approved in local policy')
-
-    def endpoint_limits(model):
-        module.endpoint_calls.append(model)
-        if model not in MODELS:
-            raise ValueError('Expected a free OpenCode Zen model ID')
-        return dict(module._limits)
-
-    def open_completion(opener, body, *, timeout=45):
-        module.open_calls.append({'body': copy.deepcopy(body), 'timeout': timeout})
-        clean = dict(body)
-        for field in ('provider', 'usage', 'models', 'plugins', 'preset',
-                      'web_search_options', 'transforms', 'route',
-                      'reasoning_effort', 'service_tier'):
-            clean.pop(field, None)
-        request = urllib.request.Request(
-            ENDPOINT, json.dumps(clean).encode(), {'Content-Type': 'application/json'})
-        return opener.open(request, timeout=timeout)
-
-    module.validate_selection = validate_selection
-    module.endpoint_limits = endpoint_limits
-    module.open_completion = open_completion
-    return module
+@contextlib.contextmanager
+def zen_env(opener=None, limits=None):
+    """Mock only the catalog fetch and the opener/pilot-key boundaries."""
+    with patch.object(zen, 'endpoint_limits',
+                      return_value=dict(GOOD_LIMITS if limits is None else limits)) as ep, \
+            patch.object(gateway, 'pilot_key',
+                         side_effect=AssertionError('paid key was accessed')) as pilot, \
+            patch.object(urllib.request, 'build_opener',
+                         return_value=FakeOpener([]) if opener is None else opener):
+        yield ep, pilot
 
 
 class FakeResponse(io.BytesIO):
     def __init__(self, payload, content_type='application/json'):
-        if isinstance(payload, (bytes, bytearray)):
-            raw = bytes(payload)
-        else:
-            raw = json.dumps(payload).encode()
-        super().__init__(raw)
+        raw = payload if isinstance(payload, (bytes, bytearray)) \
+            else json.dumps(payload).encode()
+        super().__init__(bytes(raw))
         self.status = 200
         self.headers = email.message.Message()
         self.headers['Content-Type'] = content_type
@@ -145,22 +88,15 @@ def valid_body(stream=False, **overrides):
 
 
 class ZenGatewayTests(unittest.TestCase):
-    def make_broker(self, directory, outcomes, zen=None, limits=None,
-                    request_limit=gateway.REQUEST_LIMIT, policy=None):
-        zen = zen or make_zen()
+    def make_broker(self, directory, outcomes, limits=None, request_limit=gateway.REQUEST_LIMIT):
         opener = FakeOpener(outcomes)
-        pilot = patch.object(gateway, 'pilot_key',
-                             side_effect=AssertionError('paid key was accessed'))
-        with patch.dict(sys.modules, {'worker_bridge.zen': zen}), pilot as pilot_mock, \
-                patch.object(gateway, 'normalize_policy', fake_normalize), \
-                patch.object(gateway.urllib.request, 'build_opener', return_value=opener):
+        with zen_env(opener) as (endpoint_mock, pilot):
             broker = gateway.LiveGateway(
                 Path(directory) / 'usage.json', MODEL, ROUTE, 'high',
-                request_limit=request_limit, limits=limits,
-                privacy=privacy() if policy is None else policy)
-            pilot_mock.assert_not_called()
-            self.assertTrue(zen.endpoint_calls)
-        return broker, opener, zen, pilot_mock
+                request_limit=request_limit, limits=limits, privacy=policy())
+            pilot.assert_not_called()
+            endpoint_mock.assert_called_once_with(MODEL)
+        return broker, opener, pilot
 
     def post(self, broker, payload=None, raw=False):
         request = urllib.request.Request(
@@ -187,72 +123,60 @@ class ZenGatewayTests(unittest.TestCase):
             'request_counter', 'pilot_key_cap', 'limits', 'privacy'])
 
     def test_model_settings_pairing_blocked_strict_and_denied(self):
-        zen = make_zen()
-        with patch.dict(sys.modules, {'worker_bridge.zen': zen}), \
-                patch.object(gateway, 'normalize_policy', fake_normalize):
-            settings = gateway.model_settings(MODEL, ROUTE, 'high', privacy=privacy())
-            self.assertEqual(settings['privacy']['zen_models'], [MODEL])
-            mismatched = [
-                (MODEL, 'meta'), ('example/worker', ROUTE),
-                ('opencode/unknown-free', ROUTE), ('opencode/big-pickle-extra', ROUTE),
-            ]
-            for model, route in mismatched:
-                with self.subTest(model=model, route=route):
-                    with self.assertRaises(ValueError):
-                        gateway.model_settings(model, route, 'high', privacy=privacy(zen_models=[model]))
-            with self.assertRaises(ValueError):
-                gateway.model_settings(MODEL, ROUTE, 'high', privacy=privacy(blocked_models=[MODEL]))
-            with self.assertRaises(ValueError):
-                gateway.model_settings(
-                    'example/worker', 'meta', 'high',
-                    privacy={'blocked_models': ['example/worker']})
-            strict = privacy(mode='strict_zdr', strict_account_confirmed=True,
-                             strict_key_fingerprint='a' * 64)
-            with self.assertRaises(ValueError):
-                gateway.model_settings(MODEL, ROUTE, 'high', privacy=strict)
-            for denied in (None, {'mode': 'standard'}, privacy(zen_models=[]),
-                           privacy(zen_models=['opencode/deepseek-v4.1-flash-free'])):
+        settings = gateway.model_settings(MODEL, ROUTE, 'high', privacy=policy())
+        self.assertEqual(settings['privacy']['zen_models'], [MODEL])
+        for model, route in [(MODEL, 'meta'), ('example/worker', ROUTE),
+                             ('opencode/unknown-free', ROUTE),
+                             ('opencode/big-pickle-extra', ROUTE)]:
+            with self.subTest(model=model, route=route):
                 with self.assertRaises(ValueError):
-                    gateway.model_settings(MODEL, ROUTE, 'high', privacy=denied)
+                    gateway.model_settings(model, route, 'high',
+                                           privacy=policy(zen_models=[model]))
+        with self.assertRaises(ValueError):
+            gateway.model_settings(MODEL, ROUTE, 'high', privacy=policy(blocked_models=[MODEL]))
+        with self.assertRaises(ValueError):
+            gateway.model_settings('example/worker', 'meta', 'high',
+                                   privacy={'blocked_models': ['example/worker']})
+        strict = policy(mode='strict_zdr', strict_account_confirmed=True,
+                        strict_key_fingerprint='a' * 64)
+        with self.assertRaises(ValueError):
+            gateway.model_settings(MODEL, ROUTE, 'high', privacy=strict)
+        for denied in (None, {'mode': 'standard'}, policy(zen_models=[]),
+                       policy(zen_models=['opencode/deepseek-v4.1-flash-free'])):
+            with self.assertRaises(ValueError):
+                gateway.model_settings(MODEL, ROUTE, 'high', privacy=denied)
 
-    def test_openrouter_settings_do_not_touch_zen(self):
-        zen = make_zen()
-        with patch.dict(sys.modules, {'worker_bridge.zen': zen}), \
-                patch.object(gateway, 'normalize_policy', fake_normalize), \
-                patch.object(gateway, 'provider_policy', return_value={'only': ['meta']}):
-            settings = gateway.model_settings(
-                'example/worker', 'meta', 'high',
-                privacy={'blocked_models': ['other/model']})
-            self.assertEqual(settings['model'], 'example/worker')
-            self.assertEqual(settings['privacy']['blocked_models'], ['other/model'])
-            self.assertEqual(zen.validate_calls, [])
+    def test_openrouter_settings_use_real_policy(self):
+        settings = gateway.model_settings(
+            'example/worker', 'meta', 'high',
+            privacy={'blocked_models': ['other/model']})
+        self.assertEqual(settings['model'], 'example/worker')
+        self.assertEqual(settings['privacy']['blocked_models'], ['other/model'])
+        self.assertNotIn('zen_models', settings['privacy'])
 
     def test_endpoint_limits_recheck_and_safe_bounds(self):
-        zen = make_zen()
-        with patch.dict(sys.modules, {'worker_bridge.zen': zen}), \
-                patch.object(gateway, 'normalize_policy', fake_normalize):
-            settings = gateway.model_settings(MODEL, ROUTE, 'high', privacy=privacy())
-            self.assertEqual(gateway.endpoint_limits(settings),
-                             {'context': 128000, 'prompt': 100000, 'completion': 8192})
-            self.assertEqual(zen.endpoint_calls, [MODEL])
+        settings = gateway.model_settings(MODEL, ROUTE, 'high', privacy=policy())
+        with patch.object(zen, 'endpoint_limits', return_value=dict(GOOD_LIMITS)) as ep:
+            self.assertEqual(gateway.endpoint_limits(settings), GOOD_LIMITS)
+            ep.assert_called_once_with(MODEL)
             with self.assertRaises(ValueError):
                 gateway.endpoint_limits({**settings, 'route': 'meta'})
             with self.assertRaises(ValueError):
                 gateway.endpoint_limits(
-                    {**settings, 'privacy': privacy(blocked_models=[MODEL])})
+                    {**settings, 'privacy': policy(blocked_models=[MODEL])})
         for bad in ({'context': 1, 'prompt': 1, 'completion': 1},
                     {'context': 100, 'prompt': 101, 'completion': 1},
                     {'context': 100, 'prompt': 50, 'completion': 0},
                     {'context': '100', 'prompt': 50, 'completion': 10}):
-            zen = make_zen(limits=bad)
-            with patch.dict(sys.modules, {'worker_bridge.zen': zen}), \
+            with self.subTest(bad=bad), \
+                    patch.object(zen, 'endpoint_limits', return_value=bad), \
                     self.assertRaises(ValueError):
                 gateway.endpoint_limits({'model': MODEL, 'route': ROUTE, 'effort': 'high',
-                                         'privacy': privacy()})
+                                         'privacy': policy()})
 
     def test_loopback_json_anonymous_and_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
-            broker, opener, zen, pilot = self.make_broker(
+            broker, opener, pilot = self.make_broker(
                 directory, [FakeResponse(completion())],
                 limits={'request_bytes': 300000, 'output_tokens': 8192, 'context': 128000})
             self.assertEqual(broker.budget(),
@@ -260,8 +184,8 @@ class ZenGatewayTests(unittest.TestCase):
             with broker:
                 payload = valid_body(
                     provider={'only': ['evil'], 'data_collection': 'allow'},
-                    usage={'include': True}, preset=SECRET, plugins=[{'id': 'x'}],
-                    service_tier='default')
+                    usage={'include': True}, reasoning={'effort': 'low'},
+                    preset=SECRET, plugins=[{'id': 'x'}], service_tier='default')
                 status, result = self.post(broker, payload)
             pilot.assert_not_called()
             self.assertEqual(status, 200)
@@ -269,14 +193,17 @@ class ZenGatewayTests(unittest.TestCase):
             self.assertEqual(result['choices'][0]['message']['content'], 'Done')
             self.assertEqual(len(opener.requests), 1)
             sent = opener.requests[0]
+            self.assertEqual(sent['url'], 'https://opencode.ai/inference/openai/v1/chat/completions')
             self.assertEqual(sent['url'], ENDPOINT)
-            self.assertNotIn('authorization', sent['headers'])
+            self.assertEqual(sent['headers'], {'content-type': 'application/json'})
             self.assertNotIn(SECRET, json.dumps(sent))
-            self.assertEqual(sent['body']['model'], MODEL)
-            for field in ('provider', 'usage', 'preset', 'plugins', 'service_tier', 'models'):
+            # Real zen.open_completion sends the bare ID, stripped extensions.
+            self.assertEqual(sent['body']['model'], 'big-pickle')
+            for field in ('provider', 'usage', 'reasoning', 'preset', 'plugins',
+                          'service_tier', 'models'):
                 self.assertNotIn(field, sent['body'])
-            self.assertEqual(sent['body']['reasoning'], {'effort': 'high'})
-            self.assertEqual(len(zen.open_calls), 1)
+            self.assertEqual(sent['body']['stream_options'], {'include_usage': True})
+            self.assertEqual(sent['body']['max_tokens'], 8192)
             row = broker.records['gen-zen-1']
             self.assertEqual(row['route'], ROUTE)
             self.assertIsNone(row['key_fingerprint'])
@@ -292,7 +219,7 @@ class ZenGatewayTests(unittest.TestCase):
              'usage': {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5, 'cost': 0}},
         ]
         with tempfile.TemporaryDirectory() as directory:
-            broker, opener, _zen, pilot = self.make_broker(directory, [sse_response(packets)])
+            broker, opener, pilot = self.make_broker(directory, [sse_response(packets)])
             with broker:
                 status, raw = self.post(broker, valid_body(stream=True), raw=True)
             pilot.assert_not_called()
@@ -300,6 +227,7 @@ class ZenGatewayTests(unittest.TestCase):
             self.assertIn('ne', raw)
             self.assertIn('[DONE]', raw)
             self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(opener.requests[0]['body']['model'], 'big-pickle')
             self.assertNotIn('authorization', opener.requests[0]['headers'])
             row = broker.records['gen-zen-sse']
             self.assertEqual(row['usage']['total_tokens'], 5)
@@ -330,7 +258,7 @@ class ZenGatewayTests(unittest.TestCase):
             with self.subTest(outcome=outcome.getvalue()[:60]):
                 with tempfile.TemporaryDirectory() as directory:
                     stream = outcome.headers.get_content_type() == 'text/event-stream'
-                    broker, opener, _zen, pilot = self.make_broker(directory, [outcome])
+                    broker, opener, pilot = self.make_broker(directory, [outcome])
                     with broker:
                         status, result = self.post(broker, valid_body(stream=stream))
                     pilot.assert_not_called()
@@ -342,7 +270,7 @@ class ZenGatewayTests(unittest.TestCase):
 
     def test_no_inference_replay_on_connection_error(self):
         with tempfile.TemporaryDirectory() as directory:
-            broker, opener, _zen, _pilot = self.make_broker(
+            broker, opener, _pilot = self.make_broker(
                 directory, [urllib.error.URLError(ConnectionRefusedError(111, 'refused')),
                             FakeResponse(completion())])
             with broker:
@@ -354,20 +282,14 @@ class ZenGatewayTests(unittest.TestCase):
 
     def test_request_and_pilot_caps(self):
         with tempfile.TemporaryDirectory() as directory:
-            zen = make_zen()
-            opener = FakeOpener([])
-            with patch.dict(sys.modules, {'worker_bridge.zen': zen}), \
-                    patch.object(gateway, 'normalize_policy', fake_normalize), \
-                    patch.object(gateway, 'pilot_key',
-                                 side_effect=AssertionError('paid key was accessed')) as pilot, \
-                    patch.object(gateway.urllib.request, 'build_opener', return_value=opener):
+            with zen_env() as (_ep, pilot):
                 with self.assertRaises(ValueError):
                     gateway.LiveGateway(Path(directory) / 'usage.json', MODEL, ROUTE, 'high',
-                                        pilot_key_cap=1.0, privacy=privacy())
+                                        pilot_key_cap=1.0, privacy=policy())
             pilot.assert_not_called()
 
         with tempfile.TemporaryDirectory() as directory:
-            broker, opener, _zen, _pilot = self.make_broker(
+            broker, opener, _pilot = self.make_broker(
                 directory, [FakeResponse(completion())], request_limit=1)
             with broker:
                 status, _result = self.post(broker)
@@ -380,25 +302,19 @@ class ZenGatewayTests(unittest.TestCase):
             self.assertTrue(broker.exhausted)
 
     def test_gateway_start_strict_denied_and_unsafe_limits_without_key(self):
-        scenarios = []
-        scenarios.append(('strict', make_zen(), privacy(
-            mode='strict_zdr', strict_account_confirmed=True,
-            strict_key_fingerprint='b' * 64)))
-        scenarios.append(('denied', make_zen(), {'mode': 'standard'}))
-        scenarios.append(('blocked', make_zen(), privacy(blocked_models=[MODEL])))
-        scenarios.append(('unsafe', make_zen(
-            limits={'context': 10, 'prompt': 11, 'completion': 1}), privacy()))
-        for name, zen, policy in scenarios:
+        scenarios = [
+            ('strict', policy(mode='strict_zdr', strict_account_confirmed=True,
+                              strict_key_fingerprint='b' * 64), None),
+            ('denied', {'mode': 'standard'}, None),
+            ('blocked', policy(blocked_models=[MODEL]), None),
+            ('unsafe', policy(), {'context': 10, 'prompt': 11, 'completion': 1}),
+        ]
+        for name, pol, limits in scenarios:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                with patch.dict(sys.modules, {'worker_bridge.zen': zen}), \
-                        patch.object(gateway, 'normalize_policy', fake_normalize), \
-                        patch.object(gateway, 'pilot_key',
-                                     side_effect=AssertionError('paid key was accessed')) as pilot, \
-                        patch.object(gateway.urllib.request, 'build_opener',
-                                     return_value=FakeOpener([])):
+                with zen_env(limits=limits) as (_ep, pilot):
                     with self.assertRaises(ValueError):
                         gateway.LiveGateway(Path(directory) / 'usage.json', MODEL, ROUTE, 'high',
-                                            privacy=policy)
+                                            privacy=pol)
                 pilot.assert_not_called()
 
     def test_cooldown_is_shared_without_key(self):
@@ -406,7 +322,7 @@ class ZenGatewayTests(unittest.TestCase):
         headers['Retry-After'] = '30'
         error = urllib.error.HTTPError(ENDPOINT, 429, 'busy', headers, io.BytesIO(b'{}'))
         with tempfile.TemporaryDirectory() as directory:
-            broker, opener, _zen, pilot = self.make_broker(directory, [error])
+            broker, opener, pilot = self.make_broker(directory, [error])
             with broker:
                 status, result = self.post(broker)
                 self.assertEqual(status, 429)
