@@ -6,6 +6,7 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
 import time
 import uuid
@@ -26,6 +27,7 @@ from worker_bridge.approvals import require_approval
 from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
 from worker_bridge import integration, isolation_floor, project as git_project, state_store
+from worker_bridge.async_work import AsyncGate, drain_to_thread
 from worker_bridge.provider import MODEL, ScriptedProvider, config
 from worker_bridge.verification import SUPERVISION_SECONDS, Verification, read_only_report
 
@@ -173,6 +175,7 @@ class Project:
 
 
 project = Project()
+dispatch_gate = AsyncGate()
 
 
 def validated_isolated_resources(value):
@@ -1092,7 +1095,8 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
     commands = git_project.check_commands(checks or [])
     if paths and not commands:
         raise ValueError('Editing assignments require independent verification commands')
-    skills, manifest = resolve_skill_guidance(skill_guidance, skill_files, PROJECT_ROOT)
+    skills, manifest = await drain_to_thread(
+        resolve_skill_guidance, skill_guidance, skill_files, PROJECT_ROOT)
     guidance = '\n\n'.join(f'## {name}\n\n{rules}' for name, rules in skills.items())
     instruction = (
         'Read the applicable AGENTS.md and assignment constraints in this isolated checkout. '
@@ -1104,75 +1108,122 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
     effective = merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy)
     settings = model_settings(model, route, effort, privacy=effective)
     try:
-        endpoint = await asyncio.to_thread(endpoint_limits, settings)
+        endpoint = await drain_to_thread(endpoint_limits, settings)
     except OSError as error:
         raise ValueError(f'Could not load endpoint limits for {model} on {route}') from error
     limits = call_limits(endpoint, effort, request_bytes, output_tokens)
     instruction = project_prompt(instruction, guidance, limits['request_bytes'])
     with project.claim(owner):
-        claim_project_work(owner)
-        if effective != merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy):
-            raise ValueError('Project privacy policy changed during dispatch; retry with the current policy')
-        execution_policy = load_execution_policy()
-        selected_execution = execution or execution_policy['mode']
-        if selected_execution not in ('native', 'isolated'):
-            raise ValueError('Select native or isolated execution')
-        if execution_policy['mode'] == 'isolated' and selected_execution != 'isolated':
-            raise ValueError('This project requires isolated execution')
-        if effective['mode'] == 'strict_zdr' and selected_execution != 'isolated':
-            raise ValueError('Strict privacy assignments require isolated execution')
-        if isolated_resources is not None and selected_execution != 'isolated':
-            raise ValueError('Isolated resources are only available for isolated execution')
-        effective_resources = None
-        if selected_execution == 'isolated':
-            raw_resources = (isolated_resources if isolated_resources is not None
-                             else execution_policy.get('isolated_resources'))
-            effective_resources = normalized_isolated_resources(raw_resources)
-        image = None
-        if selected_execution == 'isolated':
-            from worker_bridge.isolation import resolve_image
-            image = await asyncio.to_thread(resolve_image, execution_policy['image'])
-        workspace = integration.load(RUNS / 'supervisor.json')
-        if workspace and not workspace.get('closed'):
-            integration.recover(RUNS / 'supervisor.json', workspace)
-            pinned_head = workspace['head']
-            if integration.head(workspace) != pinned_head:
-                raise ValueError('Supervisor HEAD drift differs from the recorded revision. '
-                                 + integration.RECOVERY_HINT)
-            if base is None:
-                base = pinned_head
-            else:
-                git_project.require_commit(PROJECT_ROOT, base)
-                if not integration.ancestor(PROJECT_ROOT, base, pinned_head):
-                    raise ValueError('Worker base is outside the supervisor history')
-        # Session floor, checked after all awaits against the workspace state
-        # already loaded above (no re-read): native dispatch is refused while
-        # this open session is pinned, even under a native-default policy.
-        # A closed/absent session has no pin; policy controls it.
-        isolation_floor.require(workspace, selected_execution, image, 'dispatch')
-        worker_id = uuid.uuid4().hex
-        directory = RUNS / worker_id
-        directory.mkdir()
-        pinned, checkout_path = git_project.checkout_project(PROJECT_ROOT, worker_id, base,
-                                                             isolated=selected_execution == 'isolated')
-        if skills:
-            (directory / 'worker-guidance.md').write_text(guidance, encoding='utf-8')
-        initial_state = {'target': 'project', 'base': pinned, 'checkout': str(checkout_path),
-                         'edit_paths': paths, 'checks': commands, 'settings': settings, 'backend': 'live',
-                         'skills': list(skills), 'skill_manifest': manifest,
-                         'endpoint_limits': endpoint, 'limits': limits,
-                         'limit_overrides': {'request_bytes': request_bytes, 'output_tokens': output_tokens},
-                         'workspace': workspace['branch'] if workspace and not workspace.get('closed') else None,
-                         'request_limit': request_limit, 'usage': [], 'supervisor': owner,
-                         'assignment': assignment, 'timeout_seconds': timeout_seconds,
-                         'execution': selected_execution, 'image': image}
-        # Native runs carry no isolated-resource setting, matching old state.
-        if selected_execution == 'isolated':
-            initial_state['isolated_resources'] = effective_resources
-        run = Run(worker_id, directory, initial_state)
-        active[worker_id] = run
-        run.launch(instruction, owner)
-        return public(run)
+        async with dispatch_gate:
+            worker_id = uuid.uuid4().hex
+            directory = RUNS / worker_id
+            destination = git_project.checkout_destination(PROJECT_ROOT, worker_id)
+            launched = False
+            checkout_attempted = False
+            directory_created = False
+            selected_execution = None
+
+            def intake():
+                claim_project_work(owner)
+                if effective != merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy):
+                    raise ValueError('Project privacy policy changed during dispatch; retry with the current policy')
+                policy = load_execution_policy()
+                selected = execution or policy['mode']
+                if selected not in ('native', 'isolated'):
+                    raise ValueError('Select native or isolated execution')
+                if policy['mode'] == 'isolated' and selected != 'isolated':
+                    raise ValueError('This project requires isolated execution')
+                if effective['mode'] == 'strict_zdr' and selected != 'isolated':
+                    raise ValueError('Strict privacy assignments require isolated execution')
+                if isolated_resources is not None and selected != 'isolated':
+                    raise ValueError('Isolated resources are only available for isolated execution')
+                resources = None
+                if selected == 'isolated':
+                    raw_resources = (isolated_resources if isolated_resources is not None
+                                     else policy.get('isolated_resources'))
+                    resources = normalized_isolated_resources(raw_resources)
+                return policy, selected, resources
+
+            def resolve_supervisor(selected_value, image_value, base_value):
+                current = integration.load(RUNS / 'supervisor.json')
+                resolved = base_value
+                if current and not current.get('closed'):
+                    integration.recover(RUNS / 'supervisor.json', current)
+                    pinned_head = current['head']
+                    if integration.head(current) != pinned_head:
+                        raise ValueError('Supervisor HEAD drift differs from the recorded revision. '
+                                         + integration.RECOVERY_HINT)
+                    if resolved is None:
+                        resolved = pinned_head
+                    else:
+                        git_project.require_commit(PROJECT_ROOT, resolved)
+                        if not integration.ancestor(PROJECT_ROOT, resolved, pinned_head):
+                            raise ValueError('Worker base is outside the supervisor history')
+                isolation_floor.require(current, selected_value, image_value, 'dispatch')
+                return current, resolved
+
+            def revalidate(policy, selected_value, image_value):
+                if effective != merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy):
+                    raise ValueError('Project privacy policy changed during dispatch; retry with the current policy')
+                if load_execution_policy() != policy:
+                    raise ValueError('Execution policy changed during dispatch; retry with the current policy')
+                current, _ = resolve_supervisor(selected_value, image_value, None)
+                return current
+
+            def cleanup():
+                active.pop(worker_id, None)
+                if checkout_attempted:
+                    try:
+                        git_project.discard_checkout(
+                            PROJECT_ROOT, worker_id, destination,
+                            isolated=selected_execution == 'isolated')
+                    except Exception:
+                        pass
+                if directory_created:
+                    shutil.rmtree(directory, ignore_errors=True)
+
+            try:
+                execution_policy, selected_execution, effective_resources = await drain_to_thread(intake)
+                image = None
+                if selected_execution == 'isolated':
+                    from worker_bridge.isolation import resolve_image
+                    image = await drain_to_thread(resolve_image, execution_policy['image'])
+                workspace, base = await drain_to_thread(
+                    resolve_supervisor, selected_execution, image, base)
+                directory.mkdir()
+                directory_created = True
+                checkout_attempted = True
+                pinned, checkout_path = await drain_to_thread(
+                    git_project.checkout_project, PROJECT_ROOT, worker_id, base,
+                    isolated=selected_execution == 'isolated')
+                workspace = await drain_to_thread(
+                    revalidate, execution_policy, selected_execution, image)
+                if skills:
+                    (directory / 'worker-guidance.md').write_text(guidance, encoding='utf-8')
+                initial_state = {'target': 'project', 'base': pinned, 'checkout': str(checkout_path),
+                                 'edit_paths': paths, 'checks': commands, 'settings': settings, 'backend': 'live',
+                                 'skills': list(skills), 'skill_manifest': manifest,
+                                 'endpoint_limits': endpoint, 'limits': limits,
+                                 'limit_overrides': {'request_bytes': request_bytes, 'output_tokens': output_tokens},
+                                 'workspace': workspace['branch'] if workspace and not workspace.get('closed') else None,
+                                 'request_limit': request_limit, 'usage': [], 'supervisor': owner,
+                                 'assignment': assignment, 'timeout_seconds': timeout_seconds,
+                                 'execution': selected_execution, 'image': image}
+                # Native runs carry no isolated-resource setting, matching old state.
+                if selected_execution == 'isolated':
+                    initial_state['isolated_resources'] = effective_resources
+                run = Run(worker_id, directory, initial_state)
+                active[worker_id] = run
+                run.launch(instruction, owner)
+                launched = True
+                return public(run)
+            except BaseException:
+                if not launched:
+                    try:
+                        await drain_to_thread(cleanup)
+                    except BaseException:
+                        pass
+                raise
 
 
 @app.tool()

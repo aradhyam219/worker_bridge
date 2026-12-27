@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -69,10 +70,61 @@ def require_commit(root, base):
         raise ValueError('Use a commit ID, rather than a tag or other Git object')
 
 
+def checkout_destination(root, worker_id):
+    return WORKTREES / f'worker-{worker_id}' / Path(root).name
+
+
+def discard_checkout(root, worker_id, destination, *, isolated=False):
+    """Remove only a newly created checkout for this worker under WORKTREES.
+
+    Returns True when the destination matched the expected worker-owned
+    location. Anything else is refused untouched so cleanup can never
+    delete user files. Native worktrees are deregistered with Git first
+    and only removed as a directory when Git refuses.
+    """
+    destination = Path(destination)
+    parent = WORKTREES / f'worker-{worker_id}'
+    try:
+        relative = destination.relative_to(parent)
+    except ValueError:
+        return False
+    if len(relative.parts) != 1 or relative.parts[0] != Path(root).name:
+        return False
+    try:
+        if destination.is_symlink():
+            return False
+    except OSError:
+        return False
+    if isolated:
+        shutil.rmtree(destination, ignore_errors=True)
+    elif destination.exists():
+        removed = False
+        try:
+            git(root, 'worktree', 'remove', '--force', str(destination))
+            removed = True
+        except Exception:
+            shutil.rmtree(destination, ignore_errors=True)
+        if not removed:
+            try:
+                git(root, 'worktree', 'prune')
+            except Exception:
+                pass
+    else:
+        try:
+            git(root, 'worktree', 'prune')
+        except Exception:
+            pass
+    try:
+        parent.rmdir()
+    except OSError:
+        pass
+    return True
+
+
 def checkout_project(root, worker_id, base=None, *, isolated=False):
     base = git(root, 'rev-parse', 'HEAD^{commit}') if base is None else base
     require_commit(root, base)
-    destination = WORKTREES / f'worker-{worker_id}' / root.name
+    destination = checkout_destination(root, worker_id)
     destination.parent.mkdir(parents=True)
     if isolated:
         # The inspection clone is host-owned, and uses the same line endings as
