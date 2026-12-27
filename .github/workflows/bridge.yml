@@ -1,0 +1,63 @@
+name: Worker Bridge
+
+on:
+  push:
+    branches: [main, codex/linux-support]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    name: Bridge on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install source dependencies
+        run: |
+          python -m pip install -r requirements-windows.txt -e .
+          python -m pip check
+          npm install --prefix .runtime --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
+            "@opencode/cli-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64@2.4.5"
+          python -m worker_bridge.cli doctor
+      - name: Unit and privacy tests
+        run: |
+          python -m unittest discover -s tests -v
+          python -m tests.privacy_skills
+      - name: Test installed launcher and registration
+        run: |
+          python scripts/setup.py --home "$RUNNER_TEMP/bridge"
+          python "$RUNNER_TEMP/bridge/launch.py" doctor
+          python -m tests.portable_install "$RUNNER_TEMP/bridge"
+          python "$RUNNER_TEMP/bridge/launch.py" smoke
+      - name: Test native workers with a local scripted provider
+        run: |
+          python -m tests.project_bridge
+          python -m tests.mcp_stop_probe
+          python -m tests.parallel_recovery
+      - name: Test isolated Docker workers
+        if: runner.os == 'Linux'
+        run: |
+          python -m worker_bridge.cli build-isolation
+          python -m tests.isolated_backend
+          python -m tests.isolated_project
