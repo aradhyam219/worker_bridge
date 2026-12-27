@@ -15,50 +15,6 @@ import unittest
 from unittest import mock
 
 
-def _stub_mcp_dependencies():
-    """Let this plain-interpreter suite import server.py without MCP deps."""
-    import sys
-    import types
-    try:
-        __import__('mcp.server.fastmcp')
-    except Exception:
-        fastmcp = types.ModuleType('mcp.server.fastmcp')
-
-        class Context:
-            pass
-
-        class FastMCP:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def tool(self, *args, **kwargs):
-                def decorator(function):
-                    return function
-                return decorator
-
-        fastmcp.Context = Context
-        fastmcp.FastMCP = FastMCP
-        package = types.ModuleType('mcp')
-        server_package = types.ModuleType('mcp.server')
-        server_package.fastmcp = fastmcp
-        package.server = server_package
-        sys.modules.setdefault('mcp', package)
-        sys.modules.setdefault('mcp.server', server_package)
-        sys.modules['mcp.server.fastmcp'] = fastmcp
-    try:
-        __import__('pydantic')
-    except Exception:
-        pydantic = types.ModuleType('pydantic')
-
-        class BaseModel:
-            pass
-
-        pydantic.BaseModel = BaseModel
-        sys.modules.setdefault('pydantic', pydantic)
-
-
-_stub_mcp_dependencies()
-
 from worker_bridge import server
 import worker_bridge.isolation as isolation
 
@@ -88,7 +44,7 @@ class FakeACPWorker:
         self.harness = harness
         self.index = index
         self.spec = spec if isinstance(spec, dict) else {'model': spec}
-        self.session = f'sess-{index}'
+        self.session = self.spec.get('session', f'sess-{index}')
         self.prompt_calls = []
         self.open_calls = []
         self.calls = []
@@ -104,6 +60,9 @@ class FakeACPWorker:
         error = self.spec.get('open_error')
         if error is not None:
             raise error
+        on_open = self.spec.get('on_open')
+        if on_open is not None:
+            on_open(self)
         if self.spec.get('missing_entry'):
             return {'configOptions': [{'id': 'effort', 'currentValue': 'high'}]}
         return {'configOptions': [
@@ -211,6 +170,12 @@ def fake_sync_mirror(snapshot, mirror, modes):
             target.write_bytes(source.read_bytes())
 
 
+def settled_records(count):
+    return {f'gen-{index}': {'generation': f'gen-{index}',
+                             'usage': {'cost': 0.1, 'input_tokens': 1}}
+            for index in range(1, count + 1)}
+
+
 def make_run(root, name='run', gateway=None, **overrides):
     directory = Path(root) / name
     cwd = Path(root) / f'{name}-checkout'
@@ -263,6 +228,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(run.state['status'], 'ready_for_review')
         self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'recovered'})
+        self.assertIs(run.state['model_mismatch'], False)
         self.assertEqual(len(factory.entered), 2)
         first, second = factory.entered
         # No prompt replayed on the wrong-model process; exactly one prompt total.
@@ -305,18 +271,31 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(factory.events.index(('exit', 0)),
                         factory.events.index(('enter', 1)))
         self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'failed'})
+        self.assertIs(run.state['model_mismatch'], True)
         self.assertIsNone(run.state.get('session'))
         self.assertEqual(run.state['settings'], settings_before)
         self.assertEqual(server.public(run)['model_recovery'],
                          {'count': 1, 'outcome': 'failed'})
+        self.assertIs(server.public(run)['model_mismatch'], True)
 
-        # Permanently bounded: a later setup for the same run never retries again.
-        factory2 = FakeACPFactory([BIG_PICKLE, EXPECTED])
-        with mock.patch.object(server, 'OpenCode', factory2):
-            with self.assertRaisesRegex(ValueError, 'instead of'):
-                await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
-        self.assertEqual(len(factory2.entered), 1)
-        self.assertEqual(factory2.prompts, [])
+    async def test_launch_clears_stale_recovery_state(self):
+        run = make_run(self.root, model_recovery={'count': 1, 'outcome': 'failed'},
+                       model_mismatch=True)
+        seen = []
+
+        async def fake_execute(instruction):
+            seen.append(copy.deepcopy(run.state))
+
+        run.execute = fake_execute
+        fake_project = mock.Mock()
+        with mock.patch.object(server, 'project', fake_project):
+            run.launch(INSTRUCTION, 'owner')
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn('model_recovery', seen[0])
+        self.assertNotIn('model_mismatch', seen[0])
+        self.assertNotIn('model_recovery', run.state)
+        self.assertNotIn('model_mismatch', run.state)
 
     async def test_correct_first_model_needs_no_recovery(self):
         factory = FakeACPFactory([EXPECTED])
@@ -325,6 +304,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(factory.entered), 1)
         self.assertEqual(factory.prompts, [INSTRUCTION])
         self.assertNotIn('model_recovery', run.state)
+        self.assertIs(run.state['model_mismatch'], False)
         self.assertEqual(run.state['status'], 'ready_for_review')
 
     async def test_refusals_never_retry_and_never_prompt(self):
@@ -335,24 +315,13 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
             gateway.requests = 1
             gateway.records = {'gen-1': {'generation': 'gen-1', 'usage': {}}}
 
-        def set_charged(run, gateway):
-            gateway.requests = 1
-            gateway.records = {'gen-1': {'generation': 'gen-1', 'usage': {'cost': 0.25}}}
-
         cases = [
-            ('resumed_session', lambda r, g: r.state.update(session='sess-old'), [BIG_PICKLE], None),
-            ('prior_usage', lambda r, g: r.state.update(usage=[{'input_tokens': 1}]), [BIG_PICKLE], None),
-            ('prior_summary', lambda r, g: r.state.update(summary='partial work'), [BIG_PICKLE], None),
-            ('prior_worker_test', lambda r, g: r.state.update(worker_test={'exit_code': 0}), [BIG_PICKLE], None),
-            ('prior_finished_attempt',
-             lambda r, g: r.state.update(attempts=[{'dispatched_at': 0, 'finished_at': 1, 'status': 'failed'}]),
-             [BIG_PICKLE], None),
-            ('already_recovered_once',
-             lambda r, g: r.state.update(model_recovery={'count': 1, 'outcome': 'failed'}),
-             [BIG_PICKLE], None),
             ('requests_made', set_requests, [BIG_PICKLE], None),
             ('unresolved_charge', set_unresolved, [BIG_PICKLE], None),
-            ('reported_charge', set_charged, [BIG_PICKLE], None),
+            ('invalid_settings_model',
+             lambda r, g: r.state['settings'].update(model='other/model'), [BIG_PICKLE], None),
+            ('invalid_settings_route',
+             lambda r, g: r.state['settings'].pop('route'), [BIG_PICKLE], None),
             ('provider_error', lambda r, g: setattr(g, 'provider_error', 'boom'), [BIG_PICKLE], None),
             ('budget_exhausted', lambda r, g: setattr(g, 'exhausted', True), [BIG_PICKLE], None),
             ('lease_expired', lambda r, g: setattr(r, 'lease_until', time.monotonic() - 1), [BIG_PICKLE], None),
@@ -385,6 +354,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(factory.entered[0].stopped, name)
                 self.assertEqual(run.state.get('session'), session_before, name)
                 self.assertEqual(run.state.get('model_recovery'), recovery_before, name)
+                self.assertIs(run.state.get('model_mismatch'), True, name)
 
     async def test_request_appearing_before_retry_blocks_second_process(self):
         run = make_run(self.root)
@@ -397,6 +367,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(factory.entered), 1)
         self.assertEqual(factory.prompts, [])
         self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'failed'})
+        self.assertIs(run.state['model_mismatch'], True)
 
     async def test_second_process_open_failure_records_failed_recovery(self):
         factory = FakeACPFactory([BIG_PICKLE, {'open_error': RuntimeError('ACP died')}])
@@ -408,6 +379,112 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(factory.prompts, [])
         self.assertTrue(all(worker.stopped for worker in factory.entered))
         self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'failed'})
+
+    async def test_same_saved_session_recovers_and_retains_prior_data(self):
+        factory = FakeACPFactory([
+            {'model': BIG_PICKLE, 'session': 'sess-old'},
+            {'model': EXPECTED, 'session': 'sess-old'},
+        ])
+        run = make_run(
+            self.root, session='sess-old', usage=[{'input_tokens': 9}],
+            summary='prior summary', worker_test={'exit_code': 0, 'output': 'ok'},
+            attempts=[{'dispatched_at': 0, 'finished_at': 1, 'status': 'ready_for_review'}])
+        run.gateway.requests = 2
+        run.gateway.records = settled_records(2)
+        settings_before = copy.deepcopy(run.state['settings'])
+
+        await self.supervise_native(run, factory)
+
+        self.assertEqual(len(factory.entered), 2)
+        first, second = factory.entered
+        # Both opens resume the exact original session; only the second prompts.
+        self.assertEqual(first.open_calls, ['sess-old'])
+        self.assertEqual(second.open_calls, ['sess-old'])
+        self.assertEqual(first.prompt_calls, [])
+        self.assertEqual(second.prompt_calls, [INSTRUCTION])
+        self.assertEqual(factory.prompts, [INSTRUCTION])
+        self.assertLess(factory.events.index(('exit', 0)),
+                        factory.events.index(('enter', 1)))
+        self.assertEqual(run.state['session'], 'sess-old')
+        self.assertEqual(run.state['settings'], settings_before)
+        self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'recovered'})
+        self.assertIs(run.state['model_mismatch'], False)
+        self.assertEqual(run.state['status'], 'ready_for_review')
+        # Prior settled accounting and prior prompt data are retained, not reset.
+        self.assertEqual(run.gateway.requests, 2)
+        self.assertEqual(run.gateway.records, settled_records(2))
+        self.assertEqual(run.state['usage'], [{'input_tokens': 9}, {'input_tokens': 3}])
+        self.assertEqual(run.state['summary'], 'prior summary')
+        self.assertEqual(run.state['worker_test'], {'exit_code': 0, 'output': 'ok'})
+        self.assertEqual(run.state['attempts'],
+                         [{'dispatched_at': 0, 'finished_at': 1, 'status': 'ready_for_review'}])
+
+    async def test_same_saved_session_changed_id_blocks_prompt(self):
+        factory = FakeACPFactory([
+            {'model': BIG_PICKLE, 'session': 'sess-old'},
+            {'model': EXPECTED, 'session': 'sess-new'},
+        ])
+        run = make_run(self.root, session='sess-old')
+        run.gateway.requests = 2
+        run.gateway.records = settled_records(2)
+        with mock.patch.object(server, 'OpenCode', factory):
+            with self.assertRaisesRegex(ValueError, 'different session'):
+                await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
+        self.assertEqual(len(factory.entered), 2)
+        self.assertEqual(factory.prompts, [])
+        self.assertTrue(all(worker.stopped for worker in factory.entered))
+        self.assertLess(factory.events.index(('exit', 0)),
+                        factory.events.index(('enter', 1)))
+        self.assertEqual(run.state['session'], 'sess-old')
+        self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'failed'})
+        self.assertIs(run.state['model_mismatch'], True)
+
+    async def test_unsettled_resumed_session_never_retries(self):
+        factory = FakeACPFactory([
+            {'model': BIG_PICKLE, 'session': 'sess-old'},
+            {'model': EXPECTED, 'session': 'sess-old'},
+        ])
+        run = make_run(self.root, session='sess-old')
+        run.gateway.requests = 2
+        run.gateway.records = settled_records(1)
+        with mock.patch.object(server, 'OpenCode', factory):
+            with self.assertRaisesRegex(ValueError, 'instead of'):
+                await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
+        self.assertEqual(len(factory.entered), 1)
+        self.assertEqual(factory.prompts, [])
+        self.assertEqual(run.state['session'], 'sess-old')
+        self.assertNotIn('model_recovery', run.state)
+        self.assertIs(run.state['model_mismatch'], True)
+
+    async def test_accounting_change_during_second_open_blocks_prompt(self):
+        def change_requests(gateway):
+            gateway.requests = 1
+
+        def change_records(gateway):
+            gateway.records = settled_records(1)
+
+        for index, (name, mutate) in enumerate((
+                ('requests', change_requests), ('records', change_records))):
+            with self.subTest(case=name):
+                run = make_run(self.root, f'run-{index}')
+                factory = FakeACPFactory([
+                    BIG_PICKLE,
+                    {'model': EXPECTED,
+                     'on_open': lambda worker, gateway=run.gateway: mutate(gateway)},
+                ])
+                with mock.patch.object(server, 'OpenCode', factory):
+                    with self.assertRaisesRegex(ValueError, 'instead of'):
+                        await run.supervise(
+                            run.directory / 'profile', INSTRUCTION, EXPECTED)
+                self.assertEqual(len(factory.entered), 2, name)
+                self.assertEqual(factory.prompts, [], name)
+                self.assertTrue(all(worker.stopped for worker in factory.entered), name)
+                self.assertLess(factory.events.index(('exit', 0)),
+                                factory.events.index(('enter', 1)), name)
+                self.assertIsNone(run.state.get('session'), name)
+                self.assertEqual(run.state['model_recovery'],
+                                 {'count': 1, 'outcome': 'failed'}, name)
+                self.assertIs(run.state['model_mismatch'], True, name)
 
     async def test_cancellation_during_open_never_retries(self):
         factory = FakeACPFactory([{'model': EXPECTED, 'block_open': True}, EXPECTED])
@@ -466,14 +543,27 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(factory.events.index(('exit', 0)),
                         factory.events.index(('enter', 1)))
 
-    async def test_minimal_gateway_falls_back_to_disk_proof(self):
-        factory = FakeACPFactory([BIG_PICKLE, EXPECTED])
-        run = make_run(self.root)
-        run.gateway = SimpleNamespace(url='http://127.0.0.1:9999/v1', token='tok',
-                                      limits={'request_bytes': 111})
-        await self.supervise_native(run, factory)
-        self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'recovered'})
-        self.assertEqual(factory.prompts, [INSTRUCTION])
+    async def test_minimal_gateway_refuses_without_accounting_proof(self):
+        gateways = [
+            SimpleNamespace(url='http://127.0.0.1:9999/v1', token='tok',
+                            limits={'request_bytes': 111}),
+            None,
+        ]
+        for index, gateway in enumerate(gateways):
+            with self.subTest(case=index):
+                factory = FakeACPFactory([BIG_PICKLE, EXPECTED])
+                run = make_run(self.root, f'run-{index}')
+                run.gateway = gateway
+                with mock.patch.object(server, 'OpenCode', factory):
+                    with self.assertRaisesRegex(ValueError, 'instead of'):
+                        await run.supervise(
+                            run.directory / 'profile', INSTRUCTION, EXPECTED)
+                self.assertEqual(len(factory.entered), 1)
+                self.assertEqual(factory.prompts, [])
+                self.assertTrue(factory.entered[0].stopped)
+                self.assertNotIn('model_recovery', run.state)
+                self.assertIs(run.state['model_mismatch'], True)
+                self.assertIsNone(run.state.get('session'))
 
 if __name__ == '__main__':
     unittest.main()

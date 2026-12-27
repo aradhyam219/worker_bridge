@@ -436,78 +436,89 @@ class Run:
                 config(profile, fake.url, 'fake', stop_probe=self.state['backend'] == 'stop_probe')
                 await self.supervise(profile, instruction, 'pilot/' + MODEL)
 
-    def _model_recovery_state(self):
-        recovery = self.state.get('model_recovery')
-        return recovery if isinstance(recovery, dict) else {}
+    def _settled_snapshot(self):
+        """(requests, records) copy only when live accounting is present and settled.
 
-    def _zero_inference_proven(self):
-        """True only when accounting positively shows no request or charge yet."""
+        No fallback to disk and no mutation of the gateway: a missing gateway
+        or missing/malformed/unsettled accounting yields None.
+        """
         gateway = self.gateway
-        if gateway is not None and (getattr(gateway, 'exhausted', False)
-                                    or getattr(gateway, 'size_error', None)
-                                    or getattr(gateway, 'provider_error', None)):
-            return False
+        if gateway is None:
+            return None
         if (self.state.get('request_exhausted') or self.state.get('request_size_error')
                 or self.state.get('provider_error')):
-            return False
+            return None
         try:
-            accounting = worker_accounting(self, include_tokens=False)
+            with gateway.lock:
+                requests = gateway.requests
+                records = copy.deepcopy(gateway.records)
+                flags = (gateway.exhausted, gateway.size_error, gateway.provider_error)
         except Exception:
-            # A gateway without in-memory accounting can still be proven
-            # against the on-disk counter/ledger; anything unreadable fails.
-            saved_gateway = self.gateway
-            self.gateway = None
-            try:
-                accounting = worker_accounting(self, include_tokens=False)
-            except Exception:
-                return False
-            finally:
-                self.gateway = saved_gateway
-        return (accounting.get('requests') == 0 and accounting.get('unresolved_charges') == 0
-                and accounting.get('missing_cost') == 0 and accounting.get('reported_cost_usd') == 0
-                and accounting.get('ledger') is None)
+            return None
+        if any(flags):
+            return None
+        if isinstance(requests, bool) or not isinstance(requests, int) or requests < 0:
+            return None
+        if not isinstance(records, dict):
+            return None
+        generations = set()
+        for row in records.values():
+            if not isinstance(row, dict):
+                return None
+            generation = row.get('generation')
+            usage = row.get('usage')
+            if (not isinstance(generation, str) or not generation or generation in generations
+                    or not isinstance(usage, dict) or usage.get('cost') is None):
+                return None
+            generations.add(generation)
+        if len(generations) != requests:
+            return None
+        return (requests, records)
 
     def _deadline_passed(self):
         # self.deadline is the asyncio.Timeout armed by execute(), or None.
         return (self.deadline is not None
                 and self.deadline.when() <= asyncio.get_running_loop().time())
 
-    def _fail_model_recovery(self):
-        recovery = self._model_recovery_state()
-        if recovery.get('count') and recovery.get('outcome') == 'retrying':
-            self.state['model_recovery'] = {**recovery, 'outcome': 'failed'}
-            try:
-                self.save()
-            except Exception:
-                pass
+    def _lease_or_deadline_passed(self):
+        return time.monotonic() > self.lease_until or self._deadline_passed()
 
-    def _model_mismatch_retryable(self, selected, expected, requested_session):
-        """One retry only for a proven big-pickle mismatch before any inference.
+    def _settings_match_expected(self, expected):
+        settings = self.state.get('settings')
+        return (isinstance(expected, str) and bool(expected) and isinstance(settings, dict)
+                and all(isinstance(settings.get(field), str) and settings.get(field)
+                        for field in ('model', 'route', 'effort'))
+                and expected == 'openrouter/' + settings['model'])
 
-        Pre-inference is structural: supervise() has not reached its single
-        prompt path yet, and zero requests/charges are proven separately.
+    def _mismatch_proof_stable(self, baseline, requested_session, expected):
+        """Baseline still settled/stable, same session/settings, not expired/cancelled."""
+        return (baseline is not None and self.state.get('session') == requested_session
+                and not self.state.get('reason')
+                and self._settings_match_expected(expected)
+                and not self._lease_or_deadline_passed()
+                and self._settled_snapshot() == baseline)
+
+    def _save_model_state(self):
+        try:
+            self.save()
+        except Exception:
+            pass
+
+    def _model_mismatch_retryable(self, selected, expected, requested_session, baseline):
+        """One retry for a big-pickle mismatch on a fresh or resumed live project session.
+
+        Prior settled accounting/data from an earlier prompt does not block
+        the retry; the baseline snapshot comparison does the proof.
         """
-        if requested_session or self.state.get('session'):
-            return False
-        if not self.project_run or self.state.get('backend') != 'live':
-            return False
         if selected != 'opencode/big-pickle':
             return False
         if not isinstance(expected, str) or not expected or expected == selected:
             return False
-        if (self.state.get('usage') or self.state.get('summary')
-                or self.state.get('worker_test') is not None or self.state.get('attention')
-                or self.state.get('reason') or getattr(self, '_agent_status', None) is not None):
+        if not self.project_run or self.state.get('backend') != 'live':
             return False
-        attempts = self.state.get('attempts') or []
-        if any(isinstance(attempt, dict) and ('finished_at' in attempt or 'status' in attempt)
-               for attempt in attempts):
+        if baseline is None:
             return False
-        if self._model_recovery_state().get('count'):
-            return False
-        if time.monotonic() > self.lease_until or self._deadline_passed():
-            return False
-        return self._zero_inference_proven()
+        return self._mismatch_proof_stable(baseline, requested_session, expected)
 
     async def supervise(self, profile, instruction, expected):
         if self.isolated:
@@ -535,94 +546,125 @@ class Run:
                                            self.update, request_bytes=request_bytes)
             return OpenCode(profile, self.cwd, self.update)
 
-        from contextlib import AsyncExitStack, asynccontextmanager
-
-        class _RetryableMismatch(Exception):
-            pass
+        from contextlib import asynccontextmanager
 
         @asynccontextmanager
-        async def validated_session(session_arg, allow_retry):
-            """Yield a worker whose reported model matches; stop it on exit."""
-            async with make_session() as worker:
-                self.worker = worker
-                try:
-                    options = await asyncio.wait_for(worker.open(session_arg), 20)
-                    entries = options.get('configOptions') if isinstance(options, dict) else None
-                    entry = None
-                    if isinstance(entries, list):
-                        entry = next((item for item in entries if isinstance(item, dict)
-                                      and item.get('id') == 'model'), None)
-                    selected = entry.get('currentValue') if entry else None
-                    if not isinstance(selected, str) or not selected:
-                        raise ValueError('OpenCode did not report a selected model')
-                    if selected != expected:
-                        if allow_retry and self._model_mismatch_retryable(
-                                selected, expected, session_arg):
-                            self.state['model_recovery'] = {'count': 1, 'outcome': 'retrying'}
-                            self.save()
-                            raise _RetryableMismatch(selected)
-                        raise ValueError(f'OpenCode selected {selected} instead of {expected}')
-                    yield worker
-                finally:
-                    self.worker = None
+        async def validated_session():
+            """Yield a worker whose reported model matches; stop it on exit.
 
-        requested_session = self.state.get('session')
-        try:
-            async with AsyncExitStack() as stack:
-                # Open phase only: at most one retry, and no prompt has been
-                # sent by construction. The single prompt path below runs
-                # once, on whichever validated worker survives this phase.
-                try:
-                    worker = await stack.enter_async_context(
-                        validated_session(requested_session, allow_retry=True))
-                except _RetryableMismatch as mismatch:
-                    selected = mismatch.args[0]
-                    # The first process exited cleanly during unwinding;
-                    # re-prove every precondition before starting another.
-                    if (self.state.get('session') or self.state.get('reason')
-                            or time.monotonic() > self.lease_until or self._deadline_passed()
-                            or not self._zero_inference_proven()):
-                        self._fail_model_recovery()
-                        raise ValueError(
-                            f'OpenCode selected {selected} instead of {expected}') from None
-                    worker = await stack.enter_async_context(
-                        validated_session(None, allow_retry=False))
-                if self._model_recovery_state().get('count'):
-                    # Lease/deadline recheck immediately before the prompt,
-                    # covering expiry during the second open.
-                    if time.monotonic() > self.lease_until or self._deadline_passed():
+            At most two processes are opened, both with the exact saved
+            session (None for a fresh worker), and the worker is yielded
+            once, after validation and (on a retry) a post-open proof
+            recheck. No prompt is sent by this context manager.
+            """
+            requested_session = self.state.get('session')
+            baseline = (self._settled_snapshot()
+                        if self.project_run and self.state.get('backend') == 'live' else None)
+            retry_started = False
+            first_selected = None
+            for attempt in range(2):
+                mismatch = None
+                async with make_session() as worker:
+                    self.worker = worker
+                    try:
+                        try:
+                            options = await asyncio.wait_for(worker.open(requested_session), 20)
+                        except BaseException:
+                            if retry_started:
+                                self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                self.state['model_mismatch'] = True
+                                self._save_model_state()
+                            raise
+                        entries = options.get('configOptions') if isinstance(options, dict) else None
+                        entry = None
+                        if isinstance(entries, list):
+                            entry = next((item for item in entries if isinstance(item, dict)
+                                          and item.get('id') == 'model'), None)
+                        selected = entry.get('currentValue') if entry else None
+                        if not isinstance(selected, str) or not selected:
+                            self.state['model_mismatch'] = True
+                            if retry_started:
+                                self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                            self._save_model_state()
+                            raise ValueError('OpenCode did not report a selected model')
+                        if selected != expected:
+                            if attempt == 0:
+                                first_selected = selected
+                            if attempt == 0 and self._model_mismatch_retryable(
+                                    selected, expected, requested_session, baseline):
+                                mismatch = selected
+                                self.state['model_recovery'] = {'count': 1, 'outcome': 'retrying'}
+                                self.state['model_mismatch'] = False
+                                self.save()
+                            else:
+                                self.state['model_mismatch'] = True
+                                if retry_started:
+                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                self._save_model_state()
+                                raise ValueError(f'OpenCode selected {selected} instead of {expected}')
+                        else:
+                            if requested_session is not None and worker.session != requested_session:
+                                self.state['model_mismatch'] = bool(retry_started)
+                                if retry_started:
+                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                self._save_model_state()
+                                raise ValueError('OpenCode resumed a different session')
+                            if retry_started:
+                                if self._lease_or_deadline_passed():
+                                    self.state['reason'] = self.state.get('reason') or 'Supervisor lease expired'
+                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                    self.state['model_mismatch'] = True
+                                    self._save_model_state()
+                                    raise asyncio.CancelledError
+                                if not self._mismatch_proof_stable(baseline, requested_session, expected):
+                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                    self.state['model_mismatch'] = True
+                                    self._save_model_state()
+                                    raise ValueError(
+                                        f'OpenCode selected {first_selected} instead of {expected}')
+                                self.state['model_recovery'] = {'count': 1, 'outcome': 'recovered'}
+                            self.state['model_mismatch'] = False
+                            yield worker
+                            return
+                    finally:
+                        self.worker = None
+                # The mismatched process has exited; re-prove before a second open.
+                if mismatch is None:
+                    break
+                if not self._mismatch_proof_stable(baseline, requested_session, expected):
+                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                    self.state['model_mismatch'] = True
+                    self._save_model_state()
+                    raise ValueError(f'OpenCode selected {mismatch} instead of {expected}')
+                retry_started = True
+
+        async with validated_session() as worker:
+            self.state['session'] = worker.session
+            self.save()
+            pending = asyncio.create_task(worker.prompt(instruction))
+            try:
+                while not pending.done():
+                    if time.monotonic() > self.lease_until:
                         self.state['reason'] = self.state.get('reason') or 'Supervisor lease expired'
                         raise asyncio.CancelledError
-                    self.state['model_recovery'] = {'count': 1, 'outcome': 'recovered'}
-                self.state['session'] = worker.session
-                self.save()
-                pending = asyncio.create_task(worker.prompt(instruction))
-                try:
-                    while not pending.done():
-                        if time.monotonic() > self.lease_until:
-                            self.state['reason'] = self.state.get('reason') or 'Supervisor lease expired'
-                            raise asyncio.CancelledError
-                        await asyncio.wait({pending}, timeout=0.5)
-                    result = pending.result()
-                finally:
-                    if not pending.done():
-                        pending.cancel()
-                        await asyncio.gather(pending, return_exceptions=True)
-                final = result.get('stopReason')
-                if final == 'cancelled':
-                    status = 'cancelled'
-                elif self.state['attention']:
-                    status = 'needs_attention'
-                elif final == 'end_turn' and self.state['backend'] == 'fake' and self.state['worker_test'] is None:
-                    raise ValueError('The scripted worker returned without test evidence')
-                elif final == 'end_turn':
-                    status = 'ready_for_review'
-                else:
-                    status = 'failed'
-                self.state['usage'].append(result.get('usage'))
-        except BaseException:
-            self._fail_model_recovery()
-            raise
+                    await asyncio.wait({pending}, timeout=0.5)
+                result = pending.result()
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+            final = result.get('stopReason')
+            if final == 'cancelled':
+                status = 'cancelled'
+            elif self.state['attention']:
+                status = 'needs_attention'
+            elif final == 'end_turn' and self.state['backend'] == 'fake' and self.state['worker_test'] is None:
+                raise ValueError('The scripted worker returned without test evidence')
+            elif final == 'end_turn':
+                status = 'ready_for_review'
+            else:
+                status = 'failed'
+            self.state['usage'].append(result.get('usage'))
         # Hold the agent outcome internally (and as saved evidence) while the
         # export runs: the externally observed status stays 'running' until
         # this prompt task is done, so waiters never see a reviewable status
@@ -744,6 +786,9 @@ class Run:
             self.state['dispatched_at'] = time.time()
             self.state.setdefault('attempts', []).append({'dispatched_at': self.state['dispatched_at']})
             self.state.pop('finished_at', None)
+            # The one-retry allowance is per launch, not permanent across launches.
+            self.state.pop('model_recovery', None)
+            self.state.pop('model_mismatch', None)
             self.state.update(status='running', summary='', verification=None, reason=None, attention=None,
                               progress=None, worker_test=None, request_exhausted=False,
                               request_size_error=None, provider_error=None)
