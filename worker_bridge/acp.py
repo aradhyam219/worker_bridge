@@ -13,6 +13,14 @@ from worker_bridge.installation import ROOT, RUNTIME, EXE
 BROKER_ENV = {'OPENCODE_DISABLE_FREE_MODELS': '1', 'OPENCODE_DISABLE_MODELS_FETCH': '1'}
 
 
+class ACPProcessExited(RuntimeError):
+    """ACP stdout reached EOF (or stdin broke) because the process exited.
+
+    Distinct from ACP error responses, malformed data, timeouts and
+    cancellation so callers can retry only a proven pre-prompt exit.
+    """
+
+
 def tool_cache_env(cache_root, candidate=None, create=False, posix_paths=False):
     if posix_paths:
         root = PurePosixPath(cache_root)
@@ -103,8 +111,17 @@ class OpenCode:
                 self._cache_directory = None
 
     async def send(self, message):
-        self.process.stdin.write((json.dumps({'jsonrpc': '2.0', **message}) + '\n').encode())
-        await self.process.stdin.drain()
+        # process may be absent/None before __aenter__ (IsolatedAgent also
+        # starts with process=None and overrides send()); treat that, like a
+        # known returncode, as an exited process rather than crashing here.
+        process = getattr(self, 'process', None)
+        if process is None or getattr(process, 'returncode', None) is not None:
+            raise ACPProcessExited('OpenCode ACP process exited')
+        try:
+            process.stdin.write((json.dumps({'jsonrpc': '2.0', **message}) + '\n').encode())
+            await process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as error:
+            raise ACPProcessExited('OpenCode ACP process exited') from error
 
     async def request(self, method, params):
         self.next_id += 1
@@ -118,6 +135,7 @@ class OpenCode:
             self.pending.pop(request_id, None)
 
     async def read(self):
+        exited = False
         try:
             while line := await self.process.stdout.readline():
                 message = json.loads(line)
@@ -142,10 +160,22 @@ class OpenCode:
                             future.set_exception(RuntimeError(f"ACP error {error.get('code')}: {error.get('message')}"))
                         else:
                             future.set_result(message['result'])
+            exited = True
+        except ACPProcessExited:
+            # A send() inside the loop hit the dead process: also a proven
+            # exit, so pending requests get the specific exception below.
+            exited = True
+            raise
         finally:
             for future in self.pending.values():
                 if not future.done():
-                    future.set_exception(RuntimeError('OpenCode ACP connection closed'))
+                    # Only a clean EOF (or the dead-process send above)
+                    # proves the process exited; any other error escaping
+                    # the loop (malformed data, handler failure,
+                    # cancellation) keeps the generic error.
+                    future.set_exception(
+                        ACPProcessExited('OpenCode ACP process exited (EOF)') if exited
+                        else RuntimeError('OpenCode ACP connection closed'))
 
     async def open(self, session=None, mcp_servers=None):
         init = await self.request('initialize', {'protocolVersion': 1,

@@ -15,7 +15,7 @@ import uuid
 from importlib.metadata import version, PackageNotFoundError
 
 from worker_bridge.host import lock, strict_key
-from worker_bridge.acp import OpenCode, RUNTIME
+from worker_bridge.acp import ACPProcessExited, OpenCode, RUNTIME
 from worker_bridge.installation import SOURCE, HOME, require_active_release
 from worker_bridge.fixture import (CLICK_CHECK, CLICK_EDIT, CLICK_TEST, check_click_verifier,
                                    checkout, checkout_click, git, verify)
@@ -510,6 +510,15 @@ class Run:
             return False
         return self._mismatch_proof_stable(baseline, requested_session, expected)
 
+    def _crash_retryable(self, requested_session, baseline, expected):
+        """One pre-prompt retry after a proven ACP process exit, under the
+        same settled-accounting/settings/session/deadline/lease proof as
+        the model-mismatch retry. Fail closed without a baseline.
+        """
+        if not self.project_run or self.state.get('backend') != 'live' or baseline is None:
+            return False
+        return self._mismatch_proof_stable(baseline, requested_session, expected)
+
     async def supervise(self, profile, instruction, expected):
         session_factory = None
         request_bytes = None
@@ -550,23 +559,53 @@ class Run:
             once, after validation and (on a retry) a post-open proof
             recheck. No prompt is sent by this context manager.
             """
+            class _RetrySignal(Exception):
+                pass
+
             requested_session = self.state.get('session')
             baseline = (self._settled_snapshot()
                         if self.project_run and self.state.get('backend') == 'live' else None)
-            retry_started = False
+            retry_kind = None
             first_selected = None
+
+            def fail_retry():
+                """Record the one retry as failed, under its own kind only.
+
+                A crash retry never manufactures a model mismatch; a model
+                retry records both its recovery outcome and the mismatch.
+                No-op on the first attempt (retry_kind is None).
+                """
+                if retry_kind == 'crash':
+                    self.state['crash_recovery'] = {'count': 1, 'outcome': 'failed'}
+                elif retry_kind == 'model':
+                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                    self.state['model_mismatch'] = True
+                else:
+                    return
+                self._save_model_state()
+
             for attempt in range(2):
-                mismatch = None
                 async with make_session() as worker:
                     self.worker = worker
                     try:
                         try:
                             options = await asyncio.wait_for(worker.open(requested_session), 20)
-                        except BaseException:
-                            if retry_started:
-                                self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
-                                self.state['model_mismatch'] = True
+                        except ACPProcessExited:
+                            # Proven process exit before any prompt was sent:
+                            # one retry, only under the same proof as a
+                            # model-mismatch retry. Cancellation, timeouts,
+                            # ACP/auth errors and malformed data take the
+                            # generic branch below and are never retried.
+                            if attempt == 0 and self._crash_retryable(
+                                    requested_session, baseline, expected):
+                                retry_kind = 'crash'
+                                self.state['crash_recovery'] = {'count': 1, 'outcome': 'retrying'}
                                 self._save_model_state()
+                                raise _RetrySignal
+                            fail_retry()
+                            raise
+                        except BaseException:
+                            fail_retry()
                             raise
                         entries = options.get('configOptions') if isinstance(options, dict) else None
                         models = [item.get('currentValue') for item in entries
@@ -575,8 +614,7 @@ class Run:
                         selected = models[0] if len(models) == 1 else None
                         if not isinstance(selected, str) or not selected:
                             self.state['model_mismatch'] = True
-                            if retry_started:
-                                self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                            fail_retry()
                             self._save_model_state()
                             raise ValueError('OpenCode did not report a selected model')
                         if selected != expected:
@@ -584,14 +622,13 @@ class Run:
                                 first_selected = selected
                             if attempt == 0 and self._model_mismatch_retryable(
                                     selected, expected, requested_session, baseline):
-                                mismatch = selected
+                                retry_kind = 'model'
                                 self.state['model_recovery'] = {'count': 1, 'outcome': 'retrying'}
                                 self.state['model_mismatch'] = False
                                 self.save()
                             else:
                                 self.state['model_mismatch'] = True
-                                if retry_started:
-                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                fail_retry()
                                 self._save_model_state()
                                 raise ValueError(f'OpenCode selected {selected} instead of {expected}')
                         else:
@@ -599,43 +636,49 @@ class Run:
                                     worker.session != requested_session
                                     or options.get('sessionId', requested_session) != requested_session):
                                 self.state['model_mismatch'] = True
-                                if retry_started:
-                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
+                                fail_retry()
                                 self._save_model_state()
                                 raise ValueError('OpenCode resumed a different session')
-                            if retry_started:
+                            if retry_kind is not None:
                                 if self._lease_or_deadline_passed():
                                     self.state['reason'] = self.state.get('reason') or 'Supervisor lease expired'
-                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
-                                    self.state['model_mismatch'] = True
-                                    self._save_model_state()
+                                    fail_retry()
                                     raise asyncio.CancelledError
                                 if not self._mismatch_proof_stable(baseline, requested_session, expected):
-                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
-                                    self.state['model_mismatch'] = True
-                                    self._save_model_state()
+                                    fail_retry()
+                                    if retry_kind == 'crash':
+                                        raise ACPProcessExited(
+                                            'OpenCode ACP process exited before prompt')
                                     raise ValueError(
                                         f'OpenCode selected {first_selected} instead of {expected}')
-                                self.state['model_recovery'] = {'count': 1, 'outcome': 'recovered'}
+                                if retry_kind == 'crash':
+                                    self.state['crash_recovery'] = {'count': 1, 'outcome': 'recovered'}
+                                else:
+                                    self.state['model_recovery'] = {'count': 1, 'outcome': 'recovered'}
                             self.state['model_mismatch'] = False
                             yield worker
                             return
+                    except _RetrySignal:
+                        pass
                     finally:
                         self.worker = None
-                # The mismatched process has exited; re-prove before a second open.
-                if mismatch is None:
+                # The mismatched/crashed process has exited; re-prove before a second open.
+                if retry_kind is None:
                     break
-                if not self._mismatch_proof_stable(baseline, requested_session, expected):
-                    self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
-                    self.state['model_mismatch'] = True
-                    self._save_model_state()
-                    raise ValueError(f'OpenCode selected {mismatch} instead of {expected}')
-                retry_started = True
+                if retry_kind == 'crash':
+                    if not self._crash_retryable(requested_session, baseline, expected):
+                        fail_retry()
+                        raise ACPProcessExited('OpenCode ACP process exited before prompt')
+                elif not self._mismatch_proof_stable(baseline, requested_session, expected):
+                    fail_retry()
+                    raise ValueError(f'OpenCode selected {first_selected} instead of {expected}')
 
         async with admitted_startup(startup_gate(), initialize_isolated, validated_session) as worker:
             self.state['session'] = worker.session
             self.save()
             pending = asyncio.create_task(worker.prompt(instruction))
+            result = None
+            crash_status = None
             try:
                 while not pending.done():
                     if time.monotonic() > self.lease_until:
@@ -643,22 +686,44 @@ class Run:
                         raise asyncio.CancelledError
                     await asyncio.wait({pending}, timeout=0.5)
                 result = pending.result()
+            except ACPProcessExited:
+                # The prompt was already dispatched: commands may have run
+                # and charges may be unsettled or settled. Never replay the
+                # prompt here; fall through so isolated partial work is
+                # exported below, then surface an actionable outcome. Only
+                # a saved session can be continued via worker_message.
+                self.state['crash_recovery'] = {'count': 1, 'outcome': 'post_dispatch_exit',
+                                                'replayed': False}
+                reason = ('OpenCode process exited during the prompt; partial work was '
+                          'preserved and the prompt was not replayed.')
+                if self.state.get('session'):
+                    self.state.update(reason=reason,
+                                      attention='Review the partial work, then continue the saved '
+                                                'worker with worker_message.')
+                    crash_status = 'needs_attention'
+                else:
+                    self.state.update(reason=reason, attention=None)
+                    crash_status = 'failed'
             finally:
                 if not pending.done():
                     pending.cancel()
                     await asyncio.gather(pending, return_exceptions=True)
-            final = result.get('stopReason')
-            if final == 'cancelled':
-                status = 'cancelled'
-            elif self.state['attention']:
-                status = 'needs_attention'
-            elif final == 'end_turn' and self.state['backend'] == 'fake' and self.state['worker_test'] is None:
-                raise ValueError('The scripted worker returned without test evidence')
-            elif final == 'end_turn':
-                status = 'ready_for_review'
+            if crash_status is not None:
+                status = crash_status
+                final = None
             else:
-                status = 'failed'
-            self.state['usage'].append(result.get('usage'))
+                final = result.get('stopReason')
+                if final == 'cancelled':
+                    status = 'cancelled'
+                elif self.state['attention']:
+                    status = 'needs_attention'
+                elif final == 'end_turn' and self.state['backend'] == 'fake' and self.state['worker_test'] is None:
+                    raise ValueError('The scripted worker returned without test evidence')
+                elif final == 'end_turn':
+                    status = 'ready_for_review'
+                else:
+                    status = 'failed'
+                self.state['usage'].append(result.get('usage'))
         # Hold the agent outcome internally (and as saved evidence) while the
         # export runs: the externally observed status stays 'running' until
         # this prompt task is done, so waiters never see a reviewable status
@@ -784,6 +849,7 @@ class Run:
             self.state.pop('model_recovery', None)
             self.state.pop('provider_http_status', None)
             self.state.pop('model_mismatch', None)
+            self.state.pop('crash_recovery', None)
             self.state.update(status='running', summary='', verification=None, reason=None, attention=None,
                               progress=None, worker_test=None, request_exhausted=False,
                               request_size_error=None, provider_error=None)
