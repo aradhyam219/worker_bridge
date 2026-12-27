@@ -56,34 +56,165 @@ def accounting_deltas(accounts, baseline):
     return deltas, totals
 
 
+_TEXT_LIMIT = 160
+_STATUS_LIMIT = 32
+_MODEL_RECOVERY_COUNT_LIMIT = 99
+
+
+def _bounded_text(value, limit=_TEXT_LIMIT):
+    return value[:limit] if isinstance(value, str) and value else None
+
+
+def _number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    return None if value != value else value  # drop NaN
+
+
+def _positive(value):
+    number = _number(value)
+    return number is not None and number > 0
+
+
+def _guidance(kind, actor, next_action):
+    # Fixed tokens only: never copied from raw error text, and never a
+    # blind replay (uncertain billing/cancel/budget may already be charged).
+    return {'kind': kind, 'actor': actor, 'next_action': next_action, 'replay': False}
+
+
+def _limit_action(state, accounting):
+    """Next action for an exhausted/size limit, from real state/accounting keys."""
+    if state.get('request_exhausted') is True:
+        return 'adjust_allowance_or_review_partial_work'
+    if state.get('request_size_error'):
+        return 'reduce_request_or_adjust_limit_before_resume'
+    limit = _number(state.get('request_limit'))
+    requests = _number(accounting.get('requests')) if isinstance(accounting, dict) else None
+    if limit is not None and requests is not None and limit > 0 and requests >= limit:
+        return 'adjust_allowance_or_review_partial_work'
+    return None
+
+
+def _verification_guidance(verification):
+    if not isinstance(verification, dict) or not verification:
+        return None
+    status = verification.get('status')
+    if status == 'cancelled':
+        return _guidance('verification_cancelled', 'supervisor', 'inspect_and_rerun_verification')
+    if verification.get('passed') is not False and status != 'failed':
+        return None
+    checks = verification.get('checks')
+    if isinstance(checks, (list, tuple)):
+        for check in checks:
+            if not isinstance(check, dict) or check.get('passed') is not False:
+                continue
+            inner = check.get('check') if isinstance(check.get('check'), dict) else {}
+            counts = inner.get('counts') if isinstance(inner.get('counts'), dict) else {}
+            # Actual test evidence (trusted runner counts / violations /
+            # a failed check with a structured nonzero exit), not stdout
+            # or free-text reasons. Verifier-only shapes (no test ran:
+            # errors with run == 0, or a bare reason with no counts)
+            # fall through to the supervisor review below.
+            if _positive(counts.get('failed')) or inner.get('violations'):
+                return _guidance('test_failure', 'worker', 'send_correction_and_rerun_checks')
+            exit_code = check.get('exit_code')
+            verifier_only = (counts.get('run') == 0 and _positive(counts.get('errors'))) \
+                or (inner.get('reason') and not counts)
+            if type(exit_code) is int and exit_code != 0 and not verifier_only:
+                return _guidance('test_failure', 'worker', 'send_correction_and_rerun_checks')
+    # Failed/cancelled-by-exception with no failing-test evidence (no checks,
+    # verifier errors only, or timeout/candidate-changed): infra, not worker.
+    return _guidance('verification_error', 'supervisor', 'inspect_verifier_logs_and_rerun_verification')
+
+
+def _recovery_guidance(status, state, verification, accounting):
+    """Deterministic guidance for a stopped worker, by structured evidence.
+
+    Only real state/accounting keys are read: unresolved charges come from
+    the accounting dict; model mismatch and provider rate limiting come
+    from the wired ``model_mismatch`` boolean / ``provider_http_status`` int.
+    Raw reason/attention/export/provider text is never parsed as authority.
+    Returns None for running/plain-success rows.
+    """
+    if isinstance(accounting, dict) and any(
+            _positive(accounting.get(field))
+            for field in ('unresolved_charges', 'missing_cost', 'requests_without_generation_id')):
+        return _guidance('unresolved_billing', 'supervisor',
+                         'reconcile_billing_before_resume_or_release')
+    if state.get('export_pending') and not state.get('discarded_unexported'):
+        return _guidance('export_pending', 'supervisor', 'retry_export_then_review_candidate')
+    if state.get('model_mismatch') is True:
+        return _guidance('model_mismatch', 'supervisor', 'correct_model_settings_before_resume')
+    if type(state.get('provider_http_status')) is int and state.get('provider_http_status') == 429:
+        return _guidance('provider_rate_limited', 'supervisor', 'wait_out_cooldown_then_decide_resume')
+    action = _limit_action(state, accounting)
+    if action:
+        return _guidance('limit_exhausted', 'supervisor', action)
+    guidance = _verification_guidance(verification)
+    if guidance:
+        return guidance
+    if status == 'cancelled':
+        return _guidance('cancelled', 'supervisor', 'inspect_preserved_evidence_before_deciding_resume')
+    if status == 'needs_attention':
+        return _guidance('needs_attention', 'supervisor', 'review_attention_before_deciding')
+    if status == 'failed':
+        return _guidance('unknown_error', 'supervisor', 'inspect_detailed_state_before_deciding')
+    return None
+
+
+def _model_recovery(state):
+    raw = state.get('model_recovery')
+    if not isinstance(raw, dict) or raw.get('outcome') != 'recovered':
+        return None
+    count = raw.get('count')
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        return None
+    return {'count': min(count, _MODEL_RECOVERY_COUNT_LIMIT), 'outcome': 'recovered'}
+
+
 def compact_worker(run, accounting):
     state = getattr(run, 'state', None) or {}
+    if not isinstance(state, dict):
+        state = {}
     verification_job = getattr(run, 'verification_job', None)
-    verification = verification_job.result if verification_job else state.get('verification')
+    verification = getattr(verification_job, 'result', None) if verification_job \
+        else state.get('verification')
     result = {'worker_id': run.worker_id, 'status': observed_status(run)}
     progress = str(state.get('progress') or '').strip()
     if progress:
         result['progress'] = progress[:160]
     for field in ('reason', 'attention'):
-        if state.get(field):
-            result[field] = state[field]
+        text = _bounded_text(state.get(field))
+        if text:
+            result[field] = text
     if state.get('export_pending'):
         result['export_pending'] = True
-        if state.get('export_error'):
-            result['export_error'] = state['export_error']
+        text = _bounded_text(state.get('export_error'))
+        if text:
+            result['export_error'] = text
         # Actionable evidence while still running: the finished prompt outcome
         # is preserved internally and published when the task ends.
         outcome = state.get('agent_outcome') or getattr(run, '_agent_status', None)
-        if outcome:
-            result['agent_outcome'] = outcome
+        text = _bounded_text(outcome, _STATUS_LIMIT)
+        if text:
+            result['agent_outcome'] = text
     if isinstance(verification, dict) and verification:
-        result['verification'] = {'status': verification.get('status'),
-                                  'passed': verification.get('passed')}
-    if accounting:
+        result['verification'] = {'status': _bounded_text(verification.get('status'), _STATUS_LIMIT),
+                                  'passed': verification.get('passed')
+                                  if isinstance(verification.get('passed'), bool) else None}
+    if isinstance(accounting, dict) and accounting:
         result['accounting'] = {key: accounting[key] for key in _COMPACT_ACCOUNTING_FIELDS
-                                if key in accounting}
-        limit = state.get('request_limit')
-        if limit and 'requests' in accounting:
-            result['requests_remaining'] = max(0, limit - accounting['requests'])
+                                if key in accounting and _number(accounting[key]) is not None}
+        limit = _number(state.get('request_limit'))
+        requests = _number(accounting.get('requests'))
+        if limit and requests is not None:
+            result['requests_remaining'] = max(0, limit - requests)
             result['allowance_near'] = result['requests_remaining'] <= min(10, max(1, limit // 5))
+    recovery = _model_recovery(state)
+    if recovery:
+        result['model_recovery'] = recovery
+    if not getattr(run, 'running', False):
+        guidance = _recovery_guidance(result['status'], state, verification, accounting)
+        if guidance:
+            result['recovery'] = guidance
     return result
