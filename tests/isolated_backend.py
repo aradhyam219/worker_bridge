@@ -1,5 +1,7 @@
 """Synthetic, unpaid isolation checks. Requires the prepared local Docker image."""
 import asyncio
+from contextlib import suppress
+import json
 from pathlib import Path
 import tempfile
 import tarfile
@@ -99,13 +101,46 @@ print('containment verified')
                     pass
                 else:
                     raise AssertionError('Verifier tampering was accepted')
-            # A hard disconnect must stop the container without an explicit rm:
+            # A hard disconnect must stop the container without an explicit rm.
+            # Cold `docker run` startup is outside the disconnect bound: drive
+            # the guest's init handshake to its `ready` frame first (separate
+            # 60s bound), then time only the stop after stdin EOF.
             actor = await workspace.command(workspace.actor_name, workspace.volume, 'agent', profile=True,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            init = {'kind': 'init',
+                    'config': json.loads((profile / 'config/opencode/opencode.json').read_text(encoding='utf-8')),
+                    'token': 'isolated-fake-token', 'request_bytes': 1024}
+            actor.stdin.write((json.dumps(init, separators=(',', ':')) + '\n').encode())
+            await actor.stdin.drain()
+            loop = asyncio.get_running_loop()
+            ready_deadline = loop.time() + 60
+            while True:
+                remaining = ready_deadline - loop.time()
+                if remaining <= 0:
+                    raise AssertionError('isolated guest did not send ready within 60s')
+                line = await asyncio.wait_for(actor.stdout.readline(), remaining)
+                if not line:
+                    raise AssertionError(f'isolated guest exited before ready (rc={actor.returncode})')
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get('kind') == 'ready':
+                    break
             actor.stdin.close()
-            await asyncio.wait_for(actor.wait(), 5)
+            # The guest itself must stop within 5s of EOF (container leaves
+            # `docker ps`) while the CLI's --rm teardown gets its own bound.
+            stop_deadline = loop.time() + 5
+            while await asyncio.to_thread(docker, 'ps', '-q', '--filter', f'name=^/?{workspace.actor_name}$'):
+                if loop.time() >= stop_deadline:
+                    raise AssertionError('isolated guest did not stop within 5s of stdin EOF')
+                await asyncio.sleep(0.1)
+            await asyncio.wait_for(actor.wait(), 30)
             assert not docker('ps', '-q', '--filter', f'name=^/?{workspace.actor_name}$')
-        finally:
+        except BaseException:
+            # Cleanup must not mask the primary failure (e.g. a volume-busy
+            # error from close() while the timed-out container still exists).
+            with suppress(Exception):
+                await workspace.close()
+            raise
+        else:
             await workspace.close()
     print('Isolated fake worker, broker relay, export, host mirror, and independent verifier passed.')
 
