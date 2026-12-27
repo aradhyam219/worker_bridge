@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Optional OpenCode Zen free tier
+
+- Enable individual free models through [local project policy](docs/SETUP.md#optional-zen-free-tier). The default denies Zen. Strict ZDR and explicit model blocks take precedence over consent.
+- Check anonymous chat eligibility and listed prices before inference. Preserve the broker’s request limits and independent verification. See [availability and data retention](README.md#free-inference-through-opencode-zen). Live Zen access remains unverified.
+
 ### Recovery automation
 
 - Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.

@@ -21,7 +21,7 @@ To connect a separate trusted Git repository, run `python3.11 "$bridge_home/laun
 
 ### Credentials and execution
 
-For live use, configure `OPENROUTER_API_KEY` through your secret manager for the process launching the supervisor. In Codex Cloud, use a personal network secret with HTTPS destination `openrouter.ai`. Registration writes only the variable name. Never paste a key into chat, project config or shell arguments. Run `python3.11 "$bridge_home/launch.py" credentials check` to request key metadata without generating completions. The doctor checks local presence only. Manage rotation and removal outside the bridge, after settling outstanding charges. Restart the supervisor after changes. A proxy placeholder cannot establish a stable key fingerprint for strict ZDR.
+For OpenRouter use, configure `OPENROUTER_API_KEY` through your secret manager for the process launching the supervisor. In Codex Cloud, use a personal network secret with HTTPS destination `openrouter.ai`. Registration writes only the variable name. Never paste a key into chat, project config or shell arguments. Run `python3.11 "$bridge_home/launch.py" credentials check` to request key metadata without generating completions. The doctor checks local presence only. Manage rotation and removal outside the bridge, after settling outstanding charges. Restart the supervisor after changes. A proxy placeholder cannot establish a stable key fingerprint for strict ZDR.
 
 Native mode is trusted execution with the host user's privileges. The bridge filters the key from worker and verifier environments. Same-user processes can still access host resources. A separate Linux guard monitors the supervisor pipe and reaps descendants on exit, cancellation or loss of the supervisor. Worktrees live under the bridge data directory in `worktrees/`.
 
@@ -197,7 +197,7 @@ The diagnostic reports the installed Python, OpenCode, Git, MCP availability, da
 
 ## 3. Configure the credential securely
 
-The worker provider is OpenRouter. The supervising Codex account and the worker provider account are independent. Open https://openrouter.ai/settings/keys in your browser, sign in to the authorized account, create a dedicated key for this PC or work context, and choose any spending limit appropriate for that use. Copy the entire generated key. Never paste it into the Codex chat, a command argument, a repository or a configuration file.
+OpenRouter is the default worker provider. The supervising Codex account and the worker provider account are independent. Open https://openrouter.ai/settings/keys in your browser, sign in to the authorized account, create a dedicated key for this PC or work context, and choose any spending limit appropriate for that use. Copy the entire generated key. Never paste it into the Codex chat, a command argument, a repository or a configuration file.
 
 Choose either secure entry path:
 
@@ -222,7 +222,7 @@ From the actual coding chat, call `project_status` and verify that the repositor
 
 Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. Prefer Muse Ember 1.1 through Google Vertex (`google-vertex/global`), standard online. If DeepSeek V4.1 Flash 1214 or 1017 is selected, prefer Pearl Research FP4. Choose reasoning and allowances to fit the assignment — allowances are dynamic, set and extended per task by the supervisor, with no fixed worker concurrency or dollar cap imposed by the bridge. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
 
-Set privacy explicitly with `worker_privacy(policy)` before paid work. `standard` sends `data_collection: deny`. `strict_zdr` is stricter: it requires an account with ZDR only, including safety retention off and logging off, binds the credential by a fingerprint stored locally, and verifies strict route eligibility before use. Do not treat a route as strict unless that eligibility is verified. In particular, the current Vertex Ember route has safety retention and is not strict, so it must not be selected as a `strict_zdr` route.
+Set privacy explicitly with `worker_privacy(policy)` before paid work. For OpenRouter, `standard` sends `data_collection: deny`. Separately approved Zen requests may be retained. `strict_zdr` is stricter: it requires an account with ZDR only, including safety retention off and logging off, binds the credential by a fingerprint stored locally, and verifies strict route eligibility before use. Do not treat a route as strict unless that eligibility is verified. In particular, the current Vertex Ember route has safety retention and is not strict, so it must not be selected as a `strict_zdr` route.
 
 Choose execution explicitly with `worker_execution(mode, image)`. The default, `native`, is the compatibility path and is trusted execution on the Windows host. `isolated` is opt-in per project: Linux Docker on AMD64 from a prepared, pinned image created with the launcher's `build-isolation` command. There is no silent fallback from isolated to native if the image or preparation is unavailable. Isolated workers use independent clones, no host mounts, no network except a scoped stdio inference broker, and a nonroot user; independent checks run in fresh isolated snapshots, candidates are exported for review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated limitations: Linux-compatible commands only; no Git-sensitive verifier commands; tracked or modified protected config, symlinks/submodules, and new or changed executable modes are unsupported. Confirm a task fits those limits before choosing isolated mode.
 
@@ -290,3 +290,22 @@ For more diagnosis, use the actual command failure and local logs. Preserve priv
 ## Concurrent startup
 
 Set `WORKER_BRIDGE_STARTUP_SLOTS` before registering the project and launching Codex. Use `auto` for a per-server limit of one startup per two available CPUs (minimum one) or a positive integer for a specific limit. Re-register existing projects to pass this variable through MCP. Leave it unset for unchanged concurrency. The limit covers initialization through session selection. Waiting counts against the worker deadline. Inference and verification can still run concurrently.
+
+## Optional Zen free tier
+
+**Free · Third-party availability · Data retention may apply.** Read the [disclaimer](../README.md#free-inference-through-opencode-zen) before enabling this experimental route. Use a build from this branch. The v1.1.0 plugin predates this feature. Strict ZDR excludes Zen.
+
+With the project idle, run the following locally after installation. This replaces the project route list with Zen only and authorizes one model. Substitute your launcher and project paths.
+
+```sh
+python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --routes opencode-zen --zen-models opencode/big-pickle --accept-zen-retention
+```
+
+OpenCode Zen controls access. No account credential is sent. The broker checks the public models.dev TOML on `raw.githubusercontent.com` at selection and launch, then sends requests only to the Zen chat endpoint on `opencode.ai`. Both domains must be reachable. Never add them to the allowed destinations for an OpenRouter secret. An anonymous request can fail even when the listing shows zero cost. Request limits still apply. Zen controls reasoning effort. The bridge uses effort to size its output budget.
+
+- To allow more than one model, pass a comma-separated replacement list to `--zen-models`. To keep existing paid routes available, omit `--routes` when first opting in and ensure any existing route list includes `opencode-zen`.
+- Ask the supervisor to use the exact model and route. `opencode/big-pickle` and `opencode/deepseek-v4.1-flash-free` are candidates. The contributor version of Muse Spark is unavailable while deprecated or limited to the Responses API.
+- Use `--blocked-models opencode/big-pickle` to block Big Pickle even with consent. This replaces the block list. `--clear-blocked-models` removes the list.
+- Use `--disable-zen` to revoke consent. A Zen-only route list will then prevent new inference until you explicitly restore your chosen routes. Stop active workers before changing policy. Protected projects still require signed approvals.
+
+**Worker Bridge is free and open-source software. It receives no financial compensation, commissions, referral fees or other benefits from users accessing OpenCode Zen’s free tier.**

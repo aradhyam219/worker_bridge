@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/tag/aradhyam219/worker_bridge?label=release)](https://github.com/aradhyam219/worker_bridge/tags)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](LICENSE)
 
-Worker Bridge lets you continue working in your usual Codex chat while your supervisor delegates coding tasks to external AI models through OpenCode and OpenRouter.
+Worker Bridge lets you continue working in your usual Codex chat while your supervisor delegates coding tasks to external AI models through OpenCode with OpenRouter or optional OpenCode Zen.
 
 The idea is simple. Give Codex responsibility for architecture, planning, task allocation, review and integration. Let capable, affordable workers handle appropriate implementation and investigation tasks, working independently or in parallel.
 
@@ -30,6 +30,7 @@ flowchart TD
     W2 --> R
     W3 --> R
     R --> O["OpenRouter · selected models"]
+    R --> Z["OpenCode Zen · optional free models"]
     W1 --> A["Workspace A"]
     W2 --> C["Workspace B"]
     W3 --> D["Workspace N"]
@@ -53,7 +54,7 @@ Each worker has its own workspace, either a native Git worktree or an isolated D
 
 | Feature | What it means in practice |
 | --- | --- |
-| Model flexibility | Choose supported OpenRouter models and provider routes. |
+| Model flexibility | Choose OpenRouter routes or opt into anonymous OpenCode Zen workers. |
 | Adaptive delegation | Codex chooses worker count and reasoning effort based on the task, quality and cost. |
 | Independent workspaces | Workers can work concurrently in separate worktrees or Docker clones. |
 | Persistent sessions | Resume related assignments and corrections with existing worker context. |
@@ -62,7 +63,7 @@ Each worker has its own workspace, either a native Git worktree or an isolated D
 | Context efficiency | Workers reuse relevant context, favor targeted file reads and avoid redundant commands. |
 | Skill guidance | Workers inherit selected portable skill instructions, frozen for the assignment and reused across follow-ups. |
 | Cancellation and recovery | Stop worker processes, recover interrupted sessions or pending exports, and reconcile outstanding charges. |
-| Privacy controls | Deny data collection through the standard policy, or require verified zero-data-retention routes. |
+| Privacy controls | Restrict routes and models, require strict ZDR or explicitly opt into non-ZDR free models. |
 | Isolated execution | Opt into Linux Docker workers with independent clones, no host mounts, restricted networking and configurable resources. |
 | Efficient supervision | Compact group updates, review windows and lifecycle timestamps help Codex manage workers with fewer interruptions. |
 
@@ -74,11 +75,21 @@ The current preferred worker is **Muse Ember 1.1 via Google Vertex** (`google-ve
 
 You can request fresh model choices at any point. The supervisor considers quality, time to acceptance, reasoning effort, token prices and cache performance. Workers retain their selected model, route and reasoning effort across follow-ups.
 
-Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_collection: deny`. `strict_zdr` requires an account with ZDR only — including safety retention off and logging off — with the credential fingerprint locally bound and strict route eligibility verified; it never silently substitutes a non-strict route. The current Vertex Ember route has safety retention and is not strict.
+Privacy is set explicitly with `worker_privacy(policy)`. For OpenRouter, `standard` uses `data_collection: deny`. Separately approved Zen requests may be retained. `strict_zdr` requires an account with ZDR only — including safety retention off and logging off — with the credential fingerprint locally bound and strict route eligibility verified; it never silently substitutes a non-strict route. The current Vertex Ember route has safety retention and is not strict.
+
+## Free inference through OpenCode Zen
+
+Free inference is provided independently by OpenCode Zen and its providers. Model availability, pricing, rate limits and usage policies can change without notice. Continued free access is not guaranteed.
+
+Some free models may retain your data or use it to improve their services. Avoid sending sensitive or proprietary information unless you accept the provider’s privacy terms.
+
+[Enable free-only mode](docs/SETUP.md#optional-zen-free-tier) to restrict project workers to approved anonymous Zen models. If Worker Bridge cannot confirm a free listing or the service refuses access, it stops. It never automatically switches to paid inference or another model. Codex usage and your computing costs are separate.
+
+**Worker Bridge is free and open-source software. It receives no financial compensation, commissions, referral fees or other benefits from users accessing OpenCode Zen’s free tier.**
 
 ## Getting started
 
-Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. Only live workers need an OpenRouter API key.
+Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. OpenRouter workers need an API key. The experimental [Zen free tier](#free-inference-through-opencode-zen) uses anonymous access.
 
 **Linux** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout. The tagged Windows plugin below predates Linux support.
 
@@ -131,7 +142,7 @@ Worker Bridge supports two execution modes. You can choose the boundary that fit
 
 Native mode is trusted execution. Use trusted repositories, commands and providers. Isolated mode requires a prepared, pinned Linux Docker image and uses no host mounts. It never silently falls back to native execution. See the [setup guide](docs/SETUP.md) for supported repository layouts, resource configuration and export recovery.
 
-The supervisor reads its credential from Windows Credential Manager or from the Linux environment. The local broker makes authenticated requests to OpenRouter. Upstream cancellation and billing depend on the provider route.
+For OpenRouter, the supervisor reads its credential from Windows Credential Manager or from the Linux environment. The local broker makes authenticated requests to OpenRouter. Upstream cancellation and billing depend on the provider route.
 
 ## Tested through real delegation
 

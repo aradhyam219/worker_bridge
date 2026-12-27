@@ -158,6 +158,11 @@ Source material sits in `docs/POST_PORT_REVIEW.md` under proposed order items 4 
 
 ## Cross-platform validation debt
 
+### Anonymous Zen validation
+
+- [ ] **Linux and Windows.** On a network permitting OpenCode Zen, run a disposable non-sensitive project through an explicitly approved anonymous model. Verify tool continuation, zero cost, cancellation, interrupted streams and a rejected paid route. Check native execution and Docker isolation. The offline CI test uses real OpenCode with a local upstream fixture.
+- [ ] Check provider access restrictions and the model ID returned in real replies. Keep rejection of unrecognized aliases and unsupported protocols. Verify consent revocation and model blocks from an installed Windows launcher.
+
 Whenever a change leaves a platform or runtime unverified, add an item under that target. Track each target independently. Check off an item only after recording the evidence for that target.
 
 Use this format for new entries.
