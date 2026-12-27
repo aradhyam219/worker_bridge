@@ -263,6 +263,10 @@ def main():
     credentials.add_argument('action', choices=['set', 'check', 'migrate', 'remove'])
     credentials.add_argument('--allow-unresolved', action='store_true', help='Acknowledge that the old key may be needed to reconcile remaining charges')
     commands.add_parser('protocol')
+    preflight = commands.add_parser(
+        'preflight', help='Scan a tracked Git snapshot for likely secrets without printing secret values')
+    preflight.add_argument('repository', type=Path)
+    preflight.add_argument('--commit', help='Commit to scan instead of HEAD')
     commands.add_parser('smoke')
     commands.add_parser('build-isolation', help='Prepare the pinned Linux worker image locally')
     commands.add_parser('promote', help='Promote an explicitly approved local commit')
@@ -307,6 +311,17 @@ def main():
             return policy(args)
         elif args.command == 'protocol':
             print(Path(__file__).with_name('protocol.md').read_text(encoding='utf-8'))
+        elif args.command == 'preflight':
+            from worker_bridge.preflight import PreflightError, scan_repository
+            try:
+                report = scan_repository(args.repository, args.commit)
+            except PreflightError as error:
+                print(json.dumps(
+                    {'error': 'preflight_failed', 'message': str(error), 'exit_code': 2},
+                    indent=2, sort_keys=True), file=sys.stderr)
+                return 2
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return report['exit_code']
         elif args.command == 'smoke':
             from worker_bridge.server import lock_file
             HOME.mkdir(parents=True, exist_ok=True)
