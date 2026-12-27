@@ -1,5 +1,6 @@
 """Local OpenRouter credential broker with bounded request counts and usage logging."""
 import argparse
+import email.utils
 import hashlib
 import hmac
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
 import secrets
+import ssl
 import threading
 import time
 import urllib.error
@@ -29,6 +31,110 @@ REQUEST_LIMIT = 20
 BUDGET_EXHAUSTED = 'Worker inference request limit reached'
 REQUEST_TOO_LARGE = 'Worker request exceeds its byte allowance'
 
+# Lightweight transient handling scope: catalog GETs retry at most once.
+# Broker POSTs are never replayed automatically (they may already have
+# been accepted / charged upstream, so a replay could double-charge).
+CATALOG_TOTAL_TIMEOUT = 10.0
+CATALOG_RETRY_BACKOFF = 0.5
+CATALOG_MAX_RETRY_DELAY = 5.0
+TRANSIENT_HTTP_STATUSES = frozenset((429, 502, 503, 504))
+
+
+def _is_transient_connection_error(error):
+    """True only for transient network failures, never permanent ones.
+
+    Real urllib openers wrap connection failures as URLError with the
+    underlying exception as ``reason``. Certificate/other SSL errors and
+    DNS failures (gaierror) are permanent here, not transient; a bare
+    ConnectionError/TimeoutError/SSLEOFError (e.g. RemoteDisconnected,
+    a ConnectionResetError) is transient.
+    """
+    if isinstance(error, urllib.error.URLError):
+        return isinstance(error.reason,
+                          (ConnectionError, TimeoutError, ssl.SSLEOFError))
+    return isinstance(error, (ConnectionError, TimeoutError, ssl.SSLEOFError))
+
+
+def parse_retry_after(value, *, now=None):
+    """Return delay seconds from a Retry-After value, or None if malformed.
+
+    Accepts delay-seconds and HTTP-date forms. Past dates yield 0.
+    ``now`` may be an aware datetime (injected by tests).
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 128:
+        return None
+    if re.fullmatch(r'\d+', text):
+        try:
+            seconds = int(text)
+        except ValueError:
+            return None
+        try:
+            return float(seconds)
+        except OverflowError:
+            return float('inf')
+    try:
+        parsed = email.utils.parsedate_to_datetime(text)
+    except (ValueError, TypeError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    if now is None:
+        current = datetime.now(timezone.utc)
+    else:
+        current = now
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+    try:
+        delta = (parsed - current).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0.0, delta)
+
+
+def _retry_after(headers, *, now=None):
+    """Return (delay_seconds, normalized_header) for a Retry-After header.
+
+    ``headers`` is the standard HTTP message mapping (``HTTPError.headers``
+    or a response headers object), so a plain ``.get`` suffices. The delay
+    is ceilinged to whole seconds so callers never retry early, and a
+    valid delay is never shortened. Absent, malformed, or non-finite
+    values return None.
+    """
+    if headers is None:
+        return None
+    delay = parse_retry_after(headers.get('Retry-After'), now=now)
+    if delay is None or not math.isfinite(delay):
+        return None
+    seconds = math.ceil(delay)
+    return float(seconds), str(seconds)
+
+
+def _catalog_retry_delay(error, *, remaining, now=None):
+    """Bounded delay before the single catalog retry, or None to decline."""
+    if remaining <= 0:
+        return None
+    if isinstance(error, urllib.error.HTTPError) and error.headers is not None:
+        raw = error.headers.get('Retry-After')
+        if raw is not None:
+            delay = parse_retry_after(raw, now=now)
+            # Long or malformed server-requested delays decline the retry
+            # rather than falling back to a default backoff. The delay is
+            # ceilinged (never shortened) before comparing with the budget.
+            if delay is None or not math.isfinite(delay):
+                return None
+            delay = math.ceil(delay)
+            if delay > CATALOG_MAX_RETRY_DELAY or delay > remaining:
+                return None
+            return float(delay)
+    if CATALOG_RETRY_BACKOFF > remaining:
+        return None
+    return CATALOG_RETRY_BACKOFF
+
 
 def model_settings(model, route, effort, privacy=None):
     if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', model) or 'batch' in model.split('-'):
@@ -44,9 +150,58 @@ def model_settings(model, route, effort, privacy=None):
     return settings
 
 
-def catalog(path):
-    with urllib.request.build_opener(NoRedirect()).open(ORIGIN + path, timeout=10) as response:
-        return json.load(response)['data']
+def catalog(path, *, timeout=CATALOG_TOTAL_TIMEOUT, opener_factory=None,
+            sleep=None, monotonic=None, now=None):
+    """GET a catalog path, retrying once on transient failures only.
+
+    The total wall-clock budget is ``timeout`` seconds across both
+    attempts (including any Retry-After / backoff sleep), NoRedirect is
+    preserved on every attempt, and permanent errors are not retried.
+    """
+    if type(timeout) is bool or not isinstance(timeout, (int, float)) \
+            or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Catalog timeout must be a positive number of seconds')
+    if opener_factory is None:
+        def opener_factory():
+            return urllib.request.build_opener(NoRedirect())
+    if sleep is None:
+        sleep = time.sleep
+    if monotonic is None:
+        monotonic = time.monotonic
+    deadline = monotonic() + float(timeout)
+    last_error = None
+    for attempt in range(2):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            if last_error is not None:
+                raise last_error
+            raise TimeoutError('Catalog request exceeded its time budget')
+        opener = opener_factory()
+        try:
+            with opener.open(ORIGIN + path, timeout=remaining) as response:
+                return json.load(response)['data']
+        except OSError as error:
+            # HTTPError (non-2xx, per real urllib semantics) is an OSError
+            # subclass with a status code; other OSErrors are classified
+            # by _is_transient_connection_error.
+            last_error = error
+            if isinstance(error, urllib.error.HTTPError):
+                transient = error.code in TRANSIENT_HTTP_STATUSES
+            else:
+                transient = _is_transient_connection_error(error)
+            if attempt == 0 and transient:
+                delay = _catalog_retry_delay(
+                    error, remaining=deadline - monotonic(), now=now)
+                if delay is not None:
+                    if isinstance(error, urllib.error.HTTPError):
+                        error.close()
+                    if delay > 0:
+                        sleep(delay)
+                    continue
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            raise
+    raise last_error  # pragma: no cover - loop always returns or raises
 
 
 def route_privacy(model, rows, policy=None):
@@ -214,6 +369,11 @@ class LiveGateway:
                for row in self.records.values()):
             raise ValueError('A previous credential has unresolved charges. Reconcile them before resuming this worker.')
         self.lock = threading.Lock()
+        # Per-gateway cooldown set from a valid upstream Retry-After on
+        # 429/503. Local refusals during cooldown make no outbound call
+        # and do not increment the request counter.
+        self.retry_after_until = 0.0
+        self.retry_after_status = 429
         self.closed = False
         self.exhausted = False
         self.size_error = None
@@ -248,9 +408,12 @@ class LiveGateway:
             def authorized(self):
                 return secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + parent.token)
 
-            def reply(self, status, body):
+            def reply(self, status, body, headers=None):
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
+                if headers:
+                    for name, value in headers.items():
+                        self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(json.dumps(body).encode())
 
@@ -307,6 +470,18 @@ class LiveGateway:
                     if parent.closed:
                         self.reply(503, {'error': {'message': 'The local broker is shutting down'}})
                         return
+                    cooldown_remaining = parent.retry_after_until - time.monotonic()
+                    if cooldown_remaining > 0:
+                        # Local refusal during a server-requested delay:
+                        # no outbound call and no request-counter charge.
+                        status = parent.retry_after_status \
+                            if parent.retry_after_status in (429, 503) else 429
+                        header = str(math.ceil(cooldown_remaining))
+                        parent.provider_error = \
+                            'OpenRouter requested a delay before retrying'
+                        self.reply(status, {'error': {'message': parent.provider_error}},
+                                   headers={'Retry-After': header})
+                        return
                     if parent.requests >= parent.request_limit:
                         parent.exhausted = True
                         self.reply(400, {'error': {'code': 'pilot_request_limit', 'message': BUDGET_EXHAUSTED}})
@@ -329,11 +504,26 @@ class LiveGateway:
                 with parent.lock:
                     previous = next(reversed(parent.records.values()), {}).get('prompt_diagnostics')
                 diagnostics = prompt_diagnostics(body, diagnostic_key, previous)
+                # Broker POST is never replayed automatically: an ambiguous
+                # failure may already have been accepted/charged upstream.
                 try:
                     response = upstream(opener, key, '/chat/completions', body)
                 except urllib.error.HTTPError as error:
+                    # Real urllib raises HTTPError for every non-2xx, so
+                    # this is the only path that sees 429/503 responses.
                     parent.provider_error = f'OpenRouter rejected the worker request (HTTP {error.code})'
-                    self.reply(error.code, {'error': {'message': parent.provider_error}})
+                    headers = None
+                    if error.code in (429, 503):
+                        parts = _retry_after(error.headers)
+                        if parts is not None:
+                            delay, header = parts
+                            headers = {'Retry-After': header}
+                            with parent.lock:
+                                parent.retry_after_until = time.monotonic() + delay
+                                parent.retry_after_status = error.code
+                    error.close()
+                    self.reply(error.code, {'error': {'message': parent.provider_error}},
+                               headers=headers)
                     return
                 except OSError:
                     parent.provider_error = 'OpenRouter connection failed'
