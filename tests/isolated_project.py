@@ -74,6 +74,23 @@ async def main():
                             assert state['workers'][0]['status'] == 'ready_for_review', state
                             return
                     raise AssertionError('Worker did not finish')
+                async def verified(worker):
+                    await invoke('worker_verify_start', worker_id=worker)
+                    for _ in range(15):
+                        state = await invoke('worker_verify_wait', worker_id=worker, seconds=10)
+                        verification = state.get('verification') or {}
+                        if verification and verification.get('status') != 'running':
+                            return verification
+                    raise AssertionError(f'Verification did not finish: {verification}')
+                async def cleanup(worker, preserve):
+                    for name, arguments in (
+                            ('worker_cancel', {'worker_id': worker}),
+                            ('worker_release_environment', {'worker_id': worker})):
+                        try:
+                            await invoke(name, **arguments)
+                        except Exception:
+                            if not preserve:
+                                raise
                 await invoke('worker_execution', mode='isolated')
                 await invoke('supervisor_start')
                 row = await invoke('worker_start_project', assignment='Change VALUE to 2 and test.',
@@ -82,11 +99,13 @@ async def main():
                 worker = row['worker_id']
                 try:
                     await ready(worker)
-                    first = await invoke('worker_result', worker_id=worker, verify_candidate=True)
+                    await verified(worker)
+                    first = await invoke('worker_result', worker_id=worker)
                     assert first['verification']['passed'] and '+VALUE = 2' in first['patch'], first
                     await invoke('worker_message', worker_id=worker, instruction='Change VALUE to 3 and test.')
                     await ready(worker)
-                    final = await invoke('worker_result', worker_id=worker, verify_candidate=True)
+                    await verified(worker)
+                    final = await invoke('worker_result', worker_id=worker)
                     assert final['verification']['passed'] and '+VALUE = 3' in final['patch'], final
                     assert final['sha256'] != first['sha256']
                     await invoke('worker_accept', worker_id=worker, sha256=final['sha256'])
@@ -104,9 +123,11 @@ async def main():
                     assert committed['head'] != base and git(repo, 'rev-parse', 'HEAD') == base
                     assert (repo / 'app.py').read_text().strip() == 'VALUE = 1'
                     assert (repo / 'private.txt').read_text() == 'Private host fixture'
-                finally:
-                    await invoke('worker_cancel', worker_id=worker)
-                    await invoke('worker_release_environment', worker_id=worker)
+                except BaseException:
+                    # Cleanup errors must not hide the original failure.
+                    await cleanup(worker, preserve=True)
+                    raise
+                await cleanup(worker, preserve=False)
                 await invoke('supervisor_close', retain_unpromoted=True)
     print('Isolated MCP start, correction, candidate and integration verification, commit and release passed.')
 
