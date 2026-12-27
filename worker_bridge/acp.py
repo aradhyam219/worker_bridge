@@ -8,6 +8,11 @@ from worker_bridge.host import ManagedProcess
 from worker_bridge.installation import ROOT, RUNTIME, EXE
 
 
+# The broker owns model selection. Keep OpenCode's built-in defaults
+# and background catalog refresh out of both native and isolated sessions.
+BROKER_ENV = {'OPENCODE_DISABLE_FREE_MODELS': '1', 'OPENCODE_DISABLE_MODELS_FETCH': '1'}
+
+
 def tool_cache_env(cache_root, candidate=None, create=False, posix_paths=False):
     if posix_paths:
         root = PurePosixPath(cache_root)
@@ -66,7 +71,7 @@ class OpenCode:
                 env['HOME'] = str(self.profile)
             env.update({f'XDG_{name.upper()}_HOME': str(self.profile / name)
                         for name in ('config', 'data', 'state')})
-            env.update(OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_CLAUDE_CODE='1')
+            env.update(BROKER_ENV, OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_CLAUDE_CODE='1')
         except BaseException:
             temporary.cleanup()
             self._cache_directory = None

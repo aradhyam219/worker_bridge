@@ -63,6 +63,8 @@ class FakeACPWorker:
         on_open = self.spec.get('on_open')
         if on_open is not None:
             on_open(self)
+        if 'options' in self.spec:
+            return self.spec['options']
         if self.spec.get('missing_entry'):
             return {'configOptions': [{'id': 'effort', 'currentValue': 'high'}]}
         return {'configOptions': [
@@ -315,7 +317,19 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
             gateway.requests = 1
             gateway.records = {'gen-1': {'generation': 'gen-1', 'usage': {}}}
 
+        def invalid_price(run, gateway):
+            gateway.requests = 1
+            gateway.records = settled_records(1)
+            gateway.records['gen-1']['usage']['cost'] = float('nan')
+
         cases = [
+            ('invalid_cost', invalid_price, [BIG_PICKLE], None),
+            ('ambiguous', lambda r, g: None, [{'options': {'configOptions': [
+                {'id': 'model', 'currentValue': EXPECTED}, {'id': 'model', 'currentValue': BIG_PICKLE}
+            ]}}], 'did not report'),
+            ('changed_id', lambda r, g: r.state.update(session='old'), [{
+                'session': 'old', 'options': {'sessionId': 'new', 'configOptions': [
+                    {'id': 'model', 'currentValue': EXPECTED}]}}], 'different session'),
             ('requests_made', set_requests, [BIG_PICKLE], None),
             ('unresolved_charge', set_unresolved, [BIG_PICKLE], None),
             ('invalid_settings_model',

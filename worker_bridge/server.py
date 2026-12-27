@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -438,43 +439,30 @@ class Run:
                 await self.supervise(profile, instruction, 'pilot/' + MODEL)
 
     def _settled_snapshot(self):
-        """(requests, records) copy only when live accounting is present and settled.
-
-        No fallback to disk and no mutation of the gateway: a missing gateway
-        or missing/malformed/unsettled accounting yields None.
-        """
+        """Only stable, fully priced request IDs can authorize a setup retry."""
         gateway = self.gateway
-        if gateway is None:
-            return None
-        if (self.state.get('request_exhausted') or self.state.get('request_size_error')
-                or self.state.get('provider_error')):
+        if gateway is None or any(self.state.get(field) for field in
+                                  ('request_exhausted', 'request_size_error', 'provider_error')):
             return None
         try:
             with gateway.lock:
                 requests = gateway.requests
-                records = copy.deepcopy(gateway.records)
-                flags = (gateway.exhausted, gateway.size_error, gateway.provider_error)
-        except Exception:
+                records = gateway.records
+                if (gateway.exhausted or gateway.size_error or gateway.provider_error
+                        or type(requests) is not int or not isinstance(records, dict)
+                        or requests != len(records)):
+                    return None
+                charges = {}
+                for generation, row in records.items():
+                    cost = row['usage']['cost']
+                    if (not isinstance(generation, str) or not generation
+                            or generation != row['generation'] or type(cost) not in (int, float)
+                            or cost < 0 or not math.isfinite(cost)):
+                        return None
+                    charges[generation] = cost
+                return charges, self.state['settings'].copy()
+        except (AttributeError, KeyError, TypeError, OverflowError):
             return None
-        if any(flags):
-            return None
-        if isinstance(requests, bool) or not isinstance(requests, int) or requests < 0:
-            return None
-        if not isinstance(records, dict):
-            return None
-        generations = set()
-        for row in records.values():
-            if not isinstance(row, dict):
-                return None
-            generation = row.get('generation')
-            usage = row.get('usage')
-            if (not isinstance(generation, str) or not generation or generation in generations
-                    or not isinstance(usage, dict) or usage.get('cost') is None):
-                return None
-            generations.add(generation)
-        if len(generations) != requests:
-            return None
-        return (requests, records)
 
     def _deadline_passed(self):
         # self.deadline is the asyncio.Timeout armed by execute(), or None.
@@ -577,11 +565,10 @@ class Run:
                                 self._save_model_state()
                             raise
                         entries = options.get('configOptions') if isinstance(options, dict) else None
-                        entry = None
-                        if isinstance(entries, list):
-                            entry = next((item for item in entries if isinstance(item, dict)
-                                          and item.get('id') == 'model'), None)
-                        selected = entry.get('currentValue') if entry else None
+                        models = [item.get('currentValue') for item in entries
+                                  if isinstance(item, dict) and item.get('id') == 'model'
+                                  ] if isinstance(entries, list) else []
+                        selected = models[0] if len(models) == 1 else None
                         if not isinstance(selected, str) or not selected:
                             self.state['model_mismatch'] = True
                             if retry_started:
@@ -604,8 +591,10 @@ class Run:
                                 self._save_model_state()
                                 raise ValueError(f'OpenCode selected {selected} instead of {expected}')
                         else:
-                            if requested_session is not None and worker.session != requested_session:
-                                self.state['model_mismatch'] = bool(retry_started)
+                            if requested_session is not None and (
+                                    worker.session != requested_session
+                                    or options.get('sessionId', requested_session) != requested_session):
+                                self.state['model_mismatch'] = True
                                 if retry_started:
                                     self.state['model_recovery'] = {'count': 1, 'outcome': 'failed'}
                                 self._save_model_state()

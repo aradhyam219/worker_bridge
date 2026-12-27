@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import uuid
 
-from worker_bridge.acp import OpenCode, child_env, tool_cache_env
+from worker_bridge.acp import BROKER_ENV, OpenCode, child_env, tool_cache_env
 from worker_bridge.async_work import drain_to_thread
 from worker_bridge.fixture import git
 from worker_bridge.host_tools import docker_executable
@@ -581,6 +581,8 @@ class IsolatedWorkspace:
         for name, value in tool_cache_env(GUEST_CACHE_DIR, '/workspace', posix_paths=True).items():
             command += ['--env', f'{name}={value}']
         if profile:
+            for name, value in BROKER_ENV.items():
+                command += ['--env', f'{name}={value}']
             command += ['--mount', f'type=volume,source={self.profile_volume},target=/profile']
         if stdin is not None and stdin != subprocess.DEVNULL:
             command += ['-i']

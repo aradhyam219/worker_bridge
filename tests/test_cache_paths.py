@@ -220,6 +220,8 @@ class NativeWorkerCacheTests(ProjectCase):
                 self.assertTrue(root.is_dir())
                 self.assertFalse(root.is_relative_to(self.root.resolve()))
                 self.assertEqual(env['XDG_CACHE_HOME'], str(root))
+                self.assertEqual(env['OPENCODE_DISABLE_FREE_MODELS'], '1')
+                self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')
                 self.assertEqual(env['XDG_CONFIG_HOME'], str(profile / 'config'))
                 self.assertEqual(env['PYTHONPYCACHEPREFIX'], str(root / 'pycache'))
                 if os.name == 'posix':
@@ -240,7 +242,11 @@ class IsolationCommandCacheTests(ProjectCase):
         workspace = isolation.IsolatedWorkspace(self.base)
         with patch.object(isolation, 'docker_executable', lambda **kwargs: 'docker'), \
                 patch.object(asyncio, 'create_subprocess_exec', fake_exec):
+            await workspace.command('worker-bridge-test', workspace.volume, 'agent', profile=True)
+            self.assertIn('OPENCODE_DISABLE_FREE_MODELS=1', captured['args'])
+            self.assertIn('OPENCODE_DISABLE_MODELS_FETCH=1', captured['args'])
             await workspace.command('worker-bridge-test', workspace.volume, 'verify')
+            self.assertNotIn('OPENCODE_DISABLE_FREE_MODELS=1', captured['args'])
         args = captured['args']
         pairs = [args[index + 1] for index, item in enumerate(args) if item == '--env']
         values = dict(pair.split('=', 1) for pair in pairs)
