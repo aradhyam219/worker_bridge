@@ -2073,13 +2073,16 @@ async def supervisor_start(ctx: Context) -> dict:
 
 @app.tool()
 async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, ctx: Context,
-                               checks: list[list[str]] | None = None) -> dict:
+                               checks: list[list[str]] | None = None,
+                               auto_revalidate: bool = False) -> dict:
     """Stage an accepted worker candidate against an exact supervisor HEAD. Review the staged diff before checking it."""
     owner = supervisor(ctx)
+    expected_stage = None
     with project.claim(owner):
         async with dispatch_gate:
             run = get(worker_id, owner)
             snapshot = _run_snapshot(run)
+            worker_base = snapshot.state.get('base')
 
             def work():
                 file, state = supervisor_state(owner)
@@ -2110,9 +2113,21 @@ async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, 
                     if argv not in commands:
                         commands.append(argv)
                 integration.stage(file, state, snapshot, patch, digest, expected_head, commands)
-                return state
+                # Bind the staged fingerprint here, in-thread immediately
+                # after staging, so auto-verification can reject any drift.
+                bound = None
+                staged = state.get('pending') or {}
+                if (auto_revalidate and worker_base != expected_head
+                        and staged.get('status') == 'staged' and not staged.get('commit')
+                        and staged.get('verification') is None
+                        and staged.get('worker_id') == worker_id
+                        and staged.get('sha256') == digest
+                        and staged.get('base') == expected_head):
+                    bound = (worker_id, sha256, expected_head,
+                             integration.fingerprint(state))
+                return state, bound
 
-            state = await drain_to_thread(work)
+            state, bound = await drain_to_thread(work)
             live_evidence = run.state.get('verification') or {}
             pending = state.get('pending') or {}
             if (run.state.get('status') != 'accepted' or live_evidence.get('sha256') != sha256
@@ -2121,16 +2136,35 @@ async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, 
                     or pending.get('sha256') not in (None, sha256)
                     or pending.get('base') not in (None, expected_head)):
                 raise ValueError('Supervisor or candidate revision changed during integration; review the staged revision')
-            return state
+            # Opt-in only, and only for a clean stage atop a changed head:
+            # conflicts (needs_resolution) and same-base stages stay manual.
+            if (bound is not None and pending.get('status') == 'staged'
+                    and not pending.get('commit') and pending.get('verification') is None
+                    and pending.get('worker_id') == worker_id
+                    and pending.get('sha256') == sha256
+                    and pending.get('base') == expected_head):
+                expected_stage = bound
+    if expected_stage is not None:
+        # Gate/claim released above; verification re-acquires both and
+        # rejects any drift from the bound staged revision.
+        return await _start_supervisor_verification(ctx, 120, expected_stage)
+    return state
 
 
 @app.tool()
 async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> dict:
     """Independently verify the staged supervisor tree, including any reviewed conflict resolution."""
+    return await _start_supervisor_verification(ctx, timeout_seconds)
+
+
+async def _start_supervisor_verification(ctx, timeout_seconds, expected_stage=None):
     global integration_check
     owner = supervisor(ctx)
     if timeout_seconds < 1:
         raise ValueError('Set a positive verification deadline')
+    if expected_stage is not None and (not isinstance(expected_stage, tuple)
+                                       or len(expected_stage) != 4):
+        raise ValueError('Staged supervisor revision changed before verification')
     with project.claim(owner):
         async with dispatch_gate:
             def prepare():
@@ -2141,6 +2175,11 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                 if pending is None or pending.get('commit') or (
                         current_task is not None and not current_task.done()):
                     raise ValueError('Stage an integration and finish any running verification first')
+                if expected_stage is not None and (
+                        pending.get('status') != 'staged' or pending.get('verification') is not None
+                        or (pending.get('worker_id'), pending.get('sha256'), pending.get('base'))
+                        != expected_stage[:3]):
+                    raise ValueError('Staged supervisor revision changed before verification')
                 # A native pending candidate on top of this session's isolated
                 # integrations must still be verified in isolation with the pin.
                 pending_isolated = pending.get('execution') == 'isolated'
@@ -2178,7 +2217,12 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                     kwargs.update(execute_command=isolated_check, execution='isolated', image=image)
                 else:
                     kwargs['execution'] = 'native'
-                digest, _ = integration.fingerprint(prepared_state)
+                fingerprint_result = integration.fingerprint(prepared_state)
+                # Same-result comparison covers commands/tree/dirty drift:
+                # the fingerprint binds base, tree, commands and file bytes.
+                if expected_stage is not None and fingerprint_result != expected_stage[3]:
+                    raise ValueError('Staged supervisor revision changed before verification')
+                digest = fingerprint_result[0]
                 from worker_bridge.python_checks import verifier_config
                 kwargs['verifier'] = verifier_config(
                     Path(prepared_state['checkout']), pending['commands'],
@@ -2194,7 +2238,10 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                             state.get('head'), digest)
             if live_task is not None and not live_task.done():
                 raise ValueError('Stage an integration and finish any running verification first')
-            if live_markers != markers:
+            if live_markers != markers or (expected_stage is not None and (
+                    pending.get('status') != 'staged'
+                    or (pending.get('worker_id'), pending.get('sha256'), pending.get('base'))
+                    != expected_stage[:3])):
                 raise ValueError('Supervisor revision changed before verification')
             project.acquire(owner)
             try:
