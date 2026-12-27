@@ -134,13 +134,23 @@ async def _cleanup_await(awaitable):
 
 
 def docker(*args, timeout=60):
+    env = child_env()
+    if args[:1] == ('build',) and os.name == 'posix':
+        # BuildKit needs the host's writable state and proxy during installation.
+        for name in ('BUILDX_CONFIG', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY',
+                     'https_proxy', 'http_proxy', 'no_proxy'):
+            if name in os.environ:
+                env[name] = os.environ[name]
     return subprocess.run(['docker', *args], check=True, capture_output=True,
-                          stdin=subprocess.DEVNULL, timeout=timeout, env=child_env()).stdout.decode().strip()
+                          stdin=subprocess.DEVNULL, timeout=timeout, env=env).stdout.decode().strip()
 
 
 def build_image():
     """Explicit setup step; worker launch never downloads or builds an image."""
-    return docker('build', '--tag', IMAGE, str(ASSETS), timeout=900)
+    options = []
+    if os.name == 'posix' and os.environ.get('SSL_CERT_FILE'):
+        options = ['--secret', f"id=proxy_ca,src={os.environ['SSL_CERT_FILE']}"]
+    return docker('build', *options, '--tag', IMAGE, str(ASSETS), timeout=900)
 
 
 def approved_image(image):
@@ -149,8 +159,9 @@ def approved_image(image):
     try:
         context = json.loads(docker('context', 'inspect'))[0]
         endpoint = context['Endpoints']['docker']['Host']
-        if not endpoint.startswith('npipe:') or os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
-            raise ValueError('Isolated execution requires the local Windows Docker engine')
+        local = endpoint.startswith('npipe:') if os.name == 'nt' else endpoint.startswith('unix:///')
+        if not local or os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
+            raise ValueError('Isolated execution requires the local Docker engine')
         info = json.loads(docker('image', 'inspect', image))[0]
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError('Isolated execution requires a running Linux Docker engine and a prepared image') from error
@@ -358,7 +369,7 @@ def sync_mirror(snapshot, mirror, modes=None):
     if modes is not None:
         for name, mode in modes.items():
             if mode != tracked.get(name, 0o100644):
-                raise ValueError(f'Isolated executable-bit changes cannot be represented by this Windows checkout: {name}')
+                raise ValueError(f'Isolated executable-bit changes cannot be represented by this checkout: {name}')
     for name in sorted(before.keys() - after.keys(), key=lambda name: (-name.count('/'), name)):
         target = mirror / name
         target.unlink()

@@ -2,7 +2,7 @@
 
 **One Codex conversation. A team of coding workers. You stay in control.**
 
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)](docs/SETUP.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20x64-0078D4)](docs/SETUP.md)
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB)](docs/SETUP.md)
 [![Release](https://img.shields.io/github/v/tag/aradhyam219/worker_bridge?label=release)](https://github.com/aradhyam219/worker_bridge/tags)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](LICENSE)
@@ -78,9 +78,11 @@ Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_c
 
 ## Getting started
 
-> **Requirements:** Windows x64, Python 3.11, Git, Node.js/npm, Codex and an OpenRouter API key. See the [setup manual](docs/SETUP.md) for installation, credentials, migration and troubleshooting.
+Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. Only live workers need an OpenRouter API key.
 
-### 1. Install
+**Linux** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout. The tagged Windows plugin below predates Linux support.
+
+### 1. Install the Windows plugin
 
 ```powershell
 codex plugin marketplace add aradhyam219/worker_bridge --ref v1.1.0
@@ -123,13 +125,13 @@ Worker Bridge supports two execution modes. You can choose the boundary that fit
 | | Native (default) | Isolated (opt-in) |
 | --- | --- | --- |
 | Workspace | Independent Git worktree | Independent Docker clone |
-| Execution | Windows user authority | Nonroot Linux container with resource limits |
+| Execution | Host user authority | Nonroot Linux container with resource limits |
 | Network | Host access for permitted code | No direct network; scoped inference relay |
 | Verification | Independent candidate checks | Checks in fresh isolated snapshots |
 
 Native mode is trusted execution. Use trusted repositories, commands and providers. Isolated mode requires a prepared, pinned Linux Docker image and uses no host mounts. It never silently falls back to native execution. See the [setup guide](docs/SETUP.md) for supported repository layouts, resource configuration and export recovery.
 
-Credentials are stored in Windows Credential Manager. The local broker makes authenticated requests to OpenRouter. Upstream cancellation and billing depend on the provider route.
+The supervisor reads its credential from Windows Credential Manager or from the Linux environment. The local broker makes authenticated requests to OpenRouter. Upstream cancellation and billing depend on the provider route.
 
 ## Tested through real delegation
 
@@ -190,7 +192,7 @@ Those counts are reported separately from worker usage, and any overlap between 
 
 ## Local reproduction
 
-From this workspace, with Windows x64, Python 3.11, npm, and Git available:
+For Linux, follow the [source development instructions](docs/SETUP.md#linux-x64). From this workspace, with Windows x64, Python 3.11, npm, and Git available:
 
 ```powershell
 npm install --prefix .runtime --no-audit --no-fund --ignore-scripts --no-package-lock @opencode/cli-windows-x64@2.4.5

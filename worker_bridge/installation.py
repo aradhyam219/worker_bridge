@@ -30,5 +30,10 @@ def require_active_release():
 
 
 RUNTIME = data_directory()
+if SOURCE and sys.platform == 'linux' and 'WORKER_BRIDGE_HOME' not in os.environ:
+    HOME = RUNTIME
 DEPENDENCIES = RUNTIME if SOURCE else Path(sys.prefix) / 'runtime'
-EXE = DEPENDENCIES / 'node_modules/@opencode/cli-windows-x64/bin/opencode.exe'
+if sys.platform == 'linux':
+    EXE = DEPENDENCIES / 'node_modules/@opencode/cli-linux-x64/bin/opencode'
+else:
+    EXE = DEPENDENCIES / 'node_modules/@opencode/cli-windows-x64/bin/opencode.exe'

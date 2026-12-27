@@ -6,7 +6,7 @@ import uuid
 from tests.mcp_stop_probe import connection
 from worker_bridge.acp import RUNTIME
 from worker_bridge.fixture import REPO
-from worker_bridge.windows import process_running
+from worker_bridge.host import process_running
 
 
 async def call(client, name, request_id, *, owner='supervisor-a', **arguments):

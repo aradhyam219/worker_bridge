@@ -13,7 +13,11 @@ from worker_bridge.installation import HOME, RUNTIME, EXE
 
 
 def credential(action, *, allow_unresolved=False):
-    from worker_bridge.windows import read_key, save_key, remove_key, LEGACY_TARGET
+    from worker_bridge.host import read_key
+    if sys.platform == 'win32':
+        from worker_bridge.windows import save_key, remove_key, LEGACY_TARGET
+    elif action != 'check':
+        raise ValueError('Manage OPENROUTER_API_KEY in the Linux supervisor environment')
     from worker_bridge.live_gateway import key_metadata
     if action in ('set', 'remove') and not allow_unresolved:
         from worker_bridge.live_gateway import read_usage
@@ -43,7 +47,7 @@ def credential(action, *, allow_unresolved=False):
 
 
 def doctor():
-    from worker_bridge.windows import read_key
+    from worker_bridge.host import read_key
     from worker_bridge import server
     try:
         read_key()
@@ -52,6 +56,7 @@ def doctor():
         saved = False
     profile = HOME / 'diagnostics'
     env = {**os.environ, **{f'XDG_{name.upper()}_HOME': str(profile / name) for name in ('cache', 'config', 'data', 'state')}}
+    env.pop('OPENROUTER_API_KEY', None)
     executable = subprocess.run([str(EXE), '--version'], env=env, capture_output=True, text=True, timeout=15) if EXE.is_file() else None
     result = {'version': version('worker-bridge'), 'python': sys.executable, 'data': str(RUNTIME),
               'git': shutil.which('git'), 'opencode': executable.stdout.strip() if executable and executable.returncode == 0 else None,
@@ -124,7 +129,7 @@ def main():
             from worker_bridge.register import register
             print(register(args.repository, replace=args.replace))
         elif args.command == 'credentials':
-            if args.action == 'check':
+            if args.action == 'check' or sys.platform == 'linux':
                 credential(args.action)
             else:
                 from worker_bridge.server import lock_file
@@ -137,6 +142,7 @@ def main():
             print(Path(__file__).with_name('protocol.md').read_text(encoding='utf-8'))
         elif args.command == 'smoke':
             from worker_bridge.server import lock_file
+            HOME.mkdir(parents=True, exist_ok=True)
             with lock_file(HOME / 'setup.lock'):
                 smoke()
         elif args.command == 'build-isolation':

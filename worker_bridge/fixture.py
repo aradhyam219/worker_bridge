@@ -1,10 +1,11 @@
 import asyncio
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 from worker_bridge.acp import RUNTIME, child_env
-from worker_bridge.windows import ProcessJob
+from worker_bridge.host import ManagedProcess
 
 
 FIXTURE = Path(__file__).resolve().parent / 'fixtures'
@@ -18,7 +19,9 @@ CLICK_CHECK_SOURCE = FIXTURE / 'click_pilot_checks.py'
 
 
 def git(cwd, *args, env=None, raw=False, input_bytes=None):
-    result = subprocess.run(['git', '-c', 'core.hooksPath=NUL', '-C', str(cwd), *args],
+    env = dict(os.environ if env is None else env)
+    env.pop('OPENROUTER_API_KEY', None)
+    result = subprocess.run(['git', '-c', f'core.hooksPath={os.devnull}', '-C', str(cwd), *args],
                             check=True, input=input_bytes,
                             stdin=subprocess.DEVNULL if input_bytes is None else None, capture_output=True,
                             encoding=None if raw else 'utf-8', timeout=30, env=env)
@@ -43,7 +46,7 @@ def checkout(destination):
 
 
 def baseline_file(cwd, base, name):
-    return subprocess.check_output(['git', '-C', str(cwd), 'show', f'{base}:{name}'], stdin=subprocess.DEVNULL, timeout=10)
+    return git(cwd, 'show', f'{base}:{name}', raw=True)
 
 
 def checkout_click(destination):
@@ -78,13 +81,12 @@ async def verify(cwd, base, *, click_trial=False):
 
 
 async def verify_command(cwd, argv, timeout=120, log=None):
-    job = ProcessJob()
+    job = ManagedProcess()
     process = None
     try:
-        process = await asyncio.create_subprocess_exec(*argv,
+        process = await job.start(*argv,
             cwd=cwd, env=child_env(), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT)
-        job.attach(process.pid)
         if log is None:
             output = (await asyncio.wait_for(process.communicate(), timeout))[0].decode(errors='replace').strip()
         else:
@@ -101,10 +103,11 @@ async def verify_command(cwd, argv, timeout=120, log=None):
     finally:
         job.close()
         if process and process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
+            if os.name == 'nt':
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
             await process.wait()
     return {'passed': process.returncode == 0, 'exit_code': process.returncode,
             'output': output}

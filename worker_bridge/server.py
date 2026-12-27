@@ -5,13 +5,13 @@ from contextlib import contextmanager
 from decimal import Decimal
 import hashlib
 import json
-import msvcrt
 from pathlib import Path
 import sys
 import time
 import uuid
 from importlib.metadata import version, PackageNotFoundError
 
+from worker_bridge.host import lock, strict_key
 from worker_bridge.acp import OpenCode, RUNTIME
 from worker_bridge.installation import SOURCE, HOME, require_active_release
 from worker_bridge.fixture import (CLICK_CHECK, CLICK_EDIT, CLICK_TEST, check_click_verifier,
@@ -85,7 +85,7 @@ def project_prompt(instruction, guidance, request_bytes):
 def lock_file(path):
     stream = path.open('a+b')
     try:
-        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        lock(stream)
     except OSError:
         stream.close()
         raise ValueError('Another bridge process owns the running pilot') from None
@@ -889,8 +889,7 @@ async def worker_privacy(ctx: Context, policy: dict | None = None) -> dict:
             if 'strict_key_fingerprint' in policy:
                 raise ValueError('Credential fingerprints are assigned by the bridge')
             if policy.get('strict_account_confirmed'):
-                from worker_bridge.windows import pilot_key
-                policy = {**policy, 'strict_key_fingerprint': hashlib.sha256(pilot_key().encode()).hexdigest()}
+                policy = {**policy, 'strict_key_fingerprint': hashlib.sha256(strict_key().encode()).hexdigest()}
             result = save_project_policy(file, policy)
         return {key: value for key, value in result.items() if key != 'strict_key_fingerprint'}
 

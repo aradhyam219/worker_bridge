@@ -66,7 +66,7 @@ async def main():
                     prompt.cancel()
                     await asyncio.gather(prompt, return_exceptions=True)
         pids = [int((cwd / name).read_text()) for name in ('parent.pid', 'child.pid')]
-        from worker_bridge.windows import process_running
+        from worker_bridge.host import process_running
         for _ in range(30):
             if not any(process_running(pid) for pid in pids):
                 break

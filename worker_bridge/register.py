@@ -43,6 +43,8 @@ def register(path, *, replace=False):
         from worker_bridge.installation import HOME
         settings['args'].insert(0, '-I')
         settings['env'] = {'WORKER_BRIDGE_HOME': HOME.as_posix()}
+    if sys.platform == 'linux':
+        settings['env_vars'] = ['OPENROUTER_API_KEY']
     configured = tomllib.loads(existing).get('mcp_servers', {}).get(NAME)
     if configured == settings:
         return destination

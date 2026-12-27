@@ -6,7 +6,7 @@ import os
 import sys
 
 from worker_bridge.acp import ROOT, RUNTIME
-from worker_bridge.windows import process_running
+from worker_bridge.host import process_running
 
 
 @asynccontextmanager

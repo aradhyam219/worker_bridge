@@ -2,14 +2,16 @@
 import hashlib
 import os
 import re
+import shlex
 import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 
 from worker_bridge.fixture import git
+from worker_bridge.installation import RUNTIME
 
 
-WORKTREES = Path.home() / '.codex' / 'worktrees'
+WORKTREES = (Path.home() / '.codex' if os.name == 'nt' else RUNTIME) / 'worktrees'
 PROTECTED = ('.git', '.codex', '.agents', '.aws')
 PYTEST_CACHE_FILES = {
     '.gitignore', 'CACHEDIR.TAG', 'README.md', 'v/cache/lastfailed',
@@ -43,7 +45,7 @@ def edit_scope(paths):
 
 def command_text(argv):
     # OpenCode matches the scanner's command string. Independent verification uses argv directly.
-    return subprocess.list2cmdline(argv)
+    return subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv)
 
 
 def check_commands(commands):
@@ -148,14 +150,15 @@ def candidate(cwd, base, paths, commands, index):
         raise ValueError('Worker base revision changed')
     status = cleanup_generated_artifacts(cwd)
     changed = set()
-    files = {path.casefold() for path in paths if not path.endswith('/')}
-    directories = tuple(path.casefold() for path in paths if path.endswith('/'))
+    normalize = str.casefold if os.name == 'nt' else str
+    files = {normalize(path) for path in paths if not path.endswith('/')}
+    directories = tuple(normalize(path) for path in paths if path.endswith('/'))
     for record in status:
         if not record:
             continue
         name = record[3:]
-        normalized = name.casefold()
-        if (any(part in PROTECTED for part in normalized.split('/'))
+        normalized = normalize(name)
+        if (any(part in PROTECTED for part in name.casefold().split('/'))
                 or not (normalized in files or normalized.startswith(directories))
                 or record[:2] not in (' M', ' D', '??')):
             raise ValueError(f'Worker produced a change outside the allowed scope: {name!r}')

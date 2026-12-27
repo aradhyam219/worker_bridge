@@ -19,7 +19,7 @@ from worker_bridge.provider import MODEL
 from worker_bridge.privacy import (assert_route_privacy, normalize_policy,
                                    provider_policy, route_retention)
 from worker_bridge.telemetry import prompt_diagnostics
-from worker_bridge.windows import pilot_key
+from worker_bridge.host import pilot_key
 
 
 ORIGIN = 'https://openrouter.ai/api/v1'

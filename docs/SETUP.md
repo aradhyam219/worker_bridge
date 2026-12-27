@@ -2,7 +2,51 @@
 
 This guide is for a person or a Codex instance starting with no previous Worker Bridge experience. Follow it from the exact release you intend to install. Worker Bridge lets Codex supervise external coding workers through OpenCode and OpenRouter. Workers run locally in isolated Git worktrees. Codex assigns, reviews, verifies, integrates and reports their work. The [operating protocol](../worker_bridge/protocol.md) governs that workflow.
 
-## 1. Check the computer and permissions
+## Linux x64
+
+Use this checkout with Python 3.11 (including venv and pip), Git, Node.js/npm and a Linux kernel with pidfd support (5.3 or newer), procfs and child subreapers. Use a local filesystem with working file locks. Docker with BuildKit and a local Unix socket is optional for isolated workers.
+
+### Install and check
+
+From the repository root, run the following in Bash. Use a private writable directory for the installation and worker data. The smoke test uses real OpenCode 2.4.5 with a scripted local provider and needs no API key.
+
+```bash
+bridge_home="$HOME/WorkerBridge"
+python3.11 scripts/setup.py --home "$bridge_home"
+python3.11 "$bridge_home/launch.py" doctor
+python3.11 "$bridge_home/launch.py" smoke
+```
+
+To connect a separate trusted Git repository, run `python3.11 "$bridge_home/launch.py" register /absolute/path/to/project`. Review the project-local MCP entry and reopen Codex in that repository. Check that `project_status` identifies the intended repository. Run setup again to update, then refresh registration with `--replace`. Use the same `--home` with setup's `--rollback` option to select the previous installed release.
+
+### Credentials and execution
+
+For live use, configure `OPENROUTER_API_KEY` through your secret manager for the process launching the supervisor. In Codex Cloud, use a personal network secret with HTTPS destination `openrouter.ai`. Registration writes only the variable name. Never paste a key into chat, project config or shell arguments. Run `python3.11 "$bridge_home/launch.py" credentials check` to request key metadata without generating completions. The doctor checks local presence only. Manage rotation and removal outside the bridge, after settling outstanding charges. Restart the supervisor after changes. A proxy placeholder cannot establish a stable key fingerprint for strict ZDR.
+
+Native mode is trusted execution with the host user's privileges. The bridge filters the key from worker and verifier environments. Same-user processes can still access host resources. A separate Linux guard monitors the supervisor pipe and reaps descendants on exit, cancellation or loss of the supervisor. Worktrees live under the bridge data directory in `worktrees/`.
+
+For isolation, run `python3.11 "$bridge_home/launch.py" build-isolation` and explicitly select isolated mode via `worker_execution`. Behind a TLS proxy, set `SSL_CERT_FILE` to the trusted CA bundle for the build. BuildKit mounts it only for the download step. The runner rejects remote Docker endpoints and explicit `DOCKER_HOST` or `DOCKER_CONTEXT` overrides.
+
+### Develop from source
+
+In the prepared cloud environment, activate `/workspace/.bridge/bin/activate` with `source` in the repository root. To reproduce the editable install elsewhere, run the first four commands below. The remaining checks exercise the supervisor without paid inference.
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+npm install --prefix .runtime --ignore-scripts --no-audit --no-fund --no-package-lock --no-save @opencode/cli-linux-x64@2.4.5
+worker-bridge doctor
+python -m unittest discover -s tests
+python -m tests.privacy_skills
+worker-bridge smoke
+python -m tests.project_bridge
+python -m tests.parallel_recovery
+```
+
+For Docker integration coverage, run `worker-bridge build-isolation`, then `python -m tests.isolated_backend` and `python -m tests.isolated_project`.
+
+## 1. Check the Windows computer and permissions
 
 The first release supports Windows x64 with Python 3.11, Git, Node.js/npm and a local Codex desktop or CLI environment. Check these from a PowerShell terminal:
 
@@ -14,7 +58,7 @@ npm.cmd --version
 codex --version
 ```
 
-If the Python launcher is installed, `py -3.11 --version` is also suitable. Install missing prerequisites with the user's authorized package manager or their official installers. Use Python 3.11 x64 for the installation commands below. On a managed work PC, check that the workspace allows local MCP servers and external inference on the relevant code. Ask an administrator to resolve restrictions. The package currently requires Windows process jobs and Credential Manager. macOS, Linux and Windows ARM64 remain unverified and unsupported by this release.
+If the Python launcher is installed, `py -3.11 --version` is also suitable. Install missing prerequisites with the user's authorized package manager or their official installers. Use Python 3.11 x64 for the installation commands below. On a managed work PC, check that the workspace allows local MCP servers and external inference on the relevant code. Ask an administrator to resolve restrictions. Windows uses Job Objects and Credential Manager. macOS and Windows ARM64 remain unsupported.
 
 ## 2. Install the plugin and engine
 

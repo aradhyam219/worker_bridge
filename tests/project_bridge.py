@@ -185,11 +185,12 @@ async def main():
                 assert group['costs']['total'] == totals['total']
                 assert (await invoke('worker_extend', worker_id=worker, extra_requests=1,
                                      extra_seconds=30))['request_limit'] == 6
+                # Keep the worker running until the competing server has started.
+                async with connection(entry) as competitor:
+                    error = await rejected(competitor, 'worker_list', 2, owner='another-chat')
+                    assert 'Another bridge process owns' in error, error
             finally:
                 release.set()
-            async with connection(entry) as competitor:
-                error = await rejected(competitor, 'worker_list', 2, owner='another-chat')
-                assert 'Another bridge process owns' in error, error
             await ready(worker)
             async with connection(entry) as competitor:
                 error = await rejected(competitor, 'worker_start_project', 2, owner='another-chat',
@@ -293,7 +294,7 @@ async def main():
                     while True:
                         group = await invoke('worker_wait_group', worker_ids=[aborted], seconds=0)
                         accounting = group['workers'][0]['accounting']
-                        if accounting['missing_cost'] == 1:
+                        if accounting['missing_cost'] == 1 and accounting['requests_without_generation_id'] == 0:
                             break
                         await asyncio.sleep(0.1)
                 assert accounting['requests_without_generation_id'] == 0

@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from worker_bridge.windows import ProcessJob
+from worker_bridge.host import ManagedProcess
 from worker_bridge.installation import ROOT, RUNTIME, EXE
 
 
@@ -26,24 +26,19 @@ class OpenCode:
 
     async def __aenter__(self):
         env = child_env()
+        if os.name == 'posix':
+            env['HOME'] = str(self.profile)
         env.update({f'XDG_{name.upper()}_HOME': str(self.profile / name)
                     for name in ('cache', 'config', 'data', 'state')})
         env.update(OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_CLAUDE_CODE='1')
-        self.job = ProcessJob()
+        self.job = ManagedProcess()
         try:
-            self.process = await asyncio.create_subprocess_exec(
+            self.process = await self.job.start(
                 str(EXE), 'acp', cwd=self.cwd, env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
-                creationflags=0x08000000,  # CREATE_NO_WINDOW
+                creationflags=0x08000000 if os.name == 'nt' else 0,  # CREATE_NO_WINDOW
             )
-            try:
-                self.job.attach(self.process.pid)
-            except OSError:
-                if self.process.returncode is None:
-                    self.process.kill()
-                    await self.process.wait()
-                raise
         except BaseException:
             self.job.close()
             raise

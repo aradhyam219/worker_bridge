@@ -35,6 +35,12 @@ class ArtifactTests(unittest.TestCase):
     def fingerprint(self, paths=None):
         return candidate(self.root, self.base, paths or ['app.py'], [['python', 'verify.py']], self.index)
 
+    @unittest.skipUnless(os.name == 'posix', 'Case-sensitive checkout required')
+    def test_case_variant_is_out_of_scope(self):
+        self.write('App.py', 'VALUE = 2')
+        with self.assertRaisesRegex(ValueError, 'outside the allowed scope'):
+            self.fingerprint(['app.py'])
+
     def test_known_artifacts_preserve_candidate_and_are_removed(self):
         self.write('app.py', 'VALUE = 2\n')
         before = self.fingerprint()
@@ -102,6 +108,7 @@ class ArtifactTests(unittest.TestCase):
         self.assertTrue(target.exists())
         self.assertEqual(target.read_text(), 'private')
 
+    @unittest.skipUnless(os.name == "nt", "Windows junctions require NTFS")
     def test_junction_artifact_ancestor_is_preserved(self):
         import _winapi
 
