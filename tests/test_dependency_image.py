@@ -43,6 +43,7 @@ class DependencyImageExampleTests(unittest.TestCase):
         self.assertLess(root_at, install_at)
         self.assertLess(install_at, restored_at)
         self.assertLess(copied_at, restored_at)
+        self.assertIn("chmod 0755 /opt/worker-bridge-example", self.dockerfile[copied_at:restored_at])
         self.assertEqual(self.dockerfile.count("USER 65532:65532"), 1)
         self.assertGreater(restored_at, root_at)
         for token in ("docker.sock", "--privileged"):
