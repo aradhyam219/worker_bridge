@@ -21,6 +21,7 @@ class DependencyImageExampleTests(unittest.TestCase):
         cls.requirements = read(EXAMPLE / "requirements.txt")
         cls.example_test = read(EXAMPLE / "test_dependency.py")
         cls.doc = read(ROOT / "docs" / "ISOLATION.md")
+        cls.workflow = read(ROOT / ".github" / "workflows" / "bridge.yml")
         isolation = read(ROOT / "worker_bridge" / "isolation.py")
         match = re.search(r"IMAGE = '([^']+)'", isolation)
         cls.default_image = match.group(1) if match else ""
@@ -73,6 +74,31 @@ class DependencyImageExampleTests(unittest.TestCase):
         self.assertIn("unittest.main()", self.example_test)
         for token in ("socket", "urllib", "requests", "http.client"):
             self.assertNotIn(token, self.example_test)
+
+    def test_ci_builds_and_runs_example_offline_on_linux_after_build_isolation(self):
+        workflow = self.workflow
+        step_at = workflow.index("Test offline dependency image example")
+        step = workflow[step_at:]
+        build_isolation_at = workflow.index("python -m worker_bridge.cli build-isolation")
+        download_at = step.index("python -m pip download")
+        build_at = step.index("docker build --network=none")
+        uid_at = step.index("os.geteuid() == 65532")
+        run_at = step.index("/opt/worker-bridge-example/test_dependency.py")
+        self.assertLess(build_isolation_at, step_at)
+        self.assertLess(download_at, build_at)
+        self.assertLess(build_at, uid_at)
+        self.assertLess(uid_at, run_at)
+        self.assertIn("if: runner.os == 'Linux'", step)
+        self.assertIn("python -m tests.isolated_backend", workflow[:step_at])
+        self.assertIn("python -m tests.isolated_project", workflow[:step_at])
+        self.assertIn("$RUNNER_TEMP/worker-bridge-example", step)
+        self.assertIn('--require-hashes', step)
+        self.assertIn("-r examples/isolation/requirements.txt", step)
+        self.assertIn('-d "$example_context/wheels"', step)
+        self.assertIn(f"--build-arg BASE_IMAGE={self.default_image}", step)
+        self.assertIn("docker run --rm --network=none", step)
+        self.assertIn("assert os.geteuid() == 65532", step)
+        self.assertNotIn("--user", step)
 
     def test_docs_describe_offline_staging_and_cli_flow(self):
         self.assertIn("worker-bridge build-isolation", self.doc)
