@@ -152,7 +152,7 @@ Source material sits in `docs/POST_PORT_REVIEW.md` under proposed order items 4 
 ### Operational reliability follow-up
 
 - [ ] Reproduce unexpected OpenCode model selection under concurrent startup and resume. The guarded retry limits the impact. The original cause remains unconfirmed.
-- [ ] Evaluate resource-aware dispatch on slow Docker storage. Verify that cleanup after a crash can prove ownership and preserve unexported work before removing abandoned resources.
+- [ ] Benchmark opt-in startup admission on slow Docker storage. Verify that cleanup after a crash can prove ownership and preserve unexported work before removing abandoned resources.
 - [ ] Test interrupted provider and verifier sessions. Reuse the exact candidate for verification and require settled accounting before considering any further inference. Leave ambiguous charges and overlapping intent to the supervisor.
 - [ ] Measure supervisor API-equivalent cost through acceptance in the paired pilot, including retries, correction and integration review. Check for missed defects alongside savings.
 
@@ -194,6 +194,8 @@ Use this format for new entries.
 - [ ] **Windows / cancellation.** Start dispatch beside a healthy worker. Interrupt the dispatch call. Confirm failed dispatch cleanup finishes without abandoning a started mutation. Confirm cancellation of a group wait interrupts owned work. Confirm guest watchdog cleanup after a real disconnect.
 
 #### Operational reliability
+
+- [ ] **Windows / recovery automation.** Exercise process exit before and after prompt dispatch, startup queue cancellation, verifier marker file locks across processes, toolkit reconnects and clean-stage revalidation on an advanced revision.
 
 - [ ] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
 - [ ] **Windows / Docker Desktop.** Exercise cold start, guest exit before readiness, cancellation and delayed volume release. Confirm preserved work survives and unrelated containers stay untouched.

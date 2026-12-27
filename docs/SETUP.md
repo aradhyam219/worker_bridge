@@ -286,3 +286,7 @@ To adopt the original source installation on the same PC, stop the old bridge ch
 | `export_pending` blocks acceptance/release | The prompt outcome is preserved while export is pending. Retry export until it succeeds before accepting; discard an unexported failed/cancelled candidate only with explicit `discard_unexported` + `discard_reason` (or the explicit `supervisor_close` discard option) — never silently. |
 
 For more diagnosis, use the actual command failure and local logs. Preserve private code and credentials when sharing support information. Runtime records and user data stay local. In the default `native` mode, workers execute permitted commands with the Windows user's authority; use trusted repositories and commands. Explicit `isolated` mode instead runs Linux Docker workers in independent clones with no host mounts and no network except the scoped stdio inference broker, subject to the isolated limitations above. The supervisor should retrieve current public documentation as necessary.
+
+## Concurrent startup
+
+Set `WORKER_BRIDGE_STARTUP_SLOTS` before registering the project and launching Codex. Use `auto` for a per-server limit of one startup per two available CPUs (minimum one) or a positive integer for a specific limit. Re-register existing projects to pass this variable through MCP. Leave it unset for unchanged concurrency. The limit covers initialization through session selection. Waiting counts against the worker deadline. Inference and verification can still run concurrently.

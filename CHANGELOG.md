@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Recovery automation
+
+- Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.
+- Retry transient Docker verifier setup failures before check execution. Reclaim abandoned verification volumes on subsequent checks in the same project when host locks, labels and Docker usage agree. Keep persistent workspaces and profiles.
+- Add opt-in startup scheduling and automatic verification for clean integrations on advanced revisions. Reviewed commits remain explicit.
+
 ### Operational reliability and supervision
 
 This work is separate from the Linux port.
