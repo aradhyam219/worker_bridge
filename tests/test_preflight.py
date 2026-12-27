@@ -16,7 +16,7 @@ from worker_bridge.preflight import PreflightError
 from worker_bridge.preflight import scan_repository
 
 FAKE_OPENROUTER = 'sk-or-v1-' + 'a' * 64
-FAKE_PRIVATE_HEADER = '-----BEGIN RSA PRIVATE KEY-----'
+FAKE_PRIVATE_HEADER = '-----BEGIN RSA ' + 'PRIVATE KEY-----'
 FAKE_PRIVATE_BODY = 'ZmFrZXBvbGlzaGVyZXZhbHVl'
 FAKE_AWS = 'AKIA' + 'B' * 16
 

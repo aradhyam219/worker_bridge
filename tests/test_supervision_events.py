@@ -47,7 +47,7 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(time.monotonic() - start, 0.8)
         self.assertGreater(self.run.lease_until, time.monotonic())
         self.assertEqual(result['events'], [])
-        self.assertNotIn('progress', result['workers'][0])
+        self.assertEqual(result['workers'][0]['progress'], 'Reading file')
 
     async def test_ready_event_and_review_window(self):
         await server.worker_wait_group(self.ctx, seconds=0)
