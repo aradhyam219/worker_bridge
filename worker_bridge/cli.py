@@ -167,8 +167,9 @@ def _policy_locked(args, root, project_id, runs):
     else:
         from worker_bridge import integration
         from worker_bridge.approvals import require_approval_when_protected
+        from worker_bridge.isolation import IMAGE
         file = runs / 'execution.json'
-        current = integration.load(file) or {'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5'}
+        current = integration.load(file) or {'mode': 'native', 'image': IMAGE}
         candidate = dict(current)
         if args.mode is not None:
             candidate['mode'] = args.mode

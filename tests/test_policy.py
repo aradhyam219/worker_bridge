@@ -410,7 +410,9 @@ class PromoteApprovalTests(unittest.TestCase):
                                    capture_output=True, text=True).stdout.strip()
         branch = subprocess.run(['git', 'symbolic-ref', 'HEAD'], cwd=self.repo, check=True,
                                 capture_output=True, text=True).stdout.strip()
-        self.state = {'destination': str(self.repo), 'destination_branch': branch,
+        self.state = {'owner': 'owner', 'checkout': str(self.repo), 'branch': branch,
+                      'destination': str(self.repo), 'destination_branch': branch,
+                      'base': self.head, 'head': self.head, 'pending': None,
                       'integrated': [{'commit': self.head}], 'promoted': None}
         self.file = self.repo.parent / 'supervisor.json'
 

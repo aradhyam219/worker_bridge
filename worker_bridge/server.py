@@ -980,8 +980,9 @@ async def worker_execution(ctx: Context, mode: str | None = None, image: str | N
 
 
 def load_execution_policy():
+    from worker_bridge.isolation import IMAGE
     return integration.load(RUNS / 'execution.json') or {
-        'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5-verifier1'}
+        'mode': 'native', 'image': IMAGE}
 
 
 def open_supervisor_state():

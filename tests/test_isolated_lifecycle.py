@@ -420,6 +420,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_execution_stores_isolated_resources(self):
         saved = {}
+        current = {'mode': 'native', 'image': isolation.IMAGE}
         patches = [
             mock.patch.object(server, 'supervisor', return_value='owner'),
             mock.patch.object(server, 'PROJECT_ROOT', self.root),
@@ -427,8 +428,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.claim_patch(),
             mock.patch.object(server, 'claim_project_work', lambda owner: None),
             mock.patch.object(server, 'selected_runs', return_value=[]),
-            mock.patch.object(server, 'load_execution_policy',
-                              return_value={'mode': 'native', 'image': 'img:0'}),
+            mock.patch.object(server, 'load_execution_policy', lambda: dict(current)),
             mock.patch.object(server.integration, 'save',
                               lambda file, policy: saved.update(policy)),
             mock.patch.object(isolation, 'resolve_image', lambda image: image),
@@ -436,14 +436,29 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        policy = await server.worker_execution(mock.Mock(), mode='isolated', image='img:1',
+        policy = await server.worker_execution(mock.Mock(), mode='isolated', image=isolation.IMAGE,
                                                isolated_resources={'memory_mb': 4096})
         expected = {'cpu': 2.0, 'memory_mb': 4096, 'tmpfs_mb': 512}
         self.assertEqual(policy['isolated_resources'], expected)
         self.assertEqual(saved['isolated_resources'], expected)
-        defaults = await server.worker_execution(mock.Mock(), mode='isolated', image='img:1')
+        defaults = await server.worker_execution(mock.Mock(), mode='isolated')
+        self.assertEqual(defaults['image'], isolation.IMAGE)
         self.assertEqual(defaults['isolated_resources'],
                          {'cpu': 2.0, 'memory_mb': 2048, 'tmpfs_mb': 512})
+        # Unauthorized changes are refused without approval: a custom image
+        # (even on first opt-in) and a downgrade from isolated to native.
+        saved.clear()
+        with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
+            await server.worker_execution(mock.Mock(), mode='isolated', image='img:1')
+        current.update(mode='isolated',
+                       isolated_resources={'cpu': 2.0, 'memory_mb': 2048, 'tmpfs_mb': 512})
+        with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
+            await server.worker_execution(mock.Mock(), mode='native')
+        with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
+            await server.worker_execution(mock.Mock(), mode='isolated', image='img:1')
+        self.assertEqual(saved, {})
+        current.update(mode='native')
+        current.pop('isolated_resources', None)
         with self.assertRaisesRegex(ValueError, 'only available for isolated'):
             await server.worker_execution(mock.Mock(), mode='native',
                                           isolated_resources={'memory_mb': 4096})

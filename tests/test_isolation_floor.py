@@ -78,6 +78,16 @@ def write_json(path, value):
     return path
 
 
+def supervisor_record(root, **overrides):
+    """Complete supervisor record satisfying state_store validation."""
+    root = Path(root)
+    record = {'owner': 'owner', 'checkout': str(root), 'branch': 'refs/heads/codex/supervisor-test',
+              'destination': str(root), 'destination_branch': 'refs/heads/main',
+              'base': 'b' * 40, 'head': 'b' * 40, 'pending': None, 'integrated': []}
+    record.update(overrides)
+    return record
+
+
 def make_run(root, name='run', **overrides):
     directory = Path(root) / name
     cwd = Path(root) / f'{name}-checkout'
@@ -206,11 +216,20 @@ class IntegrationFloorTests(unittest.TestCase):
 
     def test_start_of_existing_open_session_infers_pin_on_restart(self):
         with tempfile.TemporaryDirectory() as temp:
-            file = Path(temp) / 'runs' / 'supervisor.json'
-            write_json(file, {'owner': 'owner', 'closed': False,
-                              'branch': 'refs/heads/codex/s', 'checkout': temp,
-                              'integrated': [iso_row()], 'pending': None})
-            state = integration.start(Path(temp), file, 'owner')
+            root = Path(temp)
+            repo = root / 'repo'
+            repo.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            (repo / 'app.py').write_text('VALUE = 1\n', encoding='utf-8')
+            git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', 'app.py')
+            git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'one')
+            head = git(repo, 'rev-parse', 'HEAD')
+            branch = git(repo, 'symbolic-ref', 'HEAD')
+            file = root / 'runs' / 'supervisor.json'
+            write_json(file, supervisor_record(repo, closed=False, branch=branch,
+                                               destination_branch=branch, base=head, head=head,
+                                               integrated=[iso_row(commit=head)]))
+            state = integration.start(repo, file, 'owner')
             self.assertEqual(state['isolation_image'], 'img:A')
             saved = json.loads(file.read_text(encoding='utf-8'))
             self.assertEqual(saved['isolation_image'], 'img:A')
@@ -250,7 +269,8 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         # Native-default project, but this open session already integrated img:A.
         write_json(self.runs / 'supervisor.json',
-                   {'owner': 'owner', 'pending': None, 'integrated': [iso_row(commit='h' * 40)]})
+                   supervisor_record(self.root, base='h' * 40, head='h' * 40,
+                                     integrated=[iso_row(commit='h' * 40)]))
 
     def tool_patches(self, run):
         return [mock.patch.object(server, 'get', return_value=run),
@@ -317,10 +337,8 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
                               return_value={'request_bytes': 100000}),
             mock.patch.object(server, 'resolve_skill_guidance', return_value=({}, {})),
             # The workspace already loaded at dispatch carries the open session.
-            mock.patch.object(server.integration, 'load', return_value={
-                'closed': False, 'head': 'b' * 40, 'branch': 'refs/heads/codex/s',
-                'checkout': str(self.root), 'pending': None,
-                'integrated': [iso_row(commit='b' * 40)]}),
+            mock.patch.object(server.integration, 'load', return_value=supervisor_record(
+                self.root, integrated=[iso_row(commit='b' * 40)])),
             mock.patch.object(server.integration, 'recover', lambda file, state: None),
             mock.patch.object(server.integration, 'head', lambda state: 'b' * 40),
             mock.patch.object(git_project, 'checkout_project', checkout),
@@ -353,8 +371,9 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
         # Closing ended the floor: with a closed supervisor file, a native
         # worker may be accepted under the (native) project policy again.
         write_json(self.runs / 'supervisor.json',
-                   {'owner': 'owner', 'closed': True, 'pending': None,
-                    'isolation_image': 'img:A', 'integrated': [iso_row(commit='h' * 40)]})
+                   supervisor_record(self.root, closed=True, base='h' * 40, head='h' * 40,
+                                     isolation_image='img:A',
+                                     integrated=[iso_row(commit='h' * 40)]))
         run = make_run(self.root)
         run.candidate = mock.Mock(return_value=(b'patch', 'a' * 64))
         for patcher in self.tool_patches(run):
