@@ -7,7 +7,9 @@ RUN --mount=type=secret,id=proxy_ca \
 RUN mkdir -p /workspace /profile /home/worker && chown -R 65532:65532 /workspace /profile /home/worker
 ENV HOME=/home/worker PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME=/profile/cache XDG_CONFIG_HOME=/profile/config XDG_DATA_HOME=/profile/data XDG_STATE_HOME=/profile/state OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1
 COPY guest.py /opt/worker-bridge/guest.py
-RUN chmod 755 /opt/worker-bridge && chmod 644 /opt/worker-bridge/guest.py
+COPY python_checks.py /opt/worker-bridge/python_checks.py
+RUN chmod 755 /opt/worker-bridge && chmod 644 /opt/worker-bridge/guest.py /opt/worker-bridge/python_checks.py
+LABEL worker-bridge-verifier="2"
 USER 65532:65532
 WORKDIR /workspace
 ENTRYPOINT ["python", "-B", "/opt/worker-bridge/guest.py"]

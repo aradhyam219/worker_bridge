@@ -145,7 +145,7 @@ def cleanup_generated_artifacts(cwd, records=None):
     return remaining
 
 
-def candidate(cwd, base, paths, commands, index):
+def candidate(cwd, base, paths, commands, index, verifier=None):
     if git(cwd, 'rev-parse', 'HEAD') != base:
         raise ValueError('Worker base revision changed')
     status = cleanup_generated_artifacts(cwd)
@@ -180,5 +180,8 @@ def candidate(cwd, base, paths, commands, index):
             env=env, raw=True, input_bytes=names)
     patch = git(cwd, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv',
                 base, '--', env=env, raw=True)
-    digest = hashlib.sha256(repr((base, patch, commands, contents.hexdigest())).encode()).hexdigest()
+    if verifier is None:
+        from worker_bridge.python_checks import verifier_config
+        verifier = verifier_config(cwd, commands)
+    digest = hashlib.sha256(repr((base, patch, commands, contents.hexdigest(), verifier)).encode()).hexdigest()
     return patch, digest

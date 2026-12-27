@@ -1,7 +1,10 @@
 import asyncio
+import json
 import os
+import secrets
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from worker_bridge.acp import RUNTIME, child_env
@@ -80,15 +83,24 @@ async def verify(cwd, base, *, click_trial=False):
     return await verify_command(cwd, arguments, timeout=20)
 
 
-async def verify_command(cwd, argv, timeout=120, log=None):
+async def _run_verify_process(cwd, spawn_argv, timeout, log, stdin_data=None):
     job = ManagedProcess()
     process = None
     try:
-        process = await job.start(*argv,
-            cwd=cwd, env=child_env(), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT)
+        process = await job.start(*spawn_argv,
+            cwd=cwd, env=child_env(),
+            stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        if stdin_data is not None:
+            process.stdin.write(stdin_data)
+            await process.stdin.drain()
+            process.stdin.close()
         if log is None:
-            output = (await asyncio.wait_for(process.communicate(), timeout))[0].decode(errors='replace').strip()
+            if stdin_data is None:
+                raw = (await asyncio.wait_for(process.communicate(), timeout))[0]
+            else:
+                raw = await asyncio.wait_for(_collect(process), timeout)
+            output = raw.decode(errors='replace').strip()
         else:
             async def capture():
                 with log.open('wb') as stream:
@@ -109,5 +121,69 @@ async def verify_command(cwd, argv, timeout=120, log=None):
                 except ProcessLookupError:
                     pass
             await process.wait()
-    return {'passed': process.returncode == 0, 'exit_code': process.returncode,
-            'output': output}
+    return process.returncode, output
+
+
+async def _collect(process):
+    chunks = []
+    while chunk := await process.stdout.read(65536):
+        chunks.append(chunk)
+    await process.wait()
+    return b''.join(chunks)
+
+
+def _failed_check(cwd, argv, kind, reason, log, exit_code=2):
+    from worker_bridge.python_checks import verifier_config
+    message = str(reason)[:600]
+    if log is not None:
+        Path(log).write_text(message + '\n', encoding='utf-8', errors='replace')
+        output = str(log)
+    else:
+        output = message
+    check = {'kind': kind, 'passed': False, 'reason': message,
+             'counts': {'run': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'errors': 1}}
+    return {'passed': False, 'exit_code': exit_code, 'output': output, 'check': check,
+            'verifier': verifier_config(cwd, [argv])}
+
+
+async def verify_command(cwd, argv, timeout=120, log=None):
+    from worker_bridge import python_checks
+    info = python_checks.classify(argv)
+    if info is None:
+        exit_code, output = await _run_verify_process(cwd, argv, timeout, log)
+        return {'passed': exit_code == 0, 'exit_code': exit_code, 'output': output,
+                'check': {'kind': 'script', 'passed': exit_code == 0},
+                'verifier': python_checks.verifier_config(cwd, [argv])}
+    # Recognised unittest/pytest command: run the trusted runner by file
+    # path in an isolated interpreter.  Its stdin carries the only copy of
+    # the result nonce; its stdout is never trusted as evidence.
+    try:
+        planned = python_checks.plan(cwd, argv)
+    except Exception as error:
+        return _failed_check(cwd, argv, info['kind'], str(error), log)
+    nonce = secrets.token_hex(16)
+    with tempfile.TemporaryDirectory(prefix='worker-bridge-check-') as temporary:
+        result_path = Path(temporary) / 'result.json'
+        config = {'nonce': nonce, 'result_path': str(result_path), 'kind': planned['kind'],
+                  'args': planned['args'], 'cwd': planned['cwd'],
+                  'import_roots': planned['import_roots'], 'top_names': planned['top_names']}
+        spawn_argv = [planned['interpreter'], '-I', '-B', str(python_checks.TRUSTED_RUNNER)]
+        stdin_data = (json.dumps(config) + '\n').encode()
+        exit_code, output = await _run_verify_process(cwd, spawn_argv, timeout, log,
+                                                      stdin_data=stdin_data)
+        evidence = None
+        try:
+            value = json.loads(result_path.read_text(encoding='utf-8'))
+            if isinstance(value, dict) and value.get('nonce') == nonce:
+                evidence = value
+        except (OSError, ValueError):
+            pass
+    if evidence is None:
+        return _failed_check(cwd, argv, info['kind'],
+                             'Trusted Python test runner produced no valid evidence; '
+                             'stdout and exit code alone cannot satisfy a test check', log,
+                             exit_code=exit_code)
+    passed = bool(exit_code == 0 and evidence.get('passed'))
+    evidence = {key: value for key, value in evidence.items() if key != 'nonce'}
+    return {'passed': passed, 'exit_code': exit_code, 'output': output, 'check': evidence,
+            'verifier': python_checks.verifier_config(cwd, [argv])}

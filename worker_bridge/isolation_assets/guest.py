@@ -216,8 +216,100 @@ def extract_bounded(source, destination):
     return modes
 
 
+def _load_python_checks():
+    """Load the runner shipped in the image, never a candidate copy."""
+    import importlib.util
+    here = Path(__file__).resolve().parent
+    for candidate in (here / 'python_checks.py', here.parent / 'python_checks.py',
+                      Path('/opt/worker-bridge/python_checks.py')):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location('worker_bridge_python_checks_guest', candidate)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    return None
+
+
+def _looks_like_test_command(argv):
+    if not argv:
+        return False
+    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
+        return True
+    return '-m' in argv and any(item in ('unittest', 'pytest') for item in argv)
+
+
+def _emit_trailer(module, trailer):
+    prefix = module.TRAILER_PREFIX if module is not None else 'WORKER_BRIDGE_CHECK_RESULT '
+    sys.stdout.write(prefix + json.dumps(trailer) + '\n')
+    sys.stdout.flush()
+
+
+def run_python_check(module, argv, timeout, cwd=None):
+    """Run a recognised test command through the shared trusted runner.
+
+    Returns (exit_code, trailer).  The runner is a child process; this
+    trusted guest parent emits the trailer (and sets the exit code) only
+    after validating the nonce-bound evidence file, so candidate stdout
+    printed during the tests cannot forge a later trailer line.
+    """
+    cwd = Path(cwd or ROOT)
+    import secrets
+    nonce = secrets.token_hex(16)
+    try:
+        planned = module.plan(cwd, argv)
+    except Exception as error:
+        trailer = {'kind': module.classify(argv)['kind'] if module.classify(argv) else 'unknown',
+                   'passed': False, 'reason': str(error)[:600]}
+        _emit_trailer(module, trailer)
+        return 1, trailer
+    with tempfile.TemporaryDirectory() as temporary:
+        result_path = Path(temporary) / 'result.json'
+        config = {'nonce': nonce, 'result_path': str(result_path), 'kind': planned['kind'],
+                  'args': planned['args'], 'cwd': planned['cwd'],
+                  'import_roots': planned['import_roots'], 'top_names': planned['top_names']}
+        spawn = [planned['interpreter'], '-I', '-B', str(module.TRUSTED_RUNNER)]
+        try:
+            process = subprocess.Popen(spawn, cwd=cwd, stdin=subprocess.PIPE)
+            process.communicate((json.dumps(config) + '\n').encode(), timeout=timeout)
+            exit_code = process.returncode
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            trailer = {'kind': planned['kind'], 'passed': False, 'reason': 'Isolated verification timed out'}
+            _emit_trailer(module, trailer)
+            return 1, trailer
+        evidence = None
+        try:
+            value = json.loads(result_path.read_text(encoding='utf-8'))
+            if isinstance(value, dict) and value.get('nonce') == nonce:
+                evidence = value
+        except (OSError, ValueError):
+            pass
+    if evidence is None:
+        trailer = {'kind': planned['kind'], 'passed': False,
+                   'reason': 'Trusted Python test runner produced no valid evidence'}
+        _emit_trailer(module, trailer)
+        return 1, trailer
+    trailer = {key: value for key, value in evidence.items() if key != 'nonce'}
+    trailer.setdefault('kind', planned['kind'])
+    _emit_trailer(module, trailer)
+    return (0 if evidence.get('passed') and exit_code == 0 else 1), trailer
+
+
 def verifier(argv, timeout):
     extract_bounded(sys.stdin.buffer, ROOT)
+    module = _load_python_checks()
+    recognised = module.classify(argv) if module is not None else None
+    if recognised is not None:
+        exit_code, _trailer = run_python_check(module, argv, timeout)
+        return exit_code
+    if module is None and _looks_like_test_command(argv):
+        # An older image without the shared runner cannot prove a test
+        # check; fail closed instead of trusting candidate stdout.
+        trailer = {'kind': 'unknown', 'passed': False,
+                   'reason': 'Isolated image lacks the trusted Python test runner; rebuild the image'}
+        _emit_trailer(None, trailer)
+        return 1
     result = subprocess.run(argv, cwd=ROOT, stdin=subprocess.DEVNULL, timeout=timeout)
     return result.returncode
 

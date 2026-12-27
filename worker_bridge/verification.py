@@ -4,6 +4,7 @@ import time
 import uuid
 
 from worker_bridge.fixture import verify_command
+from worker_bridge.python_checks import config_digest, verifier_config
 
 
 SUPERVISION_SECONDS = 60
@@ -11,11 +12,13 @@ SUPERVISION_SECONDS = 60
 
 class Verification:
     def __init__(self, cwd, commands, fingerprint, expected, directory, timeout, finished,
-                 execute_command=verify_command):
+                 execute_command=verify_command, execution='native', image=None, verifier=None):
         self.lease_until = time.monotonic() + SUPERVISION_SECONDS
         self.reason = None
+        verifier = verifier or verifier_config(cwd, commands, execution=execution, image=image)
         self.result = {'status': 'running', 'passed': False, 'fingerprint': expected,
-                       'checks': [], 'timeout_seconds': timeout, 'started_at': time.time()}
+                       'checks': [], 'timeout_seconds': timeout, 'started_at': time.time(),
+                       'verifier': verifier, 'verifier_digest': config_digest(verifier)}
         self.logs = directory / ('checks-' + uuid.uuid4().hex)
         self.logs.mkdir()
 
@@ -43,7 +46,8 @@ class Verification:
                         raise asyncio.CancelledError
                     await asyncio.wait({pending}, timeout=0.25)
                 pending.result()
-            passed = all(result['passed'] for result in self.result['checks'])
+            passed = bool(self.result['checks']) and all(
+                result.get('passed') for result in self.result['checks'])
             self.result.update(status='passed' if passed else 'failed', passed=passed)
         except asyncio.CancelledError:
             self.result.update(status='cancelled', reason=self.reason or 'Supervisor cancelled')

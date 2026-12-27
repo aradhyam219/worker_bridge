@@ -25,7 +25,7 @@ from worker_bridge.fixture import git
 from worker_bridge.project import disposable_artifact
 
 
-IMAGE = 'worker-bridge-isolated:2.4.5'
+IMAGE = 'worker-bridge-isolated:2.4.5-verifier1'
 DEFAULT_IMAGE = IMAGE
 ASSETS = Path(__file__).with_name('isolation_assets')
 FRAME_LIMIT = 32 * 1024 * 1024
@@ -146,11 +146,22 @@ def docker(*args, timeout=60):
 
 
 def build_image():
-    """Explicit setup step; worker launch never downloads or builds an image."""
+    """Explicit setup step; worker launch never downloads or builds an image.
+
+    The shared trusted runner lives in the installed package, not in the
+    assets directory, so stage a build context containing both before
+    building -- the image then carries the exact host runner version.
+    """
     options = []
     if os.name == 'posix' and os.environ.get('SSL_CERT_FILE'):
         options = ['--secret', f"id=proxy_ca,src={os.environ['SSL_CERT_FILE']}"]
-    return docker('build', *options, '--tag', IMAGE, str(ASSETS), timeout=900)
+    with tempfile.TemporaryDirectory(prefix='worker-bridge-image-') as staging:
+        context = Path(staging)
+        for asset in ASSETS.iterdir():
+            if asset.is_file():
+                shutil.copyfile(asset, context / asset.name)
+        shutil.copyfile(Path(__file__).with_name('python_checks.py'), context / 'python_checks.py')
+        return docker('build', *options, '--tag', IMAGE, str(context), timeout=900)
 
 
 def approved_image(image):
@@ -171,6 +182,16 @@ def approved_image(image):
 
 
 resolve_image = approved_image
+
+
+def image_verifier_version(image):
+    """Freshness label stamped into the image at build time, or None."""
+    try:
+        info = json.loads(docker('image', 'inspect', image))[0]
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError):
+        return None
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    return labels.get('worker-bridge-verifier')
 
 
 def valid_path(name):
@@ -575,8 +596,21 @@ class IsolatedWorkspace:
         return IsolatedAgent(self, profile, broker_url, broker_token, on_update, request_bytes=request_bytes)
 
     async def verify(self, snapshot, argv, timeout, log):
+        from worker_bridge.python_checks import (RUNNER_VERSION, classify, parse_trailer_file,
+                                                  valid_trailer, verifier_config)
+        info = classify(argv)
         await self.prepare()
         snapshot = Path(snapshot)
+        if info is not None and await asyncio.to_thread(image_verifier_version, self.image) != RUNNER_VERSION:
+            # Fresh image metadata is required for test checks: an outdated
+            # guest runner is refused before it runs, so no trailer it (or
+            # candidate stdout) prints can ever be trusted.
+            reason = 'Isolated image lacks a current trusted-runner label; rebuild the image'
+            Path(log).parent.mkdir(parents=True, exist_ok=True)
+            Path(log).write_text(reason + '\n', encoding='utf-8')
+            return {'passed': False, 'exit_code': 1, 'output': str(log),
+                    'check': {'kind': info['kind'], 'passed': False, 'reason': reason},
+                    'verifier': verifier_config(snapshot, [argv], execution='isolated', image=self.image)}
         timeout = int(timeout if timeout is not None else 24 * 60 * 60)
         if timeout < 1:
             raise ValueError('Isolated verification timeout must be positive')
@@ -597,7 +631,21 @@ class IsolatedWorkspace:
             exported = temp / 'export'
             modes = await self._export(volume, exported)
             await _run_sync(_check_verification_export, exported, original, expected_modes, modes)
-            return {'passed': process.returncode == 0, 'exit_code': process.returncode, 'output': str(log)}
+            result = {'passed': process.returncode == 0, 'exit_code': process.returncode,
+                      'output': str(log), 'verifier': verifier_config(
+                          snapshot, [argv], execution='isolated', image=self.image)}
+            if info is not None:
+                # The fresh guest runs the same trusted runner and emits a
+                # trailer only after it finishes.  Validate a compatible
+                # trailer from the bounded log tail; host stdout/exit alone
+                # never satisfies a recognised test check in Docker either.
+                trailer = parse_trailer_file(log)
+                result['check'] = trailer
+                result['passed'] = bool(process.returncode == 0 and valid_trailer(trailer, info['kind'])
+                                        and trailer.get('passed'))
+            else:
+                result['check'] = {'kind': 'script', 'passed': process.returncode == 0}
+            return result
         finally:
             with suppress(Exception):
                 await _cleanup_await(remove_container(name))

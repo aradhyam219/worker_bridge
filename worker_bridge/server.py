@@ -239,7 +239,7 @@ class Run:
                 from worker_bridge.isolation import IMAGE
                 image = IMAGE
             except Exception:
-                image = 'worker-bridge-isolated:2.4.5'
+                image = 'worker-bridge-isolated:2.4.5-verifier1'
         # Old saved runs have no isolated_resources entry; .get() yields the
         # backend default (None) for those.
         return make_isolated_workspace(self.directory, image,
@@ -585,8 +585,13 @@ class Run:
             raise ValueError('Recover and export the isolated candidate before review')
         base = self.state['base']
         if self.project_run:
+            from worker_bridge.python_checks import verifier_config
+            verifier = verifier_config(self.cwd, self.state['checks'],
+                                       execution='isolated' if self.isolated else 'native',
+                                       image=self.state.get('image') if self.isolated else None)
             return git_project.candidate(self.cwd, base, self.state['edit_paths'],
-                                         self.state['checks'], self.directory / 'candidate.index')
+                                         self.state['checks'], self.directory / 'candidate.index',
+                                         verifier=verifier)
         if git(self.cwd, 'rev-parse', 'HEAD') != base:
             raise ValueError('Worker base revision changed')
         status = git(self.cwd, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored')
@@ -867,7 +872,7 @@ async def worker_execution(ctx: Context, mode: str | None = None, image: str | N
 
 def load_execution_policy():
     return integration.load(RUNS / 'execution.json') or {
-        'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5'}
+        'mode': 'native', 'image': 'worker-bridge-isolated:2.4.5-verifier1'}
 
 
 @app.tool()
@@ -1422,9 +1427,11 @@ def start_verification(run, owner, timeout_seconds):
             workspace = run.isolated_workspace()
             async def isolated_check(cwd, argv, timeout=None, log=None):
                 return await workspace.verify(cwd, argv, timeout_seconds, log)
-            kwargs['execute_command'] = isolated_check
+            kwargs.update(execute_command=isolated_check, execution='isolated', image=workspace.image)
         elif load_execution_policy()['mode'] == 'isolated':
             raise ValueError('This project requires isolated execution; use a new isolated worker')
+        else:
+            kwargs['execution'] = 'native'
         run.verification_job = Verification(run.cwd, run.state['checks'], lambda: run.candidate()[1],
                                             digest, run.directory, timeout_seconds, finished, **kwargs)
         run.state['verification'] = {**run.verification_job.result, 'sha256': digest}
@@ -1606,7 +1613,6 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
         pending = state['pending']
         if pending is None or pending.get('commit') or (integration_check and not integration_check.task.done()):
             raise ValueError('Stage an integration and finish any running verification first')
-        digest, _ = integration.fingerprint(state)
         project.acquire(owner)
         try:
             def finished(result):
@@ -1631,9 +1637,13 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                 if resources is None:
                     resources = load_execution_policy().get('isolated_resources')
                 workspace = make_isolated_workspace(RUNS / pending['worker_id'], image, resources)
+                pending.update(execution='isolated', image=image)
                 async def isolated_check(cwd, argv, timeout=None, log=None):
                     return await workspace.verify(cwd, argv, timeout_seconds, log)
-                kwargs['execute_command'] = isolated_check
+                kwargs.update(execute_command=isolated_check, execution='isolated', image=image)
+            else:
+                kwargs['execution'] = 'native'
+            digest, _ = integration.fingerprint(state)
             integration_check = Verification(Path(state['checkout']), pending['commands'],
                                              lambda: integration.fingerprint(state)[0],
                                              digest, RUNS, timeout_seconds, finished, **kwargs)

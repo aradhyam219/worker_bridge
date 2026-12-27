@@ -1,0 +1,449 @@
+"""Phase 1 verification-correctness regressions: trusted Python test runner."""
+import asyncio
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from worker_bridge import python_checks
+from worker_bridge.fixture import git, verify_command
+from worker_bridge.project import candidate as project_candidate
+from worker_bridge.verification import Verification
+
+PY = sys.executable
+try:
+    import pytest  # noqa: F401
+    HAVE_PYTEST = True
+except ImportError:
+    HAVE_PYTEST = False
+
+
+def load_module(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ProjectCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name) / 'candidate'
+        self.root.mkdir()
+
+    def write(self, relative, contents=''):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding='utf-8')
+        # `unittest discover -s tests -t .` requires an importable start dir.
+        if path.parent.name == 'tests' and path.name != '__init__.py':
+            init = path.parent / '__init__.py'
+            if not init.exists():
+                init.write_text('', encoding='utf-8')
+        return path
+
+    async def check(self, argv, timeout=30):
+        return await verify_command(self.root, argv, timeout=timeout)
+
+
+class ModuleImportTests(unittest.TestCase):
+    def test_bridge_modules_import(self):
+        import worker_bridge.integration  # noqa: F401
+        import worker_bridge.isolation  # noqa: F401
+        import worker_bridge.server  # noqa: F401
+
+    def test_default_image_tag_and_freshness_label(self):
+        import worker_bridge.isolation as isolation
+        self.assertEqual(isolation.IMAGE, 'worker-bridge-isolated:2.4.5-verifier1')
+        dockerfile = (Path(isolation.ASSETS) / 'Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('LABEL worker-bridge-verifier="2"', dockerfile)
+        self.assertNotIn('pip install', dockerfile)  # no pytest in the default image
+
+
+class ClassifyAndRootsTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def write(self, relative, contents='VALUE = 1\n'):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding='utf-8')
+        return path
+
+    def test_classify_common_forms(self):
+        self.assertEqual(python_checks.classify([PY, '-B', '-m', 'unittest', '-v', 'tests.test_x'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(['python3', '-m', 'unittest', 'discover', '-s', 'tests'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(['python3.11', '-m', 'pytest', '-q'])['kind'], 'pytest')
+        self.assertEqual(python_checks.classify(['python3.11.exe', '-m', 'unittest'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify([PY, '-W', 'ignore', '-m', 'unittest'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(['pytest', '-q', 'tests'])['kind'], 'pytest')
+        self.assertIsNone(python_checks.classify([PY, '-c', 'print("Ran 1 test")']))
+        self.assertIsNone(python_checks.classify([PY, '-c', '-m unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-B', 'verify.py', '-m', 'unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-m', 'other_tool']))
+
+    def test_script_verifier_config_does_not_scan_roots(self):
+        self.write('src/dup/__init__.py')
+        self.write('dup/__init__.py')  # ambiguous for test roots, irrelevant for scripts
+        config = python_checks.verifier_config(self.root, [[PY, 'verify.py']])
+        self.assertIsNone(config['roots_error'])
+        self.assertEqual(config['import_roots'], [])
+
+    def test_src_flat_and_namespace_roots(self):
+        self.write('src/mypkg/__init__.py')
+        self.write('src/mypkg/core.py')
+        self.write('tests/test_core.py', 'import unittest\n')
+        roots = python_checks.detect_import_roots(self.root)
+        self.assertIn((self.root / 'src').resolve(), roots)
+        self.assertEqual(python_checks.candidate_top_names(roots).keys() >= {'mypkg'}, True)
+
+    def test_prepare_paths_drops_editable_finder_and_inherited_entries(self):
+        class FakeEditableFinder:
+            def find_spec(self, *args, **kwargs):
+                return None
+        fake = FakeEditableFinder()
+        old_path, old_meta = list(sys.path), list(sys.meta_path)
+        try:
+            sys.meta_path.insert(0, fake)
+            sys.path.insert(0, '/nonexistent-original-checkout')
+            python_checks._prepare_paths(
+                {'cwd': str(self.root), 'import_roots': [str(self.root)]})
+            self.assertNotIn(fake, sys.meta_path)
+            self.assertEqual(sys.path[0], str(self.root.resolve()))
+            self.assertNotIn('/nonexistent-original-checkout', sys.path)
+        finally:
+            sys.path[:] = old_path
+            sys.meta_path[:] = old_meta
+
+    def test_origin_check_flags_module_outside_candidate(self):
+        import types
+        outside = Path(self.directory.name) / 'original' / 'mypkg.py'
+        outside.parent.mkdir()
+        outside.write_text('', encoding='utf-8')
+        candidate_root = Path(self.directory.name) / 'candidate'
+        candidate_root.mkdir()
+        module = types.ModuleType('mypkg')
+        module.__file__ = str(outside)
+        sys.modules['mypkg'] = module
+        try:
+            origins, violations = python_checks._origin_check(
+                {'cwd': str(candidate_root), 'import_roots': [str(candidate_root)],
+                 'top_names': ['mypkg']}, {})
+        finally:
+            del sys.modules['mypkg']
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0]['location'], str(outside.resolve()))
+
+    def test_ambiguous_roots_require_explicit_config(self):
+        self.write('src/dup/__init__.py')
+        self.write('dup/__init__.py')
+        with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+            python_checks.detect_import_roots(self.root)
+        self.write('pyproject.toml',
+                   '[tool.worker_bridge]\npython_import_roots = ["src"]\n')
+        roots = python_checks.detect_import_roots(self.root)
+        self.assertEqual(roots, [(self.root / 'src').resolve()])
+
+
+class NativeRunnerTests(ProjectCase):
+    def flat_project(self, value=1, expected=1):
+        self.write('mypkg/__init__.py', f'VALUE = {value}\n')
+        self.write('tests/__init__.py', '')
+        self.write('tests/test_mypkg.py',
+                   'import unittest\nfrom mypkg import VALUE\n\n'
+                   f'class T(unittest.TestCase):\n    def test_value(self): self.assertEqual(VALUE, {expected})\n')
+
+    async def test_flat_unittest_passes_with_candidate_origin(self):
+        self.flat_project()
+        result = await self.check([PY, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['check']['counts']['run'], 1)
+        origins = result['check']['origins']
+        self.assertIn('mypkg', origins)
+        for location in origins['mypkg']:
+            self.assertTrue(Path(location).resolve().is_relative_to(self.root.resolve()), location)
+
+    async def test_src_unittest_named_module(self):
+        self.write('src/mypkg/__init__.py', 'VALUE = 3\n')
+        self.write('test_named.py',
+                   'import unittest\nfrom mypkg import VALUE\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 3)\n')
+        result = await self.check([PY, '-m', 'unittest', '-v', 'test_named'])
+        self.assertTrue(result['passed'], result)
+        self.assertIn(str((self.root / 'src' / 'mypkg').resolve()),
+                      [str(Path(p).resolve()) for p in result['check']['origins']['mypkg']])
+
+    async def test_editable_shadow_origins_candidate_and_fails(self):
+        # An "original" checkout that would pass, shadowed via PYTHONPATH,
+        # must not be inherited: the candidate value (2) is what runs.
+        original = Path(self.directory.name) / 'original'
+        (original / 'mypkg').mkdir(parents=True)
+        (original / 'mypkg' / '__init__.py').write_text('VALUE = 1\n', encoding='utf-8')
+        self.write('src/mypkg/__init__.py', 'VALUE = 2\n')
+        self.write('tests/test_mypkg.py',
+                   'import unittest\nfrom mypkg import VALUE\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 1)\n')
+        with patch.dict(os.environ, {'PYTHONPATH': str(original)}):
+            result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertFalse(result['passed'], result)
+        for location in result['check']['origins']['mypkg']:
+            self.assertTrue(Path(location).resolve().is_relative_to(self.root.resolve()), location)
+
+    async def test_empty_discovery_fails(self):
+        self.write('tests/.keep', '')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['check']['counts']['run'], 0)
+
+    async def test_all_skipped_fails(self):
+        self.write('tests/test_skip.py',
+                   'import unittest\n'
+                   'class T(unittest.TestCase):\n'
+                   '    @unittest.skip("no")\n'
+                   '    def test_v(self): pass\n')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['check']['counts']['skipped'], 1)
+
+    async def test_failing_test_fails(self):
+        self.flat_project(value=1, expected=99)
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertFalse(result['passed'], result)
+
+    async def test_forged_stdout_and_early_exit_cannot_pass(self):
+        self.write('tests/test_forge.py',
+                   'import os, unittest\n'
+                   'class T(unittest.TestCase):\n'
+                   '    def test_v(self):\n'
+                   '        print("Ran 1 test in 0.001s\\n\\nOK")\n'
+                   '        os._exit(0)\n')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertFalse(result['passed'], result)
+        self.assertNotIn('nonce', result['check'])
+
+    async def test_namespace_package_origin(self):
+        self.write('src/nspkg/sub/__init__.py', 'VALUE = 7\n')
+        self.write('tests/test_ns.py',
+                   'import unittest\nfrom nspkg.sub import VALUE\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 7)\n')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertTrue(result['passed'], result)
+        for location in result['check']['origins']['nspkg']:
+            self.assertTrue(Path(location).resolve().is_relative_to(self.root.resolve()), location)
+
+    async def test_explicit_multi_package_config(self):
+        self.write('libs/a/src/pkga/__init__.py', 'VALUE = 1\n')
+        self.write('libs/b/src/pkgb/__init__.py', 'VALUE = 2\n')
+        self.write('pyproject.toml',
+                   '[tool.worker_bridge]\npython_import_roots = ["libs/a/src", "libs/b/src"]\n')
+        self.write('tests/test_multi.py',
+                   'import unittest\nfrom pkga import VALUE as A\nfrom pkgb import VALUE as B\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual((A, B), (1, 2))\n')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['verifier']['import_roots'], ['libs/a/src', 'libs/b/src'])
+        for top in ('pkga', 'pkgb'):
+            for location in result['check']['origins'][top]:
+                self.assertTrue(Path(location).resolve().is_relative_to(self.root.resolve()), location)
+
+    async def test_standalone_script_semantics_preserved(self):
+        self.write('verify.py', 'assert 1 + 1 == 2\nprint("Ran 0 tests OK")\n')
+        result = await self.check([PY, '-B', 'verify.py'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['check']['kind'], 'script')
+        result = await self.check([PY, '-c', 'raise SystemExit(3)'])
+        self.assertEqual(result['exit_code'], 3)
+        self.assertFalse(result['passed'])
+
+    @unittest.skipUnless(HAVE_PYTEST, 'pytest not installed')
+    async def test_pytest_passes_and_counts(self):
+        self.flat_project()
+        result = await self.check([PY, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'tests'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['check']['counts']['passed'], 1)
+        self.assertIn('mypkg', result['check']['origins'])
+
+    @unittest.skipUnless(HAVE_PYTEST, 'pytest not installed')
+    async def test_pytest_empty_and_all_skipped_fail(self):
+        self.write('tests/test_empty.py', 'VALUE = 1\n')
+        result = await self.check([PY, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'tests'])
+        self.assertFalse(result['passed'], result)
+        self.write('tests/test_skip.py',
+                   'import pytest\n@pytest.mark.skip(reason="no")\ndef test_v():\n    pass\n')
+        result = await self.check([PY, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'tests/test_skip.py'])
+        self.assertFalse(result['passed'], result)
+
+    async def test_standard_discover_pattern_preserved(self):
+        self.write('tests/__init__.py', '')
+        self.write('tests/test_a.py',
+                   'import unittest\nclass T(unittest.TestCase):\n    def test_v(self): pass\n')
+        self.write('tests/test_b.py',
+                   'import unittest\nclass T(unittest.TestCase):\n    def test_v(self): assert False\n')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.',
+                                   '-p', 'test_a*.py'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['check']['counts']['run'], 1)
+
+    async def test_discovery_outside_candidate_refused(self):
+        outside = Path(self.directory.name) / 'outside'
+        (outside / 'tests').mkdir(parents=True)
+        (outside / 'tests' / '__init__.py').write_text('', encoding='utf-8')
+        (outside / 'tests' / 'test_out.py').write_text(
+            'import unittest\nclass T(unittest.TestCase):\n    def test_v(self): pass\n', encoding='utf-8')
+        result = await self.check([PY, '-m', 'unittest', 'discover', '-s', str(outside / 'tests'),
+                                   '-t', str(outside)])
+        self.assertFalse(result['passed'], result)
+        self.assertIn('escapes', result['check']['reason'])
+
+    async def test_log_mode_records_evidence(self):
+        self.flat_project()
+        log = Path(self.directory.name) / 'check.log'
+        result = await verify_command(self.root, [PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.'],
+                                      timeout=30, log=log)
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['output'], str(log))
+        self.assertTrue(log.is_file())
+
+
+class FakePytestTests(ProjectCase):
+    def run_with_fake_pytest(self, report_outcome='passed'):
+        import types
+        root = self.root
+        class Item:
+            path = root / 'tests' / 'test_fake.py'
+        class Report:
+            when = 'call'
+            passed = report_outcome == 'passed'
+            failed = report_outcome == 'failed'
+            skipped = report_outcome == 'skipped'
+        fake = types.ModuleType('pytest')
+        def main(args, plugins=None):
+            collector = plugins[0]
+            collector.pytest_collection_finish(types.SimpleNamespace(items=[Item()]))
+            collector.pytest_runtest_logreport(Report())
+            collector.pytest_sessionfinish(None, 0 if report_outcome == 'passed' else 1)
+            return 0 if report_outcome == 'passed' else 1
+        fake.main = main
+        previous = sys.modules.get('pytest')
+        sys.modules['pytest'] = fake
+        try:
+            return python_checks._summarise_pytest(
+                {'cwd': str(root), 'args': [], 'import_roots': [str(root)], 'top_names': []})
+        finally:
+            if previous is None:
+                sys.modules.pop('pytest', None)
+            else:
+                sys.modules['pytest'] = previous
+
+    def test_pytest_collector_counts_and_pass(self):
+        passed, counts, _origins, _violations, reason = self.run_with_fake_pytest('passed')
+        self.assertTrue(passed, reason)
+        self.assertEqual(counts['passed'], 1)
+        self.assertEqual(counts['collected'], 1)
+
+    def test_pytest_collector_all_skipped_fails(self):
+        passed, counts, _origins, _violations, reason = self.run_with_fake_pytest('skipped')
+        self.assertFalse(passed)
+        self.assertEqual(counts['skipped'], 1)
+
+
+class GuestSharingTests(ProjectCase):
+    def test_guest_uses_shared_runner(self):
+        guest = load_module(Path(python_checks.__file__).with_name('isolation_assets') / 'guest.py',
+                            'guest_under_test')
+        module = guest._load_python_checks()
+        self.assertIsNotNone(module)
+        self.assertEqual(module.RUNNER_VERSION, python_checks.RUNNER_VERSION)
+        self.write('mypkg/__init__.py', 'VALUE = 5\n')
+        self.write('tests/test_g.py',
+                   'import unittest\nfrom mypkg import VALUE\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 5)\n')
+        argv = [PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.']
+        code, trailer = guest.run_python_check(module, argv, 30, cwd=self.root)
+        self.assertEqual(code, 0, trailer)
+        self.assertTrue(trailer['passed'], trailer)
+        self.assertEqual(trailer['counts']['run'], 1)
+
+    def test_trailer_takes_last_line_from_bounded_tail(self):
+        log = Path(self.directory.name) / 'big.log'
+        real = {'passed': True, 'kind': 'unittest', 'runner_version': python_checks.RUNNER_VERSION}
+        log.write_text('x' * 100000 + '\nnoise\nWORKER_BRIDGE_CHECK_RESULT '
+                       + json.dumps(real) + '\n', encoding='utf-8')
+        trailer = python_checks.parse_trailer_file(log, limit=4096)
+        self.assertEqual(trailer, real)
+        self.assertTrue(python_checks.valid_trailer(trailer, 'unittest'))
+        self.assertFalse(python_checks.valid_trailer({**real, 'runner_version': '1'}, 'unittest'))
+        self.assertFalse(python_checks.valid_trailer(real, 'pytest'))
+        log.write_text('Ran 1 test OK\n', encoding='utf-8')
+        self.assertIsNone(python_checks.parse_trailer_file(log))
+
+
+class BindingTests(ProjectCase):
+    def git_project(self):
+        self.write('app.py', 'VALUE = 1\n')
+        self.write('mypkg/__init__.py', 'VALUE = 1\n')
+        git(self.root, 'init', '-q')
+        git(self.root, '-c', 'user.name=Test', '-c', 'user.email=t@example.invalid',
+            'add', '-A')
+        git(self.root, '-c', 'user.name=Test', '-c', 'user.email=t@example.invalid',
+            'commit', '-qm', 'Fixture')
+        return git(self.root, 'rev-parse', 'HEAD')
+
+    async def test_verification_records_verifier_and_rejects_empty(self):
+        self.write('mypkg/__init__.py', 'VALUE = 1\n')
+        self.write('tests/test_m.py',
+                   'import unittest\nfrom mypkg import VALUE\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 1)\n')
+        results = []
+        done = asyncio.Event()
+        def finished(result):
+            results.append(result)
+            done.set()
+        job = Verification(self.root, [[PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.']],
+                           lambda: 'fingerprint', 'fingerprint', Path(self.directory.name),
+                           30, finished)
+        await asyncio.wait_for(done.wait(), 30)
+        self.assertTrue(results[0]['passed'], results)
+        self.assertEqual(results[0]['verifier_digest'],
+                         python_checks.config_digest(results[0]['verifier']))
+        self.assertEqual(results[0]['checks'][0]['check']['counts']['run'], 1)
+
+        empty_done = asyncio.Event()
+        empty = Verification(self.root, [], lambda: 'x', 'x', Path(self.directory.name),
+                             30, lambda result: empty_done.set())
+        await asyncio.wait_for(empty_done.wait(), 30)
+        self.assertFalse(empty.result['passed'])
+        self.assertEqual(empty.result['status'], 'failed')
+
+    def test_candidate_digest_binds_verifier_config(self):
+        base = self.git_project()
+        index = Path(self.directory.name) / 'candidate.index'
+        commands = [[PY, '-m', 'unittest', 'discover', '-s', 'tests', '-t', '.']]
+        first = project_candidate(self.root, base, ['app.py'], commands, index)
+        other_image = python_checks.verifier_config(self.root, commands, execution='isolated',
+                                                    image='sha256:' + 'a' * 64)
+        second = project_candidate(self.root, base, ['app.py'], commands, index, verifier=other_image)
+        self.assertNotEqual(first[1], second[1])
+        changed_roots = python_checks.verifier_config(self.root, commands)
+        changed_roots = {**changed_roots, 'import_roots': ['src']}
+        third = project_candidate(self.root, base, ['app.py'], commands, index, verifier=changed_roots)
+        self.assertNotEqual(first[1], third[1])
+
+    def test_verifier_config_changes_with_explicit_roots(self):
+        self.write('src/mypkg/__init__.py')
+        before = python_checks.verifier_config(self.root, [[PY, '-m', 'unittest']])
+        self.write('pyproject.toml', '[tool.worker_bridge]\npython_import_roots = ["src"]\n')
+        after = python_checks.verifier_config(self.root, [[PY, '-m', 'unittest']])
+        self.assertNotEqual(python_checks.config_digest(before), python_checks.config_digest(after))
+        self.assertTrue(after['explicit_roots'])
+
+
+if __name__ == '__main__':
+    unittest.main()

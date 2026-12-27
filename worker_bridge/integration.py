@@ -132,7 +132,11 @@ def fingerprint(state):
     names = git(cwd, 'diff', '--name-only', '--no-renames', '-z', base, tree, '--', raw=True).decode('utf-8')
     if any(part in project.PROTECTED for name in names.casefold().split('\0') for part in name.split('/')):
         raise ValueError('Protected paths cannot enter an integration')
-    digest = hashlib.sha256(repr((base, tree, pending['commands'])).encode())
+    from worker_bridge.python_checks import verifier_config
+    verifier = verifier_config(cwd, pending['commands'],
+                               execution=pending.get('execution', 'native'),
+                               image=pending.get('image'))
+    digest = hashlib.sha256(repr((base, tree, pending['commands'], verifier)).encode())
     for name in filter(None, names.split('\0')):
         path = cwd / name
         if path.is_symlink() or (path.exists() and (
@@ -168,7 +172,12 @@ def commit(file, state, sha256, subject, body):
         raise ValueError('No integration is pending')
     current, tree = fingerprint(state)
     verification = pending.get('verification') or {}
-    if sha256 != current or verification.get('fingerprint') != current or not verification.get('passed'):
+    from worker_bridge.python_checks import verifier_config
+    expected_verifier = verifier_config(Path(state['checkout']), pending['commands'],
+                                        execution=pending.get('execution', 'native'),
+                                        image=pending.get('image'))
+    if sha256 != current or verification.get('fingerprint') != current or not verification.get('passed') \
+            or verification.get('verifier') != expected_verifier:
         raise ValueError('The staged supervisor candidate lacks current passing verification')
     cwd = Path(state['checkout'])
     revision = git(cwd, 'commit-tree', tree, '-p', pending['base'], '-m', subject.strip(), '-m', body.strip())
