@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from worker_bridge.acp import OpenCode, child_env, tool_cache_env
+from worker_bridge.async_work import drain_to_thread
 from worker_bridge.fixture import git
 from worker_bridge.host_tools import docker_executable
 from worker_bridge.project import disposable_artifact
@@ -47,6 +48,24 @@ DEFAULT_REQUEST_BYTES = REQUEST_BYTES_LIMIT
 _BACKGROUND_TASKS = set()
 _CHUNK = 64 * 1024
 GUEST_CACHE_DIR = '/tmp/worker-bridge-cache'
+# Docker cold start (CLI/container creation before the guest process runs its
+# own operation timer) is a separate phase from the guest operation.  The
+# long startup ceiling is only waited out while the guest stays alive: early
+# exit/EOF fails fast through the readiness races below.
+CONTAINER_STARTUP_TIMEOUT = 60
+AGENT_STARTUP_TIMEOUT = CONTAINER_STARTUP_TIMEOUT
+AGENT_SHUTDOWN_TIMEOUT = 3
+AGENT_TEARDOWN_TIMEOUT = 10
+SEED_OPERATION_TIMEOUT = 125  # guest alarm (120) plus CLI teardown grace (5)
+EXPORT_TRANSFER_TIMEOUT = 125  # from the first streamed byte; guest alarm is 120
+EXPORT_TEARDOWN_TIMEOUT = 10
+VERIFY_TEARDOWN_TIMEOUT = 10  # guest alarm is timeout+5 once the guest starts
+CONTAINER_REMOVE_TIMEOUT = 15
+VOLUME_REMOVE_TIMEOUT = 15
+VOLUME_BUSY_TIMEOUT = 10.0
+VOLUME_BUSY_RETRY_DELAY = 0.25
+_VOLUME_BUSY_MARKERS = (b'is being used', b'has active endpoints', b'active endpoints',
+                        b'volume is busy', b'in use')
 
 
 def normalize_resources(resources=None):
@@ -85,9 +104,18 @@ def validate_request_bytes(request_bytes=None):
     return request_bytes
 
 
+def _background_done(task):
+    _BACKGROUND_TASKS.discard(task)
+    if not task.cancelled():
+        # Retrieve (do not raise) so a tracked cleanup failure cannot surface
+        # later as an unretrieved-exception warning or mask a primary error.
+        with suppress(Exception):
+            task.exception()
+
+
 async def _track(task):
     _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    task.add_done_callback(_background_done)
     return task
 
 
@@ -435,20 +463,53 @@ def snapshot_tar(root, target):
                 archive.addfile(info, _CountingReader(stream, st.st_size))
 
 
-async def remove_container(name):
+def _volume_busy(error):
+    text = (getattr(error, 'stderr', None) or b'') + b'\n' + (getattr(error, 'stdout', None) or b'')
+    if isinstance(text, str):
+        text = text.encode(errors='replace')
+    lowered = text.lower()
+    return any(marker in lowered for marker in _VOLUME_BUSY_MARKERS)
+
+
+async def remove_container(name, timeout=CONTAINER_REMOVE_TIMEOUT):
     try:
-        await asyncio.to_thread(docker, 'rm', '-f', name, timeout=15)
+        await drain_to_thread(docker, 'rm', '-f', name, timeout=timeout)
     except subprocess.CalledProcessError as error:
-        if b'No such container' not in error.stderr:
+        stderr = error.stderr or b''
+        if isinstance(stderr, str):
+            stderr = stderr.encode(errors='replace')
+        if b'No such container' not in stderr:
             raise
 
 
-async def remove_volume(name):
-    try:
-        await asyncio.to_thread(docker, 'volume', 'rm', name, timeout=15)
-    except subprocess.CalledProcessError as error:
-        if b'no such volume' not in error.stderr.lower():
-            raise
+async def remove_volume(name, timeout=VOLUME_REMOVE_TIMEOUT, retry_timeout=VOLUME_BUSY_TIMEOUT,
+                        retry_delay=VOLUME_BUSY_RETRY_DELAY):
+    """Remove one named volume, retrying only the post-``--rm`` busy race.
+
+    ``docker run --rm`` can return while the daemon still holds the volume
+    endpoint, so the first removal may report the volume in use.  Only that
+    narrow busy failure is retried, inside a bounded window; every other
+    failure (and an exhausted window) raises promptly and retains the
+    volume.  No other volume is ever touched.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, retry_timeout)
+    while True:
+        try:
+            await drain_to_thread(docker, 'volume', 'rm', name, timeout=timeout)
+            return
+        except subprocess.CalledProcessError as error:
+            stderr = error.stderr or b''
+            if isinstance(stderr, str):
+                stderr = stderr.encode(errors='replace')
+            if b'no such volume' in stderr.lower():
+                return
+            if not _volume_busy(error):
+                raise
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise
+            await asyncio.sleep(min(retry_delay, remaining))
 
 
 def _seed_bundle(trusted_base, bundle):
@@ -494,10 +555,10 @@ class IsolatedWorkspace:
         self.active = None
 
     async def prepare(self):
-        self.image = await asyncio.to_thread(approved_image, self.image)
+        self.image = await _run_sync(approved_image, self.image)
 
     async def require_stopped(self):
-        running = await asyncio.to_thread(docker, 'ps', '-q', '--filter', f'name=^/?{self.actor_name}$')
+        running = await _run_sync(docker, 'ps', '-q', '--filter', f'name=^/?{self.actor_name}$')
         if running:
             raise ValueError('An isolated worker process is still active; wait for watchdog cleanup')
 
@@ -547,7 +608,11 @@ class IsolatedWorkspace:
                 with bundle.open('rb') as stream:
                     process = await self.command(name, self.volume, 'seed', revision, stdin=stream,
                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    _, errors = await asyncio.wait_for(process.communicate(), 125)
+                    # Startup phase (before the guest alarm starts) is counted
+                    # separately from the seed operation itself; an early
+                    # guest/CLI exit still returns from communicate() at once.
+                    _, errors = await asyncio.wait_for(
+                        process.communicate(), CONTAINER_STARTUP_TIMEOUT + SEED_OPERATION_TIMEOUT)
                 if process.returncode:
                     raise ValueError('Failed to seed isolated checkout: ' + errors.decode(errors='replace')[-1000:])
             finally:
@@ -567,26 +632,57 @@ class IsolatedWorkspace:
         await self.require_stopped()
         return await self._export(self.volume, Path(destination))
 
-    async def _export(self, volume, destination):
+    async def _export(self, volume, destination, startup_timeout=None, transfer_timeout=None,
+                      teardown_timeout=None):
         name = 'worker-bridge-export-' + uuid.uuid4().hex
         temp = Path(tempfile.mkdtemp(dir=self.directory))
         archive = temp / 'snapshot.tar'
         extract_started = False
         extract_settled = False
+        if startup_timeout is None:
+            startup_timeout = CONTAINER_STARTUP_TIMEOUT
+        if transfer_timeout is None:
+            transfer_timeout = EXPORT_TRANSFER_TIMEOUT
+        if teardown_timeout is None:
+            teardown_timeout = EXPORT_TEARDOWN_TIMEOUT
         try:
             try:
                 process = await self.command(name, volume, 'export', stdout=subprocess.PIPE,
                                              stderr=subprocess.DEVNULL)
                 written = 0
-                async with asyncio.timeout(125):
-                    with archive.open('wb') as stream:
-                        while data := await process.stdout.read(65536):
-                            written += len(data)
-                            if written > SNAPSHOT_LIMIT + FILE_LIMIT * 4096:
-                                raise ValueError('Isolated tar stream exceeds its transport allowance')
-                            stream.write(data)
-                    if await process.wait():
-                        raise ValueError('Isolated snapshot export failed')
+                loop = asyncio.get_running_loop()
+                # Phase 1 ends at the first streamed byte (the guest has
+                # started producing); phase 2 is the transfer itself.  An
+                # early exit ends the stream at once in either phase.
+                deadline = loop.time() + startup_timeout
+                started = False
+                with archive.open('wb') as stream:
+                    while True:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            phase = 'transfer' if started else 'startup'
+                            raise TimeoutError(f'Isolated snapshot export timed out during {phase}')
+                        try:
+                            data = await asyncio.wait_for(process.stdout.read(65536), remaining)
+                        except TimeoutError:
+                            phase = 'transfer' if started else 'startup'
+                            raise TimeoutError(
+                                f'Isolated snapshot export timed out during {phase}') from None
+                        if not data:
+                            break
+                        if not started:
+                            started = True
+                            deadline = loop.time() + transfer_timeout
+                        written += len(data)
+                        if written > SNAPSHOT_LIMIT + FILE_LIMIT * 4096:
+                            raise ValueError('Isolated tar stream exceeds its transport allowance')
+                        stream.write(data)
+                try:
+                    returncode = await asyncio.wait_for(process.wait(), teardown_timeout)
+                except TimeoutError:
+                    raise TimeoutError('Isolated snapshot export process did not exit after EOF') from None
+                if returncode:
+                    raise ValueError('Isolated snapshot export failed')
             finally:
                 with suppress(Exception):
                     await _cleanup_await(remove_container(name))
@@ -634,7 +730,12 @@ class IsolatedWorkspace:
             with archive.open('rb') as source, Path(log).open('wb') as output:
                 process = await self.command(name, volume, 'verify', str(timeout), *argv,
                                              stdin=source, stdout=output, stderr=subprocess.STDOUT)
-                await asyncio.wait_for(process.wait(), timeout + 10)
+                # The guest operation timer starts inside the guest; cold
+                # container startup before it is a separate bounded phase,
+                # and teardown after the guest verdict gets its own grace.
+                # An early process exit still returns from wait() at once.
+                await asyncio.wait_for(
+                    process.wait(), CONTAINER_STARTUP_TIMEOUT + timeout + VERIFY_TEARDOWN_TIMEOUT)
             exported = temp / 'export'
             modes = await self._export(volume, exported)
             await _run_sync(_check_verification_export, exported, original, expected_modes, modes)
@@ -665,8 +766,19 @@ class IsolatedWorkspace:
         if self.active:
             raise ValueError('Stop isolated execution before closing workspace')
         await self.require_stopped()
+        # Attempt each persistent volume (busy failures are retried inside
+        # remove_volume), but raise the first real failure afterwards so a
+        # failed volume is retained and never reported as released.  Later
+        # volumes are still attempted rather than abandoned behind it.
+        failure = None
         for volume in (self.volume, self.profile_volume):
-            await remove_volume(volume)
+            try:
+                await remove_volume(volume)
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
 
 
 class IsolatedAgent(OpenCode):
@@ -695,6 +807,9 @@ class IsolatedAgent(OpenCode):
         self.process = None
         self.reader = self.relay_reader = self.heartbeat = None
         self.ready = None
+        self.startup_timeout = AGENT_STARTUP_TIMEOUT
+        self.shutdown_timeout = AGENT_SHUTDOWN_TIMEOUT
+        self.teardown_timeout = AGENT_TEARDOWN_TIMEOUT
 
     async def __aenter__(self):
         await self.workspace.prepare()
@@ -716,11 +831,48 @@ class IsolatedAgent(OpenCode):
             config = json.loads((self.profile / 'config/opencode/opencode.json').read_text(encoding='utf-8'))
             await self.frame({'kind': 'init', 'config': config, 'token': self.token,
                               'request_bytes': self.request_bytes})
-            await asyncio.wait_for(self.ready.wait(), 20)
+            await self._wait_until_ready()
             return self
         except BaseException:
             await self.__aexit__()
             raise
+
+    async def _wait_until_ready(self):
+        """Await the guest ``ready`` frame, failing fast on early exit.
+
+        Cold Docker startup gets its own bounded phase; it does not borrow
+        time from (or add time to) the caller's operation deadline, which
+        starts only after this returns.  If the transport reaches EOF or
+        fails before ``ready``, that is reported immediately instead of
+        waiting out the startup ceiling.
+        """
+        timeout = getattr(self, 'startup_timeout', AGENT_STARTUP_TIMEOUT)
+        ready_task = asyncio.ensure_future(self.ready.wait())
+        relay_task = getattr(self, 'relay_reader', None)
+        pending = {ready_task}
+        if relay_task is not None:
+            pending.add(relay_task)
+        try:
+            done, _ = await asyncio.wait(pending, timeout=timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            # A relay that already exited fails startup even if it managed
+            # to set ready in the same step (ready frame followed by EOF).
+            if relay_task is not None and relay_task.done():
+                error = None
+                if not relay_task.cancelled():
+                    error = relay_task.exception()
+                returncode = getattr(self.transport, 'returncode', None)
+                message = 'Isolated agent exited before ready'
+                if isinstance(returncode, int):
+                    message += f' (rc={returncode})'
+                raise RuntimeError(message) from error
+            if ready_task not in done:
+                raise TimeoutError('Isolated agent did not become ready within the startup bound')
+        finally:
+            if not ready_task.done():
+                ready_task.cancel()
+            with suppress(BaseException):
+                await asyncio.gather(ready_task, return_exceptions=True)
 
     async def __aexit__(self, *_):
         self.stopped = True
@@ -746,13 +898,19 @@ class IsolatedAgent(OpenCode):
                 await _cleanup_await(asyncio.gather(*tasks, return_exceptions=True))
         try:
             if transport is not None:
+                # Shutdown and teardown are separately bounded phases.  A
+                # delayed CLI exit after container removal must never mask
+                # the outcome that brought us here, and cancellation keeps
+                # each bounded wait tracked via _cleanup_await.
+                shutdown = getattr(self, 'shutdown_timeout', AGENT_SHUTDOWN_TIMEOUT)
+                teardown = getattr(self, 'teardown_timeout', AGENT_TEARDOWN_TIMEOUT)
                 try:
-                    await asyncio.wait_for(transport.wait(), 3)
+                    await _cleanup_await(asyncio.wait_for(transport.wait(), shutdown))
                 except TimeoutError:
                     with suppress(Exception):
                         await _cleanup_await(remove_container(self.name))
                     with suppress(Exception):
-                        await asyncio.wait_for(transport.wait(), 10)
+                        await _cleanup_await(asyncio.wait_for(transport.wait(), teardown))
                 except Exception:
                     pass
         finally:
