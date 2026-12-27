@@ -30,6 +30,7 @@ from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
 from worker_bridge import integration, isolation_floor, project as git_project, state_store
 from worker_bridge.async_work import AsyncGate, drain_to_thread
+from worker_bridge.startup import admitted_startup, startup_gate
 from worker_bridge.provider import MODEL, ScriptedProvider, config
 from worker_bridge.verification import SUPERVISION_SECONDS, Verification, read_only_report
 from worker_bridge.reporting import (WAIT_DELTA_FIELDS, accounting_deltas, accounting_snapshot,
@@ -510,7 +511,13 @@ class Run:
         return self._mismatch_proof_stable(baseline, requested_session, expected)
 
     async def supervise(self, profile, instruction, expected):
-        if self.isolated:
+        session_factory = None
+        request_bytes = None
+
+        async def initialize_isolated():
+            nonlocal session_factory, request_bytes
+            if not self.isolated:
+                return
             workspace = self.isolated_workspace()
             if not self.state.get('isolation_initialized'):
                 await workspace.initialize(self.cwd)
@@ -519,15 +526,12 @@ class Run:
             self.state['export_pending'] = True
             self.state.pop('export_error', None)
             self.save()
-            request_bytes = None
             gateway_limits = getattr(self.gateway, 'limits', None) if self.gateway is not None else None
             if isinstance(gateway_limits, dict):
                 request_bytes = gateway_limits.get('request_bytes')
             if request_bytes is None:
                 request_bytes = (self.state.get('limits') or {}).get('request_bytes')
             session_factory = workspace
-        else:
-            session_factory = None
 
         def make_session():
             if self.isolated:
@@ -628,7 +632,7 @@ class Run:
                     raise ValueError(f'OpenCode selected {mismatch} instead of {expected}')
                 retry_started = True
 
-        async with validated_session() as worker:
+        async with admitted_startup(startup_gate(), initialize_isolated, validated_session) as worker:
             self.state['session'] = worker.session
             self.save()
             pending = asyncio.create_task(worker.prompt(instruction))
