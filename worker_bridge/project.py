@@ -48,6 +48,112 @@ def edit_scope(paths):
     return sorted(edit_paths)
 
 
+SCOPE_OVERLAP_LIMIT = 20
+SCOPE_RELEVANT_STATUSES = frozenset(('running', 'needs_attention', 'ready_for_review', 'accepted'))
+
+
+def scope_relation(requested, existing):
+    """Overlap relation between two declared edit paths, or None.
+
+    Paths are compared case-folded (Windows names are case-insensitive).
+    'parent' means the requested directory contains the existing path;
+    'child' means the requested path lies inside the existing directory.
+    Sibling files/directories and mere string prefixes do not overlap.
+    """
+    if not isinstance(requested, str) or not isinstance(existing, str):
+        return None
+    requested_key = requested.casefold()
+    existing_key = existing.casefold()
+    if requested_key == existing_key:
+        return 'same'
+    if requested_key.endswith('/') and existing_key.startswith(requested_key):
+        return 'parent'
+    if existing_key.endswith('/') and requested_key.startswith(existing_key):
+        return 'child'
+    return None
+
+
+def _empty_scope_report():
+    return {'overlaps': [], 'total_overlaps': 0, 'truncated': False, 'warning': None}
+
+
+def scope_candidate(state):
+    """The single projection of a worker record used for scope checks."""
+    paths = state.get('edit_paths')
+    return {'status': state.get('status'), 'supervisor': state.get('supervisor'),
+            'target': state.get('target'), 'workspace': state.get('workspace'),
+            'ownership_generation': state.get('ownership_generation'),
+            'edit_paths': list(paths) if isinstance(paths, (list, tuple)) else []}
+
+
+def scope_overlap_report(requested_paths, candidates, owner, supervisor_state=None):
+    """Bounded advisory report for overlapping declared edit paths.
+
+    ``candidates`` is an iterable of ``(worker_id, state)`` snapshots already
+    read by the caller (no I/O here). Only the same owner's unfinished
+    workers and accepted-but-not-yet-integrated workers in the current
+    session are relevant: integrated workers, closed-session history,
+    workers from a previous session's branch, stale ownership generations,
+    terminal workers and read-only workers
+    (no edit paths) are ignored, as is every other owner's work. The
+    payload names no assignment, checkout or settings data.
+    """
+    if not requested_paths or not owner:
+        return _empty_scope_report()
+    if isinstance(supervisor_state, dict):
+        if supervisor_state.get('closed'):
+            return _empty_scope_report()
+        if supervisor_state.get('owner') not in (None, owner):
+            return _empty_scope_report()
+        integrated = {row.get('worker_id') for row in (supervisor_state.get('integrated') or [])
+                      if isinstance(row, dict)}
+        generation = supervisor_state.get('ownership_generation')
+        branch = supervisor_state.get('branch')
+    else:
+        integrated, generation, branch = set(), None, None
+    overlaps = []
+    total = 0
+    for worker_id, state in candidates:
+        if not isinstance(state, dict) or worker_id in integrated:
+            continue
+        if state.get('supervisor') != owner:
+            continue
+        if state.get('target') not in (None, 'project'):
+            continue
+        if state.get('status') not in SCOPE_RELEVANT_STATUSES:
+            continue
+        if (generation is not None and state.get('ownership_generation') is not None
+                and state.get('ownership_generation') != generation):
+            continue
+        # A worker stamped with a previous session's branch is history even
+        # when the owner matches and no ownership generation was recorded.
+        # Workers with no workspace (dispatched without an open session)
+        # keep the prior behaviour and are not excluded on this ground.
+        workspace = state.get('workspace')
+        if branch is not None and workspace is not None and workspace != branch:
+            continue
+        existing_paths = state.get('edit_paths')
+        if not isinstance(existing_paths, (list, tuple)):
+            continue
+        for existing in existing_paths:
+            for requested in requested_paths:
+                relation = scope_relation(requested, existing)
+                if relation is None:
+                    continue
+                total += 1
+                if len(overlaps) < SCOPE_OVERLAP_LIMIT:
+                    overlaps.append({'worker_id': worker_id, 'status': state.get('status'),
+                                     'requested_path': requested, 'existing_path': existing,
+                                     'relation': relation})
+    warning = None
+    if total:
+        warning = (f'Edit paths overlap {total} path(s) of unfinished or '
+                   'accepted-but-not-integrated workers from this chat; '
+                   'review before dispatching in parallel.')[:400]
+    return {'overlaps': overlaps, 'total_overlaps': total,
+            'truncated': total > len(overlaps), 'warning': warning}
+
+
 def command_text(argv):
     # OpenCode matches the scanner's command string. Independent verification uses argv directly.
     return subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv)

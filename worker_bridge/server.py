@@ -782,8 +782,14 @@ def public(run):
     return result
 
 
-def claim_project_work(owner):
-    """Keep a project with one supervisor through review, even between worker prompts."""
+def claim_project_work(owner, *, scope_states=None):
+    """Keep a project with one supervisor through review, even between worker prompts.
+
+    Returns the supervisor state loaded here (or None). When ``scope_states``
+    is a list, snapshots of the worker states already read by this claim are
+    appended to it, so dispatch-scope warnings reuse this scan instead of
+    reading every worker record a second time.
+    """
     supervisor_state = integration.load(RUNS / 'supervisor.json')
     # Only an open supervisor session defines the current ownership generation.
     # A missing/closed supervisor has no current generation to compare against,
@@ -830,6 +836,9 @@ def claim_project_work(owner):
             # evidence only and must not block future sessions forever.
             raise ValueError('Stale ownership generation: this worker was transferred to a new '
                              'supervising chat; the previous owner cannot write to it')
+        if scope_states is not None:
+            scope_states.append((file.parent.name, git_project.scope_candidate(state)))
+    return supervisor_state
 
 
 @app.tool()
@@ -1081,6 +1090,42 @@ async def worker_models(query: str = '', model: str = '') -> dict:
 
 
 @app.tool()
+async def worker_check_scope(ctx: Context, edit_paths: list[str] | None = None) -> dict:
+    """Dry-run check for overlap with this chat's unfinished or accepted-but-not-integrated workers.
+
+    Read-only: creates and modifies no worker, worktree or state record, and
+    never reports another chat's workers. Integrated, closed-session and
+    read-only workers are ignored. The overlap list is bounded.
+    """
+    if PROJECT_ROOT is None:
+        raise ValueError('Register the MCP server for a repository first')
+    owner = supervisor(ctx)
+    if not owner:
+        raise ValueError('Project workers require a supervising Codex chat ID')
+    paths = git_project.edit_scope(edit_paths or [])
+
+    def scan():
+        supervisor_record = integration.load(RUNS / 'supervisor.json')
+        candidates = []
+        # A closed session is history: ignore its workers without scanning them.
+        # Otherwise this explicit tool reads the current worker records once,
+        # directly (never via get(), which would cancel interrupted workers).
+        if paths and not (supervisor_record and (supervisor_record.get('closed')
+                                                  or supervisor_record.get('owner') not in (None, owner))):
+            for file in sorted(RUNS.glob('*/status.json')):
+                state = state_store.load(file, 'worker')
+                candidates.append((file.parent.name, git_project.scope_candidate(state)))
+        return supervisor_record, candidates
+
+    # Read-only disk scan off the event loop.
+    supervisor_record, candidates = await drain_to_thread(scan)
+    report = git_project.scope_overlap_report(paths, candidates, owner, supervisor_record)
+    return {'edit_paths': paths, 'overlap': bool(report['total_overlaps']),
+            'overlaps': report['overlaps'], 'total_overlaps': report['total_overlaps'],
+            'truncated': report['truncated'], 'warning': report['warning']}
+
+
+@app.tool()
 async def worker_start_project(assignment: str, model: str, route: str, ctx: Context,
                                edit_paths: list[str] | None = None, checks: list[list[str]] | None = None,
                                base: str | None = None, effort: str = 'high', request_limit: int = 20,
@@ -1131,7 +1176,8 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
             selected_execution = None
 
             def intake():
-                claim_project_work(owner)
+                scope_states = []
+                claimed_supervisor = claim_project_work(owner, scope_states=scope_states)
                 if effective != merge_policy(load_project_policy(RUNS / 'privacy.json'), privacy):
                     raise ValueError('Project privacy policy changed during dispatch; retry with the current policy')
                 policy = load_execution_policy()
@@ -1149,7 +1195,10 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                     raw_resources = (isolated_resources if isolated_resources is not None
                                      else policy.get('isolated_resources'))
                     resources = normalized_isolated_resources(raw_resources)
-                return policy, selected, resources
+                # Reuses the states claim_project_work already read above.
+                scope_report = git_project.scope_overlap_report(
+                    paths, scope_states, owner, claimed_supervisor)
+                return policy, selected, resources, scope_report
 
             def resolve_supervisor(selected_value, image_value, base_value):
                 current = integration.load(RUNS / 'supervisor.json')
@@ -1189,7 +1238,8 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                     shutil.rmtree(directory, ignore_errors=True)
 
             try:
-                execution_policy, selected_execution, effective_resources = await drain_to_thread(intake)
+                (execution_policy, selected_execution, effective_resources,
+                 scope_report) = await drain_to_thread(intake)
                 image = None
                 if selected_execution == 'isolated':
                     from worker_bridge.isolation import resolve_image
@@ -1222,7 +1272,12 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                 active[worker_id] = run
                 run.launch(instruction, owner)
                 launched = True
-                return public(run)
+                result = public(run)
+                # Advisory only: overlapping dispatch still succeeds exactly
+                # as before, with the bounded warning attached.
+                if scope_report and scope_report.get('overlaps'):
+                    result['scope_warning'] = scope_report
+                return result
             except BaseException:
                 if not launched:
                     active.pop(worker_id, None)
