@@ -178,6 +178,11 @@ class ValidatorTests(unittest.TestCase):
              'invalid_field', 'messages[2].reasoning_details'),
             ('detail_string', lambda b: b['messages'][2].update({'reasoning_details': [SECRET]}),
              'invalid_field', 'messages[2].reasoning_details[0]'),
+            ('role_array', lambda b: b['messages'][2].update(role=[]),
+             'invalid_field', 'messages[2].role'),
+            ('detail_type_object', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(type={})]}),
+             'unsupported_reasoning_type', 'messages[2].reasoning_details[0].type'),
             ('detail_bad_type', lambda b: b['messages'][2].update(
                 {'reasoning_details': [detail(type='reasoning.file')]}),
              'unsupported_reasoning_type', 'messages[2].reasoning_details[0].type'),

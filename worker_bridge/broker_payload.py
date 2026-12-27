@@ -115,7 +115,7 @@ def _reasoning_details(value, field):
         if not isinstance(detail, dict):
             _invalid(at)
         kind = detail.get('type')
-        payload = _REASONING_PAYLOAD.get(kind)
+        payload = _REASONING_PAYLOAD.get(kind) if isinstance(kind, str) else None
         if payload is None:
             _fail(f'{at}.type', 'unsupported_reasoning_type', 'reasoning type')
         _unknown(detail, {'type', payload, 'index'} | _REASONING_META,
@@ -138,7 +138,7 @@ def _messages(value):
         if not isinstance(message, dict):
             _invalid(at)
         _unknown(message, _MESSAGE_FIELDS, at, 'unsupported_message_field')
-        if message.get('role') not in _ROLES:
+        if not isinstance(message.get('role'), str) or message['role'] not in _ROLES:
             _invalid(f'{at}.role')
         if message.get('role') != 'assistant':
             for name in ('reasoning_details', 'reasoning'):
