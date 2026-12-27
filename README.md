@@ -7,67 +7,52 @@
 [![Release](https://img.shields.io/github/v/tag/aradhyam219/worker_bridge?label=release)](https://github.com/aradhyam219/worker_bridge/tags)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](LICENSE)
 
-Worker Bridge lets you continue working in your usual Codex chat while your supervisor delegates coding tasks to external AI models through OpenCode and OpenRouter.
+Keep working in your ordinary Codex chat. Worker Bridge lets the Codex supervisor delegate implementation and investigation to external AI workers through OpenCode and OpenRouter, conserving your Codex subscription usage for planning, judgment, review and integration. Workers can run independently or in parallel. Promotion to your branch requires your approval, and a remote push requires a separate instruction from you.
 
-The idea is simple. Give Codex responsibility for architecture, planning, task allocation, review and integration. Let capable, affordable workers handle appropriate implementation and investigation tasks, working independently or in parallel.
-
-You talk to Codex naturally. It manages the workers, requests corrections, monitors spending and reviews their actual code.
-
-[Getting started](#getting-started) · [How it works](#how-it-works) · [Features](#what-you-get) · [Setup guide](docs/SETUP.md) · [Operating protocol](worker_bridge/protocol.md)
+[How it works](#how-it-works) · [Getting started](#getting-started) · [What's new in v1.1.0](#whats-new-in-v110) · [Features](#what-you-get) · [Setup guide](docs/SETUP.md) · [Operating protocol](worker_bridge/protocol.md)
 
 ## How it works
 
 ```mermaid
 flowchart TD
-    U["You · Codex chat"] --> S["Codex supervisor"]
-    S --> B["Worker Bridge · MCP"]
-    B --> W1["OpenCode worker A"]
-    B --> W2["OpenCode worker B"]
-    B --> W3["OpenCode worker N"]
-    W1 --> R["OpenRouter · selected models"]
-    W2 --> R
-    W3 --> R
-    W1 --> A["Worktree A"]
-    W2 --> C["Worktree B"]
-    W3 --> D["Worktree N"]
-    A --> V["Supervisor review and independent verification"]
-    C --> V
-    D --> V
-    V --> I["Supervisor branch"]
-    I -->|"Your approval"| L["Your local branch"]
-    L -->|"Your instruction"| G["Remote repository"]
+    S["You + Codex supervisor<br/>ordinary chat · planning · review"]
+    B["Worker Bridge MCP<br/>assignments · status · cost"]
+    P["Worker pool<br/>OpenCode workers · flexible · parallel"]
+    N["Native · trusted<br/>worktree · host authority"]
+    D["Isolated · opt-in<br/>Docker clone · no mounts · no direct network"]
+    K["Local broker<br/>key held host-side · pinned route"]
+    O["OpenRouter<br/>pinned provider route"]
+    C["Exact candidate<br/>independent verification · supervisor review"]
+    subgraph delivery["Approval-controlled delivery"]
+        direction LR
+        I["Supervisor branch<br/>integration verification"] -->|"your approval"| L["Your local branch"]
+        L -->|"separate instruction"| RP["Remote push"]
+    end
+    S <-->|"assignments · status · cost"| B
+    B --> P
+    P --> N
+    P --> D
+    P -.->|"inference"| K
+    K --> O
+    N --> C
+    D --> C
+    C -.->|"corrections"| B
+    C -->|"accepted"| delivery
+    classDef control fill:#dbeafe,stroke:#3b82f6,color:#172554
+    classDef bridge fill:#ffedd5,stroke:#ea580c,color:#431407
+    classDef work fill:#dcfce7,stroke:#22c55e,color:#052e16
+    class S,I,L,RP control
+    class B,K,O bridge
+    class P,N,D,C work
 ```
 
-1. **Plan together.** Describe a task in your existing Codex conversation. Codex decides where delegation makes sense.
-2. **Delegate.** Workers receive focused assignments, relevant project and skill instructions, edit boundaries and verification commands.
-3. **Implement.** Workers investigate, edit and test independently. Codex can send follow-ups, extend allowances or stop a worker.
-4. **Review.** Codex inspects the actual changes and independently verifies the candidate before integrating it into a supervisor worktree.
-5. **Deliver.** Codex commits the reviewed result locally. You approve promotion to your branch and separately decide when to push remotely.
+Codex remains the supervisor model for your chat. External OpenRouter workers handle delegated assignments, and the supervisor retains tasks that need its own judgment. The operating protocol prohibits native Codex subagents while Worker Bridge is active. Execution mode is selected for each assignment within the project's execution policy.
 
-## What you get
-
-| Feature | What it means in practice |
-| --- | --- |
-| Model flexibility | Choose supported OpenRouter models and provider routes. |
-| Adaptive delegation | Codex chooses worker count and reasoning effort based on the task, quality and cost. |
-| Isolated worktrees | Independent workers can work concurrently without touching your original checkout. |
-| Persistent sessions | Resume related assignments and corrections with existing worker context. |
-| Independent verification | Acceptance is bound to the exact candidate and passing checks. |
-| Cost visibility | Track spend by provider generation, including retries and rejected candidates. |
-| Context efficiency | Workers reuse relevant context, favor targeted file reads and avoid redundant commands. |
-| Skill guidance | Codex passes relevant portable instructions from its installed skills, inline or as approved `skill_files`. |
-| Cancellation and recovery | Stop local worker processes, recover interrupted work and reconcile outstanding charges. |
-| Privacy modes | `standard` denies data collection; `strict_zdr` requires verified ZDR-only route eligibility. |
-| Isolated execution (opt-in) | Explicit Linux Docker workers run in independent clones, with no host mounts and no open network; per-sandbox CPU, memory and tmpfs bounds are set with normalized `isolated_resources` (these are sandbox limits, not a worker-count cap). |
-| Compact supervision | Group waits return compact actionable status by default; bounded review windows renew the group while you review. |
-
-### Models and providers
-
-The current preferred worker is **Muse Ember 1.1 via Google Vertex** (`google-vertex/global`), selected after supervised coding trials. DeepSeek V4.1 Flash 1214 and 1017 through Pearl Research FP4 are also established options.
-
-You can request fresh model choices at any point. The supervisor considers quality, time to acceptance, reasoning effort, token prices and cache performance. Workers retain their selected model, route and reasoning effort across follow-ups.
-
-Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_collection: deny`. `strict_zdr` requires an account with ZDR only — including safety retention off and logging off — with the credential fingerprint locally bound and strict route eligibility verified; it never silently substitutes a non-strict route. The current Vertex Ember route has safety retention and is not strict.
+1. **Plan together.** Describe a task in your existing Codex conversation. Codex decides where delegation makes sense, chooses the worker count and reasoning effort, and sets the edit scope and verification commands.
+2. **Delegate.** Workers receive focused assignments, relevant project and skill instructions, and explicit boundaries. The local broker holds the OpenRouter key and sends authenticated requests to OpenRouter, which routes them to the pinned provider.
+3. **Implement.** Workers investigate, edit and test independently, in parallel when tasks are independent. Codex can follow up on the saved session, extend allowances, or cancel a worker.
+4. **Review.** Codex inspects the actual changes and independently verifies the exact candidate. Passing checks serve as evidence; acceptance is a separate supervisor decision. Accepted candidates are integrated on a supervisor branch and the combined tree is verified again.
+5. **Deliver on your approval.** Codex commits the reviewed result locally. Promotion to your branch requires your approval, and a remote push requires a separate instruction from you.
 
 ## Getting started
 
@@ -94,30 +79,79 @@ The `worker-bridge:worker-bridge` skill helps register the project and verify th
 
 ### 3. Start working
 
-Ask Codex to work on your project as usual. Before paid delegation, confirm that the relevant committed code may be sent to the selected external provider. Codex handles assignments, supervision and review.
+Ask Codex to work on your project as usual. Before paid delegation, confirm that the relevant committed code may be sent through OpenRouter to the selected provider. Codex handles assignments, supervision and review.
 
-## Supervision and execution
+## What's new in v1.1.0
 
-One supervising chat owns a project's unfinished work. Workers begin from an exact committed supervisor revision. Independent tasks can share that revision, while dependent tasks can start from a later supervisor commit. Your original checkout retains its local edits and untracked files.
+- **Opt-in isolated execution:** Linux Docker workers in independent clones with bounded per-sandbox resources, fresh isolated snapshots for checks, and explicit export/discard recovery.
+- **Compact supervision and accounting:** group waits return compact actionable status by default, review windows are explicitly bounded, and token/cost usage is recorded by provider generation with missing counters flagged.
+- **Frozen portable skills:** relevant skill guidance travels inline or as approved `skill_files` with hashes frozen for the assignment.
+- **Explicit privacy policies:** `standard` denies data collection, and `strict_zdr` requires a verified ZDR-only route with no silent substitution.
 
-- The supervisor can assign read-only investigations or bounded edits to repository-relative paths.
-- Verification commands are explicit argument arrays. Protected paths and unexpected changes are checked at acceptance.
-- Workers start with 20 cumulative inference requests and five minutes per prompt by default. Allowances are dynamic rather than fixed: the supervisor sets and extends request allowances per task and correction as the work justifies, with no fixed worker concurrency or dollar cap imposed by the bridge.
-- Request size and output limits derive from the chosen endpoint and can be adjusted between prompts.
-- The broker honors any OpenRouter key spending limit. The supervisor tracks costs and reports each $5 milestone.
-- `worker_wait_group` defaults to compact actionable status, waits up to 120 seconds, and returns full detail only when `detailed=true` is requested. `worker_review_window(seconds)` grants an explicit bounded review window (maximum 600 seconds), during which the group is renewed.
+See the [changelog](CHANGELOG.md) for the full v1.1.0 release notes.
 
-The [complete operating protocol](worker_bridge/protocol.md) describes lifecycle notifications, review, integration, escalation and context efficiency. Installed clients can retrieve it through `worker_protocol`.
+## What you get
 
-### Execution boundaries
+| Feature | What it means in practice |
+| --- | --- |
+| Flexible parallel workers | Several workers on independent tasks, or one focused worker. The bridge imposes no fixed worker count, and saved sessions support follow-ups. |
+| Supervisor-led review | Codex plans, assigns, reviews actual diffs, verifies the exact candidate, integrates accepted work, and verifies the combined tree. Your original checkout keeps your local edits and untracked files. |
+| Two execution modes | Selected for each assignment within project policy: a native trusted worktree on the host, or an opt-in isolated Docker clone with no host mounts and no direct network. |
+| Compact supervision | `worker_wait_group` waits up to 120 seconds and returns compact actionable status by default (`detailed=true` on demand). `worker_review_window(seconds)` grants a bounded window of up to 600 seconds, with the group renewed during review. |
+| Right-sized requests | Workers start with 20 cumulative inference requests and five minutes per prompt. Request-size and output allowances derive from the chosen endpoint, can be adjusted between prompts, and can be extended per task. |
+| Skill guidance | Relevant installed-skill rules travel with the assignment, inline or as approved hash-frozen `skill_files`. |
+| Cost visibility | Spend recorded by provider generation, including retries and rejected candidates, with a supervisor report at each $5 milestone. Missing token counters are flagged. Codex's own local-log usage is reported separately. |
+| Privacy choice | `worker_privacy(policy)` is set explicitly before paid work: `standard` (data collection denied) or verified `strict_zdr`. |
+| Cancellation & recovery | Stop local worker processes, recover interrupted work, reconcile outstanding charges, and retry pending candidate exports. Unexported isolated candidates require an explicit discard decision. |
 
-By default, `worker_execution(mode, image)` is `native` for compatibility: workers execute permitted commands with the Windows user's authority, so native mode is trusted execution. Git worktrees isolate edits, OpenCode tool rules govern permitted operations, and Windows Job Objects manage local process cleanup. Use trusted repositories, commands and providers. Upstream cancellation and billing depend on the provider route.
+### Models and providers
 
-Isolated execution is explicit and opt-in, never the silent default: Linux Docker (AMD64) workers run from a prepared, pinned image in independent clones, with no host mounts, no network except a scoped stdio inference broker, and a nonroot user. Independent checks run in fresh isolated snapshots, the candidate is exported for supervisor review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated mode supports Linux-compatible commands only and does not support Git-sensitive verifier commands, tracked or modified protected config, symlinks or submodules, or new or changed executable modes. The launcher's `build-isolation` creates the image; it is opt-in per project and does not silently fall back to native execution.
+The current preferred worker is **Muse Ember 1.1 via Google Vertex** (`google-vertex/global`), selected after supervised coding trials. DeepSeek V4.1 Flash 1214 and 1017 through Pearl Research FP4 are also established options.
 
-For isolated work, `worker_execution` and `worker_start_project` accept normalized `isolated_resources`: `cpu` 0.05–16 (default 2), `memory_mb` 128–16384 (default 2048), and `tmpfs_mb` 16–4096 (default 512). These bound each sandbox's resources; they are distinct from worker count and add no fixed worker concurrency or spend cap. Candidate archives are bounded by depth, path and count, relay request bytes and concurrency are bounded, and heavy archive/mirror work runs asynchronously off the supervision event loop. If export is pending (`export_pending`), the prompt outcome is preserved, acceptance is blocked until export succeeds, and export can be retried. Releasing a failed/cancelled worker with an unexported candidate requires explicit `discard_unexported` plus `discard_reason` (and an explicit discard option on `supervisor_close`); an unexported candidate is never silently discarded.
+You can request fresh model choices at any point. The supervisor weighs quality, time to acceptance, reasoning effort, token prices and cache performance. Workers keep their selected model, route and reasoning effort across follow-ups.
 
-Credentials are stored in Windows Credential Manager. The local broker makes authenticated requests to OpenRouter.
+Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_collection: deny`. `strict_zdr` requires an account with ZDR only — including safety retention off and logging off — with the credential fingerprint locally bound and strict route eligibility verified; it never silently substitutes a non-strict route. The current Vertex Ember route has safety retention and is not strict.
+
+The OpenRouter key is stored in Windows Credential Manager and held by the local broker on the host. The broker authenticates requests to OpenRouter, which routes them to the pinned provider. Native workers run with the same Windows user authority as permitted host code, so native mode is trusted execution.
+
+## Execution modes and safety
+
+One supervising chat owns a project's unfinished work. Workers begin from an exact committed supervisor revision; independent tasks can share that revision, while dependent tasks can start from a later supervisor commit. The supervisor can assign read-only investigations or bounded edits to repository-relative paths, with explicit verification commands as argument arrays. Protected paths and unexpected changes are checked at acceptance.
+
+Workers start with 20 cumulative inference requests and five minutes per prompt by default. Request-size and output allowances derive from the chosen endpoint and can be adjusted between prompts. The supervisor sets and extends allowances per task as the work justifies, with no fixed worker concurrency or dollar cap imposed by the bridge. The broker honors any OpenRouter key spending limit, and the supervisor reports each $5 milestone. Execution mode is selected for each assignment within the project's execution policy, set with `worker_execution(mode, image)`.
+
+| | Native (default) | Isolated (opt-in) |
+| --- | --- | --- |
+| Runs as | Permitted commands under your Windows user's authority (**trusted execution**) | Linux Docker (AMD64) from a prepared, pinned image, as a nonroot user |
+| Checkout | Git worktree, edits isolated from your original checkout | Independent clone, no host mounts |
+| Network | Host network available to permitted code; inference goes through the local broker | No direct network; only a scoped stdio inference broker |
+| Checks | Independent verification of the candidate | Fresh isolated snapshots; candidate exported for supervisor review |
+| Cleanup | Windows Job Objects manage local process cleanup | Environment released after acceptance or cancellation |
+
+Native mode is the compatibility path. Git worktrees isolate edits and OpenCode tool rules govern permitted operations. Permitted code — including a test run by a permitted command — executes with your Windows user authority and host network access, so native mode is trusted execution on the host. Inference requests go through the local broker. Use trusted repositories, commands and providers. Upstream cancellation and billing depend on the provider route.
+
+Isolated mode is explicit and opt-in, with no silent fallback to native. The [operating protocol](worker_bridge/protocol.md) describes lifecycle notifications, review, integration, escalation and context efficiency; installed clients can retrieve it through `worker_protocol`.
+
+<details>
+<summary><strong>Isolated-mode limits, resources and recovery details</strong></summary>
+
+- The launcher's `build-isolation` creates the pinned image; opting in is per project via `worker_execution(mode, image)`.
+- `isolated_resources` (on `worker_execution` and `worker_start_project`) bounds each sandbox: `cpu` 0.05–16 (default 2), `memory_mb` 128–16384 (default 2048), `tmpfs_mb` 16–4096 (default 512). These are sandbox limits, not a worker-count cap.
+- Isolated mode supports Linux-compatible commands only. It does not support Git-sensitive verifier commands, tracked or modified protected config, symlinks or submodules, or new or changed executable modes.
+- Candidate archives are bounded by depth, path and count; relay request bytes and concurrency are bounded; heavy archive/mirror work runs asynchronously off the supervision event loop.
+- While export is pending (`export_pending`), the prompt outcome is preserved, acceptance is blocked until export succeeds, and export can be retried.
+- Releasing a failed/cancelled worker with an unexported candidate requires explicit `discard_unexported` plus `discard_reason` (and an explicit discard option on `supervisor_close`); an unexported candidate is never silently discarded.
+
+</details>
+
+## Validation snapshot (v1.1.0)
+
+An honest picture of what was verified for this release — details and caveats live in [Experimentation and technical debt](docs/EXPERIMENTATION_AND_TECH_DEBT.md):
+
+- **63 discovered unit tests:** 62 passed, with one conditional filesystem skip. Separate checks covered seven privacy and skill tests, native MCP and crash recovery, the Docker/MCP isolated lifecycle, and portable installation/registration.
+- **Two small paid smoke tests** (Muse Ember 1.1 High via Google Vertex, identical fixtures): native passed in 18.22s for $0.001848; isolated passed in 15.77s for $0.001351. Both candidates were independently verified and accepted.
+
+The paid pair consisted of small, warm-engine smoke tests sized for lifecycle verification. Broader comparisons remain in the [experimentation backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md).
 
 ## Documentation
 
@@ -143,11 +177,13 @@ python -m worker_bridge.register 'C:/path/to/repository'
 
 Registration persists in the project's .codex/config.toml as openrouter_workers and preserves unrelated settings. One installation serves multiple projects. Project registrations store an absolute path and require a trusted project. The installed launcher provides the equivalent registration command.
 
-The supervisor starts or recovers its integration worktree with supervisor_start, attaches worker worktrees to the chat, and discovers route options with worker_models. Supply repository-relative files or directories ending in a slash, such as src/package/. An empty edit scope is read-only. Verification commands are argument arrays, for example ["python", "-B", "-m", "unittest", "-v"]. Ensure dependencies are available and generated artifacts are kept outside the worker checkout or removed inside the check. Review modifications to verification code and configuration before execution.
+The supervisor starts or recovers its integration worktree with supervisor_start, attaches worker worktrees to the chat, and discovers route options with worker_models. Supply repository-relative files or directories ending in a slash, such as `src/package/`. An empty edit scope is read-only. Verification commands are argument arrays, for example `["python", "-B", "-m", "unittest", "-v"]`. Ensure dependencies are available and generated artifacts are kept outside the worker checkout or removed inside the check. Review modifications to verification code and configuration before execution.
 
 Skill guidance can be passed inline with `skill_guidance`, or explicitly with `skill_files`: absolute, approved `SKILL.md` paths whose hashes are frozen for the assignment.
 
-Results include effective settings, request bytes, output allowances, independent check evidence and usage by provider generation. The supervisor can adjust allowances with worker_extend.
+Results include effective settings, request bytes, output allowances, independent check evidence and usage by provider generation. The supervisor can adjust allowances with `worker_extend`.
+
+`worker_wait_group` defaults to compact actionable status, waits up to 120 seconds, and returns full detail only when `detailed=true` is requested. `worker_review_window(seconds)` grants an explicit bounded review window (maximum 600 seconds), during which the group is renewed.
 
 Usage reporting includes known token counts and flags missing counters rather than estimating them, safe structural HMAC prompt diagnostics, and lifecycle timestamps. For Codex's own usage, the launcher reads only local log metadata:
 
