@@ -140,25 +140,16 @@ The findings and design choices require a separate discussion before implementat
 
 ## Post-port follow-up priorities
 
-From `docs/POST_PORT_REVIEW.md` (proposed order items 4–6, plus the savings
-method and item 6's closing modularization note). Phases 4, 5 and 6 are
-**HIGH priority future work**; phase 7 is **LOW priority**. Existing backlog
-above/below is preserved unchanged.
+Source material sits in `docs/POST_PORT_REVIEW.md` under proposed order items 4 to 6 and the savings method and the closing modularization note from item 6. Phases 4, 5 and 6 carry **HIGH priority**. Phase 7 carries **LOW priority**. Earlier backlog entries on this page remain unchanged.
 
 | Phase | Priority | Work |
 | --- | --- | --- |
-| 4. Make isolation practical | HIGH | Reproducible dependency-image example: pinned packages, same nonroot guest contract, runtime networking disabled. Native execution remains trusted on both systems; a same-user process may still reach host credentials despite a filtered environment. Local preflight for tracked secrets reporting only locations, with coverage limits stated. Restrict broker payloads to supported fields and text by default; check nested content before forwarding. Provider fetching an external URL is plausible, not demonstrated. The model necessarily receives submitted text. |
-| 5. Keep parallel work responsive | HIGH | Git calls in async paths (e.g. `worker_start_project`) can block the loop sending five-second heartbeats; guest watchdog expires after 30s. First test a slow operation alongside a healthy worker before changing concurrency. Move blocking work off the event loop retaining project serialization, cancellation cleanup and revision checks; test responsiveness and watchdog cleanup on real disconnects. |
-| 6. Control overhead, retention, chores and benchmarking | HIGH | Default routine responses to compact progress/cost deltas, detail on demand. Prefer vetted skill files when reusable, short inline guidance when smaller. Group waits interruptible and aligned with MCP timeouts. Tool caches outside the candidate instead of silently ignoring whole directories. Preview-first cleanup for closed, clean, bridge-owned checkouts; retain unpromoted commits and accounting. Benchmarking: later only, solo Codex vs Worker Bridge (never native subagents — explicitly excluded), five matched tasks, fresh sessions, identical revisions, independent acceptance; count supervisor input/cached input/output, corrections, failures, elapsed time through acceptance and external spend separately, missing counters explicit, quality/completion alongside cost; start with a single paired pilot. |
-| 7. Modularization and docs | LOW | Extract `server.py` components incrementally only after regression coverage; update docs/release notes with each extraction. No rush while the runtime contract is still moving. |
+| 4. Make isolation practical | HIGH | Ship a reproducible dependency-image example with pinned packages and the same nonroot guest contract and disabled runtime networking. Native execution remains trusted on both systems and a same-user process may reach host credentials despite a filtered environment. Add a local tracked-secret preflight with location-only reporting and stated coverage limits. Restrict broker payloads to supported fields and text by default and inspect nested content before forwarding. Provider fetching of an external URL remains plausible and undemonstrated. Submitted text necessarily reaches the model. |
+| 5. Keep parallel work responsive | HIGH | Test a slow operation beside a healthy worker before changing concurrency. Git calls in async paths such as `worker_start_project` can block heartbeat delivery and the guest watchdog expires after 30 seconds. Move blocking work off the event loop with project serialization and cancellation cleanup and revision checks retained. Test responsiveness and watchdog cleanup on real disconnects. |
+| 6. Control overhead, retention, chores and benchmarking | HIGH | Default routine responses to compact progress and cost deltas with detail on demand. Prefer vetted skill files for reusable guidance and short inline guidance for smaller needs. Keep group waits interruptible and aligned with MCP timeouts. Place tool caches outside the candidate and handle whole directories explicitly. Add preview-first cleanup for closed and clean and bridge-owned checkouts with unpromoted commits and accounting retained. Run benchmarking later with solo Codex and Worker Bridge on five matched tasks with fresh sessions and identical revisions and independent acceptance. Count supervisor input and cached input and output and corrections and failures and elapsed time through acceptance and external spend separately. Keep missing counters explicit and report quality and completion beside cost. Start with a single paired pilot. |
+| 7. Modularization and docs | LOW | Extract `server.py` components incrementally after regression coverage and update docs and release notes with each extraction. Modularization has no rush while the runtime contract keeps moving. |
 
-**Deferred separately:** Windows-specific executable resolution and validation
-(item 2 in the review: trusted absolute tool paths per machine, excluding
-project/current-directory search entries, trusted installation start directory,
-refreshing existing registrations). Windows executable selection is
-unconfirmed at runtime and remains a code-review concern; test registration,
-replacement and tool selection on Windows and Linux when that phase is taken
-up — not folded into phases 4–7 above.
+**Deferred separately.** Windows-specific executable resolution and validation remain open. The item covers trusted absolute tool paths per machine and exclusion of project and current-directory search entries and a trusted installation start directory and refresh of existing registrations. Windows executable selection remains a code-review concern with no runtime confirmation in this note. Registration and replacement and tool selection need Windows runtime testing when this deferred item starts. Phases 4 to 7 stay separate from this item.
 
 ## Experiment reporting
 

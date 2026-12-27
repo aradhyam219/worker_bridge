@@ -27,6 +27,103 @@ Native mode is trusted execution with the host user's privileges. The bridge fil
 
 For isolation, run `python3.11 "$bridge_home/launch.py" build-isolation` and explicitly select isolated mode via `worker_execution`. Behind a TLS proxy, set `SSL_CERT_FILE` to the trusted CA bundle for the build. BuildKit mounts it only for the download step. The runner rejects remote Docker endpoints and explicit `DOCKER_HOST` or `DOCKER_CONTEXT` overrides.
 
+### Verification, policy and recovery
+
+The commands in this section use `bridge_home` from the install steps above.
+
+#### Python test verification
+
+The trusted runner applies to these command forms.
+
+- `python -m unittest ...`
+- `python -m pytest ...`
+- `pytest ...`
+- `py.test ...`
+
+Flags before `-m` are classified with separate `-W` and `-X` values skipped. Plain script commands keep the supplied argv and pass on exit code. This covers script paths and `python -c ...` commands and module forms outside unittest and pytest. Bare Python and pytest names resolve through PATH during planning. A readable pytest shebang supplies the interpreter when present.
+
+The runner loads the test framework before candidate import roots enter `sys.path`. It removes nonstandard meta path finders and inherited path entries outside the Python installation. Candidate roots come first and the candidate directory follows. Native evidence returns through a nonce-bound result file outside the candidate. Isolated evidence returns through a guest trailer in the bounded log tail and must match the runner version and check kind.
+
+- Unittest evidence needs a successful framework result with at least one executed test and at least one non-skipped test and no unexpected success.
+- Pytest evidence needs exit status zero with at least one passed test and no failed test and no collected test outside the candidate.
+- Zero collected tests, zero run tests and all-skipped suites fail for recognised checks.
+- Candidate top-level packages loaded after the runner baseline must resolve inside detected import roots.
+- Unittest suites and pytest items defined outside the candidate fail the check.
+- Missing evidence and mismatched evidence fail the check.
+
+Evidence records runner version and execution mode and image and Python major.minor version and command kinds and interpreter names and import roots. Changing any recorded value changes the verifier digest and candidate fingerprint. Integration commit requires the current verifier configuration.
+
+Candidate code runs inside the runner process for recognised checks. Defective or malicious test code can interfere with its own process. Printed summaries carry no pass value for recognised checks.
+
+Explicit import roots take priority in this order.
+
+- Worker Bridge `python_import_roots` under `[tool.worker_bridge]` in `pyproject.toml`.
+- Pytest `pythonpath` in `pyproject.toml` or `pytest.ini` or `setup.cfg` or `tox.ini`.
+- Setuptools `package-dir` empty-string entry in `pyproject.toml`.
+
+Declared roots must be existing directories inside the candidate. Empty root sets and missing roots and roots outside the candidate fail. Automatic detection covers a flat checkout and a `src` checkout and `container/child/src` layouts. Automatic detection fails when two roots offer the same top-level name.
+
+```toml
+[tool.worker_bridge]
+python_import_roots = ["src"]
+```
+
+#### Docker image refresh after upgrade
+
+Rebuild the isolated image after every upgrade with the upgraded launcher. The build copies the current trusted runner from the installed package into the image context and prints the resolved image ID. Recognised isolated test checks require the `worker-bridge-verifier` image label to match the installed runner version. A stale label fails before guest execution starts.
+
+Rebuilding leaves the saved execution pin unchanged. Update the pin through the local policy CLI before relying on the refreshed image.
+
+```bash
+python3.11 "$bridge_home/launch.py" build-isolation
+python3.11 "$bridge_home/launch.py" policy execution /absolute/path/to/project --mode isolated --image worker-bridge-isolated:2.4.5-verifier1
+```
+
+The policy command also accepts the printed resolved image ID in place of the tag.
+
+#### Trusted local mode and protected mode
+
+Trusted local mode has no pinned approval public key. MCP privacy patches preserve omitted fields and explicit null clears `allowed_routes`. MCP privacy changes may tighten routes. Broadening routes and clearing routes and leaving strict mode and changing strict confirmation and rebinding the strict fingerprint need the local policy CLI in trusted local mode. MCP execution changes may select isolated mode with the configured image and may set isolated resources. Downgrading isolated mode to native and selecting a different image need the local policy CLI in trusted local mode.
+
+The local policy CLI applies supplied options to the current policy and preserves omitted values. It takes the project locks and refuses unfinished work and unreadable records before writing. A same-user process with shell access can run this CLI. Trusted local mode separates MCP authority from local operator commands and gives no proof of human intent against a same-user process.
+
+```bash
+python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --routes route-a,route-b
+python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --mode strict_zdr --confirm-strict
+python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --clear-routes
+python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --clear-confirmation
+python3.11 "$bridge_home/launch.py" policy execution /absolute/path/to/project --mode native
+```
+
+Protected mode starts with an Ed25519 public key outside the project in the supervisor process environment. `WORKER_BRIDGE_APPROVAL_PUBLIC_KEY` holds 64 hex characters. `WORKER_BRIDGE_APPROVAL_PUBLIC_KEY_FILE` holds an absolute file path and the file holds 64 hex characters or raw 32 bytes. First use pins the public key hex to `approval-public-key.txt` in the project runs directory. Later startup uses the pin when the environment variable is absent. A conflicting configured key fails closed and a corrupt pin fails closed. The installed setup provides the `cryptography` package used for Ed25519 verification.
+
+Protected relaxations and promotion need a valid external signature. Privacy and execution signatures bind the project identifier and operation and old policy and new policy and expiry. Promotion signatures bind the project identifier and operation and expected destination and approved commit and expiry. The approval file holds `expires_at` and `signature` fields and the signature holds 128 hex characters. Expiry values compare as Unix seconds. An external signer signs the canonical message defined by `approvals.canonical_message`. The bridge reads expiry and signature fields from approval input and stores public key material only. Control over the supervisor process environment or host account sits outside the protected boundary.
+
+```bash
+export WORKER_BRIDGE_APPROVAL_PUBLIC_KEY_FILE=/absolute/path/outside/project/approval-public-key.hex
+python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --mode standard --approval-file /absolute/path/outside/project/approval.json
+python3.11 "$bridge_home/launch.py" policy execution /absolute/path/to/project --mode native --approval-file /absolute/path/outside/project/approval.json
+python3.11 "$bridge_home/launch.py" promote /absolute/path/to/project --approved-commit COMMIT_SHA --expected-destination COMMIT_SHA --approval-file /absolute/path/outside/project/approval.json
+```
+
+An open supervisor session carries an isolation floor after the first isolated pending or integrated candidate. Dispatch and resume and worker verification and integration and commit require isolated execution with the recorded image during that session. Restart preserves the floor through session state. Closing the session ends the floor and project policy governs the next session. Missing or contradictory recorded images fail closed.
+
+#### Recovery, ownership and drift
+
+```bash
+python3.11 "$bridge_home/launch.py" recover /absolute/path/to/project status
+python3.11 "$bridge_home/launch.py" recover /absolute/path/to/project transfer --to NEW_SUPERVISOR_CHAT_ID --expect-owner CURRENT_SUPERVISOR_CHAT_ID
+python3.11 "$bridge_home/launch.py" recover /absolute/path/to/project archive-restart --new-owner NEW_SUPERVISOR_CHAT_ID --expect-owner CURRENT_SUPERVISOR_CHAT_ID
+```
+
+The status command is read-only and runs under the project lock. It reports supervisor owner and branch and checkout and recorded head and ownership generation and pending state. It reports drift with recorded head and actual head. It reports retained branch and checkout and head for an open session. It reports worker status and verification and export state and missing costs and requests without generation identifiers. It lists damaged records with file paths and errors and lists blockers and journal state.
+
+Owner transfer writes a journal under the project lock before applying changes. It archives the prior supervisor record and moves current-session workers to the new owner with the next generation. A persisted running worker from an ended bridge becomes cancelled with summary and usage evidence preserved. Transfer refuses damaged relevant records and running verification and unexported isolated candidates and uncertain or damaged billing and supervisor head drift and applying integrations. Workers from older ownership generations stay untouched and stay outside transfer blockers. An interrupted journal resumes only to the journaled new owner and blocks MCP ownership writes while present.
+
+Archive-restart handles drifted supervisor head state. It keeps the old branch and checkout and dirty files and pending record untouched and archives the closed supervisor record. It moves current-session workers and starts a fresh supervisor session at the destination head. The result reports the exact retained branch and checkout and head. The bridge offers no adopt command for a drifted head.
+
+Corrupt primary records raise path-specific errors on normal load and stay preserved. Durable saves write atomically and refresh a `.bak` last-known-good copy beside the primary record. Recovery status lists damaged records and transfer and archive-restart refuse relevant damaged records.
+
 ### Develop from source
 
 In the prepared cloud environment, activate `/workspace/.bridge/bin/activate` with `source` in the repository root. To reproduce the editable install elsewhere, run the first four commands below. The remaining checks exercise the supervisor without paid inference.

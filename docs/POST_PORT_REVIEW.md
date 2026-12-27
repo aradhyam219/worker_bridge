@@ -1,6 +1,14 @@
 # Worker Bridge reliability and security review
 
-**Scope** — Separate follow-up work on `codex/linux-support`. The Linux port and its CI end at `4b03ae1`. This note assesses the earlier repository review against that revision. All changes below are proposals. Keep follow-up commits separate from the port so they can be reviewed or reverted independently.
+**Scope.** Separate follow-up work on `codex/linux-support`. The Linux port and its CI end at `4b03ae1`. This note assesses the earlier repository review against that revision. The sections below record the original observations and proposed order. Keep follow-up commits separate from the port so they can be reviewed or reverted independently.
+
+## Status
+
+Phases 1 to 3 are implemented for Linux in follow-up work separate from the port. Linux coverage includes trusted Python test evidence with import origin checks and runner counts and verifier binding. Linux coverage also includes atomic privacy patches with monotonic MCP rules and local policy commands and optional Ed25519 pinning and signed approvals and the open-session isolation floor. Linux coverage also includes locked recovery status and journaled owner transfer and archive-restart for head drift and damaged-state reporting.
+
+Windows runtime checks remain deferred. Windows executable resolution and validation remain deferred as a separate code-review item. Existing Windows registration refresh needs runtime testing under that deferred item.
+
+Phases 4 to 6 carry HIGH priority in the technical debt backlog. Phase 7 carries LOW priority there. The table below preserves the reproduced observations at the port revision.
 
 ## Reproduced on Linux with Python 3.11
 
