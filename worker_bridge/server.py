@@ -31,6 +31,8 @@ from worker_bridge import integration, isolation_floor, project as git_project, 
 from worker_bridge.async_work import AsyncGate, drain_to_thread
 from worker_bridge.provider import MODEL, ScriptedProvider, config
 from worker_bridge.verification import SUPERVISION_SECONDS, Verification, read_only_report
+from worker_bridge.reporting import (WAIT_DELTA_FIELDS, accounting_deltas, accounting_snapshot,
+                                    compact_worker, observed_status, spending_milestone)
 
 
 if SOURCE:
@@ -760,15 +762,6 @@ def reconcile_worker_costs(owner, runs):
     reconciliation_tasks[owner] = asyncio.create_task(reconcile())
 
 
-def observed_status(run):
-    """Externally observed status: 'running' until the prompt task is done.
-
-    A completed prompt whose export is still in flight must not look
-    reviewable yet, because worker_result rejects still-running workers.
-    """
-    return 'running' if run.running else run.state.get('status')
-
-
 def public(run):
     result = {'worker_id': run.worker_id, **{key: value for key, value in run.state.items()
                                             if key not in ('session', 'supervisor', 'assignment')}}
@@ -787,13 +780,6 @@ def public(run):
             job = run.verification_job
             result['verification'] = {**job.result, 'sha256': job.result['fingerprint']}
     return result
-
-
-def spending_milestone(cost):
-    crossed = int(cost // 5) * 5
-    next_milestone = crossed + 5
-    return {'reached_through_usd': crossed, 'next_usd': next_milestone,
-            'approaching_next': cost >= next_milestone - 1}
 
 
 def claim_project_work(owner):
@@ -1399,67 +1385,6 @@ async def worker_review_window(ctx: Context, seconds: int = 180) -> dict:
                                                    if r.state.get('supervisor') == owner)}
 
 
-WAIT_DELTA_FIELDS = ('requests', 'reported_cost_usd', 'missing_cost',
-                     'unresolved_charges', 'requests_without_generation_id')
-
-
-def accounting_snapshot(accounts):
-    return {worker_id: {field: account.get(field, 0) for field in WAIT_DELTA_FIELDS}
-            for worker_id, account in accounts.items() if account}
-
-
-def accounting_deltas(accounts, baseline):
-    baseline = baseline or {}
-    totals = {field: Decimal(0) if field == 'reported_cost_usd' else 0
-              for field in WAIT_DELTA_FIELDS}
-    deltas = {}
-    for worker_id, account in accounts.items():
-        prior = baseline.get(worker_id) or {}
-        delta = {}
-        for field in WAIT_DELTA_FIELDS:
-            if field == 'reported_cost_usd':
-                change = Decimal(str(account.get(field, 0))) - Decimal(str(prior.get(field, 0)))
-                delta[field] = float(change)
-            else:
-                change = account.get(field, 0) - prior.get(field, 0)
-                delta[field] = change
-            totals[field] += change
-        deltas[worker_id] = delta
-    totals['reported_cost_usd'] = float(totals['reported_cost_usd'])
-    return deltas, totals
-
-
-def compact_worker(run, accounting):
-    verification = run.verification_job.result if run.verification_job else run.state.get('verification')
-    result = {'worker_id': run.worker_id, 'status': observed_status(run)}
-    progress = str(run.state.get('progress') or '').strip()
-    if progress:
-        result['progress'] = progress[:160]
-    for field in ('reason', 'attention'):
-        if run.state.get(field):
-            result[field] = run.state[field]
-    if run.state.get('export_pending'):
-        result['export_pending'] = True
-        if run.state.get('export_error'):
-            result['export_error'] = run.state['export_error']
-        # Actionable evidence while still running: the finished prompt's
-        # outcome is preserved internally and published when the task ends.
-        outcome = run.state.get('agent_outcome') or getattr(run, '_agent_status', None)
-        if outcome:
-            result['agent_outcome'] = outcome
-    if verification:
-        result['verification'] = {'status': verification.get('status'), 'passed': verification.get('passed')}
-    if accounting:
-        result['accounting'] = {key: accounting[key] for key in (
-            'requests', 'reported_cost_usd', 'missing_cost', 'unresolved_charges',
-            'requests_without_generation_id')}
-        limit = run.state.get('request_limit')
-        if limit:
-            result['requests_remaining'] = max(0, limit - accounting['requests'])
-            result['allowance_near'] = result['requests_remaining'] <= min(10, max(1, limit // 5))
-    return result
-
-
 @app.tool()
 async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
                             seconds: int = DEFAULT_WAIT_SECONDS, detailed: bool = False) -> dict:
@@ -1556,7 +1481,7 @@ async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
         for row in rows:
             if row['worker_id'] in deltas:
                 row['delta'] = deltas[row['worker_id']]
-        group_observations[owner] = (signal, accounting_snapshot(accounts))
+        group_observations[owner] = (signal, accounting_snapshot(accounts, baseline))
         unsettled = [run for run in runs if run.project_run and not run.running
                      and accounts[run.worker_id]['missing_cost']]
         if unsettled:

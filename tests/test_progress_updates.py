@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import server
+from worker_bridge import reporting, server
 from worker_bridge.telemetry import token_accounting
 
 
@@ -141,6 +141,19 @@ class ProgressUpdates(unittest.IsolatedAsyncioTestCase):
         again_a = await server.worker_wait_group(self.ctx(owner_a), seconds=0)
         self.assertEqual(again_a['workers'][0]['delta']['requests'], 1)
 
+    async def test_missing_account_preserves_baseline_for_repeated_wait(self):
+        owner = self.owners['a']
+        run = self.runs[owner]
+        await server.worker_wait_group(self.ctx(owner), seconds=0)
+        run.state['target'] = 'pilot'
+        missing = await server.worker_wait_group(self.ctx(owner), seconds=0)
+        self.assertNotIn('delta', missing['workers'][0])
+        run.state['target'] = 'project'
+        self.accounts[run.worker_id] = make_account(4, 0.7, missing=1)
+        restored = await server.worker_wait_group(self.ctx(owner), seconds=0)
+        self.assertEqual(restored['workers'][0]['delta']['requests'], 2)
+        self.assertAlmostEqual(restored['workers'][0]['delta']['reported_cost_usd'], 0.4)
+
     async def test_compact_progress_is_small_and_legacy_observation_is_accepted(self):
         owner = self.owners['a']
         run = self.runs[owner]
@@ -152,6 +165,56 @@ class ProgressUpdates(unittest.IsolatedAsyncioTestCase):
         result = await server.worker_wait_group(self.ctx(owner), seconds=0)
         self.assertEqual(result['workers'][0]['delta']['requests'], 2)
         self.assertAlmostEqual(result['workers'][0]['delta']['reported_cost_usd'], 0.3)
+
+
+class ReportingHelpers(unittest.TestCase):
+    def test_server_aliases_reporting_helpers(self):
+        self.assertIs(server.compact_worker, reporting.compact_worker)
+        self.assertIs(server.accounting_deltas, reporting.accounting_deltas)
+        self.assertIs(server.accounting_snapshot, reporting.accounting_snapshot)
+        self.assertIs(server.spending_milestone, reporting.spending_milestone)
+        self.assertIs(server.observed_status, reporting.observed_status)
+        self.assertIs(server.WAIT_DELTA_FIELDS, reporting.WAIT_DELTA_FIELDS)
+
+    def test_spending_milestone_boundaries(self):
+        self.assertEqual(reporting.spending_milestone(0),
+                         {'reached_through_usd': 0, 'next_usd': 5, 'approaching_next': False})
+        self.assertTrue(reporting.spending_milestone(4)['approaching_next'])
+        self.assertEqual(reporting.spending_milestone(5)['reached_through_usd'], 5)
+        self.assertFalse(reporting.spending_milestone(5)['approaching_next'])
+        self.assertTrue(reporting.spending_milestone(9.99)['approaching_next'])
+
+    def test_compact_worker_without_or_with_partial_account(self):
+        run = SimpleNamespace(worker_id='a' * 32, running=False, verification_job=None,
+                              state={'status': 'running', 'progress': '  Working  ',
+                                     'request_limit': 10})
+        compact = reporting.compact_worker(run, None)
+        self.assertEqual(compact['progress'], 'Working')
+        self.assertNotIn('accounting', compact)
+        partial = reporting.compact_worker(run, {'requests': 3})
+        self.assertEqual(partial['accounting'], {'requests': 3})
+        self.assertEqual(partial['requests_remaining'], 7)
+        self.assertFalse(partial['allowance_near'])
+
+    def test_deltas_skip_absent_accounts_and_preserve_them_across_selections(self):
+        worker_a = 'a' * 32
+        worker_b = 'b' * 32
+        baseline = reporting.accounting_snapshot(
+            {worker_a: make_account(2, 0.3, missing=1), worker_b: make_account(1, 0.1)})
+        selected = {worker_a: make_account(5, 0.9, missing=1), worker_b: {}}
+        deltas, totals = reporting.accounting_deltas(selected, baseline)
+        self.assertNotIn(worker_b, deltas)
+        self.assertEqual(deltas[worker_a]['requests'], 3)
+        self.assertEqual(totals['requests'], 3)
+        self.assertAlmostEqual(totals['reported_cost_usd'], 0.6)
+        next_baseline = reporting.accounting_snapshot(selected, baseline)
+        self.assertEqual(next_baseline[worker_b]['requests'], 1)
+        both = {worker_a: make_account(5, 0.9, missing=1), worker_b: make_account(2, 0.35)}
+        later, later_totals = reporting.accounting_deltas(both, next_baseline)
+        self.assertEqual(later[worker_a]['requests'], 0)
+        self.assertEqual(later[worker_b]['requests'], 1)
+        self.assertAlmostEqual(later[worker_b]['reported_cost_usd'], 0.25)
+        self.assertEqual(later_totals['requests'], 1)
 
 
 if __name__ == '__main__':
