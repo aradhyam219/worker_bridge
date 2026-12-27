@@ -23,7 +23,15 @@ def valid_body():
             {'role': 'system', 'content': [
                 {'type': 'text', 'text': 'Read https://example.invalid/docs for context.'}]},
             {'role': 'user', 'content': f'See https://example.invalid/a?x={SECRET} as plain text.'},
-            {'role': 'assistant', 'content': None, 'tool_calls': [{
+            {'role': 'assistant', 'content': None, 'reasoning': 'fixture reasoning summary',
+             'reasoning_details': [
+                 {'type': 'reasoning.text', 'text': 'fixture thinking', 'signature': 'fixture-sig',
+                  'id': 'reasoning-1', 'format': 'anthropic-claude-v1', 'index': 0},
+                 {'type': 'reasoning.summary', 'summary': 'fixture summary',
+                  'id': None, 'format': None, 'index': 1},
+                 {'type': 'reasoning.encrypted', 'data': 'fixture-encrypted',
+                  'id': 'reasoning-3', 'format': 'openai-responses-v1', 'index': 2}],
+             'tool_calls': [{
                 'id': 'call_1', 'type': 'function',
                 'function': {'name': 'read', 'arguments': '{"path": "app.py"}'}}]},
             {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'file body'},
@@ -138,6 +146,88 @@ class ValidatorTests(unittest.TestCase):
         body['messages'][1]['content'] = 'data:image/png is only words here https://example.invalid/x.png'
         self.assertIs(validate_chat_payload(body), body)
 
+    def test_assistant_reasoning_null_and_provider_metadata_pass(self):
+        body = valid_body()
+        body['messages'][2]['reasoning'] = None
+        body['messages'][2]['reasoning_details'][0]['provider'] = 'fixture-provider'
+        body['messages'][2]['reasoning_details'][0]['signature'] = None
+        body['messages'][2]['reasoning_details'][1]['index'] = None
+        self.assertIs(validate_chat_payload(body), body)
+
+    def test_reasoning_details_refused_without_leaking_values(self):
+        def detail(**changes):
+            base = {'type': 'reasoning.text', 'text': 'ok', 'id': 'r1',
+                    'format': 'anthropic-claude-v1', 'index': 0, 'signature': 'sig'}
+            base.update(changes)
+            return base
+
+        cases = [
+            ('user_details', lambda b: b['messages'][1].update({'reasoning_details': [detail()]}),
+             'unsupported_message_field', 'messages[1].reasoning_details'),
+            ('user_reasoning', lambda b: b['messages'][1].update({'reasoning': 'x'}),
+             'unsupported_message_field', 'messages[1].reasoning'),
+            ('tool_reasoning', lambda b: b['messages'][3].update({'reasoning': 'x'}),
+             'unsupported_message_field', 'messages[3].reasoning'),
+            ('reasoning_dict', lambda b: b['messages'][2].update(
+                {'reasoning': {'fetch': 'https://evil.invalid/' + SECRET}}),
+             'invalid_field', 'messages[2].reasoning'),
+            ('details_dict', lambda b: b['messages'][2].update(
+                {'reasoning_details': {'fetch': SECRET}}),
+             'invalid_field', 'messages[2].reasoning_details'),
+            ('details_null', lambda b: b['messages'][2].update({'reasoning_details': None}),
+             'invalid_field', 'messages[2].reasoning_details'),
+            ('detail_string', lambda b: b['messages'][2].update({'reasoning_details': [SECRET]}),
+             'invalid_field', 'messages[2].reasoning_details[0]'),
+            ('detail_bad_type', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(type='reasoning.file')]}),
+             'unsupported_reasoning_type', 'messages[2].reasoning_details[0].type'),
+            ('detail_missing_text', lambda b: b['messages'][2].update(
+                {'reasoning_details': [{'type': 'reasoning.text', 'signature': 's'}]}),
+             'invalid_field', 'messages[2].reasoning_details[0].text'),
+            ('detail_nested_file_text', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(text={'file': {'file_id': SECRET}})]}),
+             'invalid_field', 'messages[2].reasoning_details[0].text'),
+            ('detail_number_summary', lambda b: b['messages'][2].update(
+                {'reasoning_details': [{'type': 'reasoning.summary', 'summary': 42}]}),
+             'invalid_field', 'messages[2].reasoning_details[0].summary'),
+            ('detail_cross_payload', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(summary='x')]}),
+             'unsupported_reasoning_field', 'messages[2].reasoning_details[0].summary'),
+            ('detail_extra_fetch', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(fetch={'url': 'https://evil.invalid/' + SECRET})]}),
+             'unsupported_reasoning_field', 'messages[2].reasoning_details[0].fetch'),
+            ('detail_extra_image', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(image_url={'url': SECRET})]}),
+             'unsupported_reasoning_field', 'messages[2].reasoning_details[0].image_url'),
+            ('detail_signature_dict', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(signature={'url': SECRET})]}),
+             'invalid_field', 'messages[2].reasoning_details[0].signature'),
+            ('detail_id_list', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(id=[SECRET])]}),
+             'invalid_field', 'messages[2].reasoning_details[0].id'),
+            ('detail_index_bool', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(index=True)]}),
+             'invalid_field', 'messages[2].reasoning_details[0].index'),
+            ('detail_index_negative', lambda b: b['messages'][2].update(
+                {'reasoning_details': [detail(index=-1)]}),
+             'invalid_field', 'messages[2].reasoning_details[0].index'),
+            ('encrypted_missing_data', lambda b: b['messages'][2].update(
+                {'reasoning_details': [{'type': 'reasoning.encrypted', 'id': 'r'}]}),
+             'invalid_field', 'messages[2].reasoning_details[0].data'),
+        ]
+        for name, mutate, code, field in cases:
+            with self.subTest(name=name):
+                body = valid_body()
+                mutate(body)
+                with self.assertRaises(PayloadRejected) as raised:
+                    validate_chat_payload(body)
+                error = raised.exception
+                self.assertEqual(error.code, code)
+                self.assertEqual(error.field, field)
+                self.assertNotIn(SECRET, str(error))
+                self.assertNotIn(SECRET, error.field)
+                self.assertNotIn('evil.invalid', str(error))
+
 
 class GatewayForwardingTests(unittest.TestCase):
     def post(self, broker, payload):
@@ -209,6 +299,14 @@ class GatewayForwardingTests(unittest.TestCase):
                         self.assertNotIn(SECRET, json.dumps(forwarded['provider']))
                         self.assertIn('https://example.invalid/a?x=' + SECRET,
                                       json.dumps(forwarded['messages']))
+                        self.assertEqual(forwarded['messages'][2]['reasoning_details'],
+                                         payload['messages'][2]['reasoning_details'])
+                        self.assertEqual(forwarded['messages'][2]['reasoning'],
+                                         payload['messages'][2]['reasoning'])
+                        self.assertEqual(forwarded['messages'][2]['tool_calls'],
+                                         payload['messages'][2]['tool_calls'])
+                        self.assertEqual(forwarded['messages'][3],
+                                         payload['messages'][3])
                         self.assertEqual(broker.requests, 1)
 
                         blocked = valid_body()

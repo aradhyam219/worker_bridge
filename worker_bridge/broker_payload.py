@@ -14,7 +14,11 @@ _FIELDS = _IGNORED | {
     'stop', 'n', 'logprobs', 'top_logprobs', 'parallel_tool_calls',
     'response_format', 'verbosity', 'prompt_cache_key',
 }
-_MESSAGE_FIELDS = {'role', 'content', 'name', 'tool_calls', 'tool_call_id'}
+_MESSAGE_FIELDS = {'role', 'content', 'name', 'tool_calls', 'tool_call_id',
+                   'reasoning', 'reasoning_details'}
+_REASONING_PAYLOAD = {'reasoning.text': 'text', 'reasoning.summary': 'summary',
+                      'reasoning.encrypted': 'data'}
+_REASONING_META = {'id', 'format', 'provider', 'model', 'signature'}
 
 
 class PayloadRejected(ValueError):
@@ -103,6 +107,29 @@ def _tool_call(value, field):
     _text(function.get('arguments'), f'{at}.arguments')
 
 
+def _reasoning_details(value, field):
+    if not isinstance(value, list):
+        _invalid(field)
+    for index, detail in enumerate(value):
+        at = f'{field}[{index}]'
+        if not isinstance(detail, dict):
+            _invalid(at)
+        kind = detail.get('type')
+        payload = _REASONING_PAYLOAD.get(kind)
+        if payload is None:
+            _fail(f'{at}.type', 'unsupported_reasoning_type', 'reasoning type')
+        _unknown(detail, {'type', payload, 'index'} | _REASONING_META,
+                 at, 'unsupported_reasoning_field')
+        if payload not in detail:
+            _invalid(f'{at}.{payload}')
+        _text(detail[payload], f'{at}.{payload}')
+        for name in _REASONING_META:
+            if name in detail and detail[name] is not None:
+                _text(detail[name], f'{at}.{name}')
+        if detail.get('index') is not None:
+            _int(detail['index'], f'{at}.index', 0)
+
+
 def _messages(value):
     if not isinstance(value, list) or not value:
         _invalid('messages')
@@ -113,6 +140,14 @@ def _messages(value):
         _unknown(message, _MESSAGE_FIELDS, at, 'unsupported_message_field')
         if message.get('role') not in _ROLES:
             _invalid(f'{at}.role')
+        if message.get('role') != 'assistant':
+            for name in ('reasoning_details', 'reasoning'):
+                if name in message:
+                    _fail(f'{at}.{name}', 'unsupported_message_field', 'field')
+        elif 'reasoning' in message and message['reasoning'] is not None:
+            _text(message['reasoning'], f'{at}.reasoning')
+        if 'reasoning_details' in message:
+            _reasoning_details(message['reasoning_details'], f'{at}.reasoning_details')
         if 'content' not in message and 'tool_calls' not in message:
             _invalid(f'{at}.content')
         if 'content' in message:
