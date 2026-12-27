@@ -108,7 +108,7 @@ def startup_gate():
     except RuntimeError:
         return asyncio.Semaphore(slots)
     try:
-        by_slots = _gates.setdefault(loop, {})
+        by_slots = _gates.setdefault(loop, weakref.WeakValueDictionary())
     except TypeError:
         return asyncio.Semaphore(slots)
     gate = by_slots.get(slots)

@@ -559,6 +559,19 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
         self.assertIn(('volume', 'rm', volume), calls)
         self.assertFalse(path.exists())
 
+    def test_later_worker_can_reclaim_only_dead_scratch_in_its_project(self):
+        runs = self.root / 'runs'
+        old, new = [self.isolation.IsolatedWorkspace(runs / (name * 32)) for name in 'ab']
+        self.assertNotEqual(old.volume, new.volume)
+        marker = self.isolation._VerifyMarker.create(old.registry, old.identity, self.volume_name())
+        fake, calls = self.make_fake(labels=lambda name: self.labels(name, old.identity))
+        with patch.object(self.isolation, 'docker', fake):
+            asyncio.run(new._cleanup_abandoned_verify_volumes())
+            self.assertFalse(calls)
+            marker.finish(remove_file=False)
+            asyncio.run(new._cleanup_abandoned_verify_volumes())
+        self.assertIn(('volume', 'rm', self.volume_name()), calls)
+
     def test_active_container_blocks_removal(self):
         volume = self.volume_name()
         path = self.dead_marker(volume)

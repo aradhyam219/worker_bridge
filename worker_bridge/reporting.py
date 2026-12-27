@@ -162,8 +162,7 @@ def _recovery_guidance(status, state, verification, accounting):
     return None
 
 
-def _model_recovery(state):
-    raw = state.get('model_recovery')
+def _setup_recovery(raw):
     if not isinstance(raw, dict) or raw.get('outcome') != 'recovered':
         return None
     count = raw.get('count')
@@ -210,9 +209,10 @@ def compact_worker(run, accounting):
         if limit and requests is not None:
             result['requests_remaining'] = max(0, limit - requests)
             result['allowance_near'] = result['requests_remaining'] <= min(10, max(1, limit // 5))
-    recovery = _model_recovery(state)
-    if recovery:
-        result['model_recovery'] = recovery
+    for field in ('model_recovery', 'crash_recovery'):
+        recovery = _setup_recovery(state.get(field))
+        if recovery:
+            result[field] = recovery
     if not getattr(run, 'running', False):
         guidance = _recovery_guidance(result['status'], state, verification, accounting)
         if guidance:

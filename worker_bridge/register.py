@@ -46,6 +46,8 @@ def register(path, *, replace=False):
         settings['env'] = {'WORKER_BRIDGE_HOME': HOME.as_posix()}
     if sys.platform == 'linux':
         settings['env_vars'] = ['OPENROUTER_API_KEY']
+    if os.environ.get('WORKER_BRIDGE_STARTUP_SLOTS'):
+        settings.setdefault('env_vars', []).append('WORKER_BRIDGE_STARTUP_SLOTS')
     configured = tomllib.loads(existing).get('mcp_servers', {}).get(NAME)
     if configured == settings:
         return destination

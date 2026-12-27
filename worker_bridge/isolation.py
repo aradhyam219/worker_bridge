@@ -605,8 +605,7 @@ class _VerifyMarker:
         if remove_file:
             with suppress(OSError):
                 self.path.unlink(missing_ok=True)
-            with suppress(OSError):
-                self.path.parent.rmdir()  # only succeeds when empty
+
 
 
 async def remove_container(name, timeout=CONTAINER_REMOVE_TIMEOUT):
@@ -768,24 +767,21 @@ def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
             if marker_gone:
                 with suppress(OSError):
                     path.unlink(missing_ok=True)
-    if removed:
-        with suppress(OSError):
-            marker_dir.rmdir()
     return removed
 
 
-async def _remove_verify_volume(volume, marker, attempted):
-    """Remove a verify volume we created, then finish its marker."""
-    gone = not attempted
-    if attempted:
-        try:
+async def _remove_verify_volume(volume, marker, created):
+    # An ambiguous create or failed removal leaves the marker for a later
+    # ownership check. Never delete a volume on a failed create alone.
+    gone = False
+    try:
+        if created:
             await remove_volume(volume)
             gone = True
-        except Exception:
-            gone = False
-    if marker is not None:
-        with suppress(Exception):
-            marker.finish(gone)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    finally:
+        marker.finish(gone)
 
 
 def _seed_bundle(trusted_base, bundle):
@@ -825,7 +821,13 @@ class IsolatedWorkspace:
         self.resources = normalize_resources(resources)
         self.isolated_resources = self.resources
         identity = hashlib.sha256(os.fsencode(str(self.directory))).hexdigest()[:32]
-        self.identity = identity
+        # Project verification scratch is shared across runs so a subsequent
+        # worker can reclaim a dead predecessor's verifier. Persistent volumes
+        # remain scoped to individual run directories.
+        parent = self.directory.parent
+        self.registry = (parent if parent.name == 'runs' and
+                         re.fullmatch('[a-f0-9]{32}', self.directory.name) else self.directory)
+        self.identity = hashlib.sha256(os.fsencode(str(self.registry))).hexdigest()[:32]
         self.volume = f'worker-bridge-{identity}-workspace'
         self.profile_volume = f'worker-bridge-{identity}-profile'
         self.actor_name = f'worker-bridge-{identity}-agent'
@@ -978,7 +980,7 @@ class IsolatedWorkspace:
         return IsolatedAgent(self, profile, broker_url, broker_token, on_update, request_bytes=request_bytes)
 
     async def _cleanup_abandoned_verify_volumes(self):
-        await drain_to_thread(_cleanup_abandoned_verify_volumes_sync, self.directory,
+        await drain_to_thread(_cleanup_abandoned_verify_volumes_sync, self.registry,
                               self.identity, (self.volume, self.profile_volume))
 
     async def verify(self, snapshot, argv, timeout, log):
@@ -1005,7 +1007,7 @@ class IsolatedWorkspace:
         temp = Path(tempfile.mkdtemp(dir=self.directory))
         prepared = False
         marker = None
-        volume_attempted = False
+        created = False
         try:
             # Immutable inputs are prepared once into this archive; retries
             # above only re-run prepare/volume creation, never snapshot reads.
@@ -1019,12 +1021,10 @@ class IsolatedWorkspace:
             await self._cleanup_abandoned_verify_volumes()
             # Synchronous marker creation: no await point, so a cancel
             # cannot strand a half-created marker or lose its handle.
-            marker = _VerifyMarker.create(self.directory, self.identity, volume)
+            marker = _VerifyMarker.create(self.registry, self.identity, volume)
             suffix = _verify_volume_id(volume)
 
             async def create_volume():
-                nonlocal volume_attempted
-                volume_attempted = True
                 await drain_to_thread(docker, 'volume', 'create',
                                       '--label', f'{VERIFY_LABEL_OWNER}={self.identity}',
                                       '--label', f'{VERIFY_LABEL_KIND}={VERIFY_VOLUME_KIND}',
@@ -1032,6 +1032,7 @@ class IsolatedWorkspace:
                                       timeout=VOLUME_REMOVE_TIMEOUT)
 
             await _retry_transient_once(create_volume)
+            created = True
             with archive.open('rb') as source, Path(log).open('wb') as output:
                 process = await self.command(name, volume, 'verify', str(timeout), *argv,
                                              stdin=source, stdout=output, stderr=subprocess.STDOUT)
@@ -1062,19 +1063,9 @@ class IsolatedWorkspace:
         finally:
             with suppress(Exception):
                 await _cleanup_await(remove_container(name))
-            task = asyncio.current_task()
-            if marker is not None and task is not None and task.cancelling():
-                # Cancellation in flight: finish the marker synchronously
-                # now (no await, no leak) while volume removal continues
-                # tracked in the background via _cleanup_await.
-                with suppress(Exception):
-                    marker.finish(remove_file=True)
-                if volume_attempted:
-                    with suppress(Exception):
-                        await _cleanup_await(remove_volume(volume))
-            elif marker is not None or volume_attempted:
-                with suppress(Exception):
-                    await _cleanup_await(_remove_verify_volume(volume, marker, volume_attempted))
+            if marker is not None:
+                # Keep the lock until cleanup finishes, even after cancellation.
+                await _cleanup_await(_remove_verify_volume(volume, marker, created))
             if prepared:
                 await _discard_tree(temp)
 

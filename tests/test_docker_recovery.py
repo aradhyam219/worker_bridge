@@ -413,6 +413,10 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
             volume_calls = []
 
             def fake_docker(*args, **kwargs):
+                if args[:2] == ('volume', 'create'):
+                    self.assertIn('--label', args)
+                    return args[-1]
+                self.assertEqual(args[:2], ('volume', 'rm'))
                 volume_calls.append(args)
                 if len(volume_calls) < 3:
                     raise busy_error()
@@ -454,6 +458,10 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
             volume_calls = []
 
             def fake_docker(*args, **kwargs):
+                if args[:2] == ('volume', 'create'):
+                    self.assertIn('--label', args)
+                    return args[-1]
+                self.assertEqual(args[:2], ('volume', 'rm'))
                 volume_calls.append(args)
                 return ''
 
@@ -469,7 +477,8 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
                     await task
             remove.assert_awaited()
             self.assertEqual(len(volume_calls), 1)
-            self.assertEqual({path.name for path in root.iterdir()}, {'snapshot', 'verify.log'})
+            self.assertEqual({path.name for path in root.iterdir()}, {'snapshot', 'verify.log', iso.VERIFY_MARKER_DIRNAME})
+            self.assertFalse(list((root / iso.VERIFY_MARKER_DIRNAME).iterdir()))
             await assert_settled(self)
 
 
