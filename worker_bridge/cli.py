@@ -81,23 +81,37 @@ def _project_runs(repository):
 
 
 def _assert_no_unfinished_work(runs):
-    """Fail closed if disk state shows unfinished work (covers a lost MCP server)."""
+    """Fail closed if disk state shows unfinished work (covers a lost MCP server).
+
+    Records go through state_store validation (not raw JSON): a corrupt,
+    non-object or incomplete worker/supervisor record is refused, never
+    silently treated as finished/absent.
+    """
+    from worker_bridge import state_store
+    runs = Path(runs)
     for status_file in sorted(runs.glob('*/status.json')):
         try:
-            state = json.loads(status_file.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as error:
-            raise ValueError(f'Cannot verify unfinished work: unreadable {status_file}') from error
+            state = state_store.load(status_file, 'worker')
+        except (state_store.StateError, OSError) as error:
+            raise state_store.CorruptStateError(
+                status_file, 'worker',
+                f'Cannot verify unfinished work: unreadable record ({error})') from error
+        if state is None:
+            raise state_store.CorruptStateError(
+                status_file, 'worker',
+                'Cannot verify unfinished work: unreadable record (vanished during check)')
         if state.get('status') in ('running', 'needs_attention', 'ready_for_review') \
                 or state.get('export_pending'):
             raise ValueError('Finish or cancel active work before changing policy')
     supervisor_file = runs / 'supervisor.json'
-    if supervisor_file.is_file():
-        try:
-            state = json.loads(supervisor_file.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as error:
-            raise ValueError(f'Cannot verify unfinished work: unreadable {supervisor_file}') from error
-        if not state.get('closed') and state.get('pending'):
-            raise ValueError('Finish the pending supervisor integration before changing policy')
+    try:
+        state = state_store.load(supervisor_file, 'supervisor')
+    except (state_store.StateError, OSError) as error:
+        raise state_store.CorruptStateError(
+            supervisor_file, 'supervisor',
+            f'Cannot verify unfinished work: unreadable record ({error})') from error
+    if state and not state.get('closed') and state.get('pending'):
+        raise ValueError('Finish the pending supervisor integration before changing policy')
 
 
 def _policy_lock(runs):
@@ -181,10 +195,16 @@ def _policy_locked(args, root, project_id, runs):
             # Pin the validated image ID, never a mutable tag (also binds approvals).
             from worker_bridge.isolation import resolve_image
             candidate['image'] = resolve_image(candidate['image'])
+        if candidate['mode'] == 'isolated':
+            # Match MCP worker_execution: persist complete, validated
+            # isolated_resources (defaults filled) so the approval signature
+            # binds exactly the shape that is saved.
+            from worker_bridge.isolation import normalize_resources
+            candidate['isolated_resources'] = normalize_resources(candidate.get('isolated_resources'))
         require_approval_when_protected(project_id, 'execution', current, candidate,
                                         _load_approval(args.approval_file), project_root=root, runs_dir=runs)
-        integration.save(file, candidate)
-        print(json.dumps(candidate, indent=2))
+        saved = integration.save(file, candidate)
+        print(json.dumps(saved, indent=2))
     return 0
 
 

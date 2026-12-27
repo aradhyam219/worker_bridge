@@ -372,16 +372,80 @@ class HumanCliTests(unittest.TestCase):
             self.assertEqual(cli_module.policy(self._args()), 0)
         self.assertEqual(calls, [('lock', 'setup.lock'), ('release',), ('lock', 'active.lock')])
 
+    @staticmethod
+    def _valid_worker(**overrides):
+        return {'status': 'running', 'backend': 'live', 'supervisor': 'owner',
+                'usage': [], **overrides}
+
+    def _valid_supervisor(self, **overrides):
+        state = {'owner': 'owner', 'checkout': str(self.root), 'branch': 'refs/heads/codex/x',
+                 'destination': str(self.root), 'destination_branch': 'refs/heads/main',
+                 'base': 'abc', 'head': 'abc', 'pending': None, 'integrated': []}
+        return {**state, **overrides}
+
     def test_cli_refuses_unfinished_work(self):
         worker = self.runs / 'worker1'
         worker.mkdir()
-        (worker / 'status.json').write_text(json.dumps({'status': 'running'}), encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'Finish or cancel'):
+        for record in (self._valid_worker(),
+                       self._valid_worker(status='needs_attention'),
+                       self._valid_worker(status='succeeded', export_pending=True)):
+            (worker / 'status.json').write_text(json.dumps(record), encoding='utf-8')
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, 'Finish or cancel'):
+                cli_module.policy(self._args())
+            self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
+
+    def test_cli_refuses_malformed_worker_records(self):
+        # Raw-JSON parsing used to proceed past records that parsed but were
+        # incomplete/non-object; state_store validation must fail closed.
+        worker = self.runs / 'worker1'
+        worker.mkdir()
+        payloads = ['not json', '', '[]', 'null', '"running"',
+                    '{"status": "running"}', '{"status": "succeeded"}',
+                    json.dumps(self._valid_worker(usage='bad')),
+                    json.dumps(self._valid_worker(backend=''))]
+        for payload in payloads:
+            (worker / 'status.json').write_text(payload, encoding='utf-8')
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'unreadable'):
+                cli_module.policy(self._args())
+            self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
+
+    def test_cli_refuses_corrupt_or_pending_supervisor_records(self):
+        pending = {'worker_id': 'worker1', 'base': 'abc', 'sha256': 'x', 'status': 'staged'}
+        (self.runs / 'supervisor.json').write_text(
+            json.dumps(self._valid_supervisor(pending=pending)), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Finish the pending supervisor'):
             cli_module.policy(self._args())
         self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
-        (worker / 'status.json').write_text('not json', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'unreadable'):
+        payloads = ['not json', '', '[]', '{}', '{"pending": {"worker_id": "w1"}}',
+                    json.dumps(self._valid_supervisor(owner='')),
+                    json.dumps(self._valid_supervisor(integrated=[{'x': 1}]))]
+        for payload in payloads:
+            (self.runs / 'supervisor.json').write_text(payload, encoding='utf-8')
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'unreadable'):
+                cli_module.policy(self._args())
+            self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
+
+    def test_cli_allows_valid_finished_work(self):
+        worker = self.runs / 'worker1'
+        worker.mkdir()
+        (worker / 'status.json').write_text(
+            json.dumps(self._valid_worker(status='succeeded')), encoding='utf-8')
+        (self.runs / 'supervisor.json').write_text(
+            json.dumps(self._valid_supervisor()), encoding='utf-8')
+        self.assertEqual(cli_module.policy(self._args()), 0)
+        self.assertEqual(load_project_policy(self.runs / 'privacy.json')['mode'], 'standard')
+
+    def test_cli_refuses_corrupt_policy_files_without_overwriting(self):
+        (self.runs / 'privacy.json').write_text('not json', encoding='utf-8')
+        with self.assertRaises(ValueError):
             cli_module.policy(self._args())
+        self.assertEqual((self.runs / 'privacy.json').read_text(encoding='utf-8'), 'not json')
+        (self.runs / 'privacy.json').unlink()
+        save_project_policy(self.runs / 'privacy.json', STRICT)
+        (self.runs / 'execution.json').write_text('[]', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            cli_module.policy(self._args(policy_command='execution', mode='isolated'))
+        self.assertEqual((self.runs / 'execution.json').read_text(encoding='utf-8'), '[]')
 
     def test_cli_execution_pins_validated_image_id(self):
         from worker_bridge import isolation
@@ -391,7 +455,81 @@ class HumanCliTests(unittest.TestCase):
                                                   image='custom:tag'))
         self.assertEqual(result, 0)
         stored = json.loads((self.runs / 'execution.json').read_text(encoding='utf-8'))
-        self.assertEqual(stored['image'], resolved)
+        # Same persisted shape as MCP worker_execution: resolved ID plus
+        # complete normalized isolated_resources (defaults filled).
+        self.assertEqual(stored, {'mode': 'isolated', 'image': resolved,
+                                  'isolated_resources': dict(isolation.DEFAULT_RESOURCES)})
+
+    def test_cli_execution_normalizes_existing_partial_resources(self):
+        from worker_bridge import isolation
+        (self.runs / 'execution.json').write_text(json.dumps(
+            {'mode': 'isolated', 'image': 'img:0', 'isolated_resources': {'cpu': 1}}), encoding='utf-8')
+        bad = (self.runs / 'execution.json').read_text(encoding='utf-8')
+        (self.runs / 'execution.json').write_text(json.dumps(
+            {'mode': 'isolated', 'image': 'img:0', 'isolated_resources': {'cpu': 999}}), encoding='utf-8')
+        with mock.patch.object(isolation, 'resolve_image', lambda image: image), \
+                self.assertRaises(ValueError):
+            cli_module.policy(self._args(policy_command='execution', mode='isolated'))
+        (self.runs / 'execution.json').write_text(bad, encoding='utf-8')
+        with mock.patch.object(isolation, 'resolve_image', lambda image: image):
+            self.assertEqual(cli_module.policy(
+                self._args(policy_command='execution', mode='isolated')), 0)
+        stored = json.loads((self.runs / 'execution.json').read_text(encoding='utf-8'))
+        self.assertEqual(stored['isolated_resources'],
+                         {**dict(isolation.DEFAULT_RESOURCES), 'cpu': 1.0})
+
+    @unittest.skipUnless(HAVE_CRYPTO, 'cryptography not installed')
+    def test_cli_privacy_signed_approval_binds_normalized_candidate(self):
+        private, public_raw = make_keypair()
+        current = normalize_policy(STRICT)
+        candidate = normalize_policy({**STRICT, 'mode': 'standard'})
+        expiry = int(time.time()) + 600
+        approval_file = self.runs / 'approval.json'
+
+        def write_approval(new):
+            approval_file.write_text(json.dumps(
+                {'expires_at': expiry,
+                 'signature': sign(private, 'project-key-abc', 'privacy', current, new, expiry)}),
+                encoding='utf-8')
+
+        with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_raw.hex()}):
+            write_approval(current)  # signature for a different new state
+            with self.assertRaises(ValueError):
+                cli_module.policy(self._args(approval_file=approval_file))
+            self.assertEqual(load_project_policy(self.runs / 'privacy.json'), current)
+            write_approval(candidate)
+            self.assertEqual(cli_module.policy(self._args(approval_file=approval_file)), 0)
+            self.assertEqual(load_project_policy(self.runs / 'privacy.json'), candidate)
+
+    @unittest.skipUnless(HAVE_CRYPTO, 'cryptography not installed')
+    def test_cli_execution_signed_approval_binds_mcp_normalized_candidate(self):
+        from worker_bridge import isolation
+        private, public_raw = make_keypair()
+        current = {'mode': 'native', 'image': isolation.IMAGE}
+        candidate = {'mode': 'isolated', 'image': 'img:1',
+                     'isolated_resources': dict(isolation.DEFAULT_RESOURCES)}
+        expiry = int(time.time()) + 600
+        approval_file = self.runs / 'approval.json'
+
+        def write_approval(new):
+            approval_file.write_text(json.dumps(
+                {'expires_at': expiry,
+                 'signature': sign(private, 'project-key-abc', 'execution', current, new, expiry)}),
+                encoding='utf-8')
+
+        with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_raw.hex()}), \
+                mock.patch.object(isolation, 'resolve_image', lambda image: image):
+            write_approval({'mode': 'isolated', 'image': 'img:1'})  # pre-normalization shape
+            with self.assertRaises(ValueError):
+                cli_module.policy(self._args(policy_command='execution', mode='isolated',
+                                             image='img:1', approval_file=approval_file))
+            self.assertFalse((self.runs / 'execution.json').exists())
+            write_approval(candidate)
+            self.assertEqual(cli_module.policy(
+                self._args(policy_command='execution', mode='isolated', image='img:1',
+                           approval_file=approval_file)), 0)
+            stored = json.loads((self.runs / 'execution.json').read_text(encoding='utf-8'))
+            self.assertEqual(stored, candidate)
 
 
 class PromoteApprovalTests(unittest.TestCase):
