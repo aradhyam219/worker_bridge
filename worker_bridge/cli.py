@@ -147,6 +147,7 @@ def policy(args):
     binding the exact project, operation and old/new state.
     """
     root, project_id, runs = _project_identity(args.repository)
+    runs.mkdir(parents=True, exist_ok=True)
     with _policy_lock(runs):
         _assert_no_unfinished_work(runs)
         return _policy_locked(args, root, project_id, runs)

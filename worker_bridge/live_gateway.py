@@ -94,29 +94,46 @@ def _zen_usage(usage):
     return result
 
 
-def _validate_zen_packet(packet, model, *, require_model=False, require_id=False, require_choices=False):
-    if not isinstance(packet, dict):
-        raise _ZenMalformed('response is not an object')
-    if require_id and (not isinstance(packet.get('id'), str) or not packet['id']):
-        raise _ZenMalformed('missing response id')
-    if require_model:
-        if packet.get('model') != model:
-            raise _ZenMalformed('unexpected returned model')
-    elif 'model' in packet and packet.get('model') != model:
-        raise _ZenMalformed('unexpected returned model')
-    for field in ('cost', 'total_cost'):
-        if field in packet:
-            value = packet[field]
-            if type(value) is bool or not isinstance(value, (int, float)) \
-                    or not math.isfinite(value) or value != 0:
+def _zen_response(response, content_type, model):
+    """Validate the entire anonymous reply before forwarding any tool calls."""
+    limit = 8 * 1024 * 1024
+    stream = content_type == 'text/event-stream'
+    if not stream and content_type != 'application/json':
+        raise _ZenMalformed('unexpected content type')
+    generation = None
+    usage = {'cost': 0}
+    payload = bytearray()
+    while True:
+        line = response.readline(limit + 1) if stream else response.read(limit + 1)
+        if not line or len(payload) + len(line) > limit:
+            raise _ZenMalformed('incomplete or oversized response')
+        payload.extend(line)
+        if stream:
+            if line in (b'\n', b'\r\n') or line.startswith(b':'):
+                continue
+            if not line.startswith(b'data:'):
+                raise _ZenMalformed('unexpected event')
+            line = line[5:].strip()
+            if line == b'[DONE]':
+                if generation is None:
+                    raise _ZenMalformed('empty completion')
+                payload.extend(b'\n')
+                break
+        packet = json.loads(line)
+        if (not isinstance(packet, dict) or 'error' in packet
+                or packet.get('model') not in (model, model.removeprefix(ZEN_PREFIX))
+                or not isinstance(packet.get('choices'), list)
+                or not isinstance(packet.get('id'), str) or not packet['id']
+                or generation is not None and packet['id'] != generation):
+            raise _ZenMalformed('unexpected completion')
+        generation = packet['id']
+        for field in ('cost', 'total_cost'):
+            if field in packet and (type(packet[field]) not in (int, float) or packet[field] != 0):
                 raise _ZenMalformed('nonzero cost')
-    if require_choices and not isinstance(packet.get('choices'), list):
-        raise _ZenMalformed('response has no choices')
-    if 'choices' in packet and not isinstance(packet['choices'], list):
-        raise _ZenMalformed('choices is not a list')
-    if 'usage' in packet and packet['usage'] is not None:
-        return _zen_usage(packet['usage'])
-    return {'cost': 0}
+        usage.update(_zen_usage(packet.get('usage')))
+        if not stream:
+            break
+    return generation, usage, payload
 
 
 def _is_transient_connection_error(error):
@@ -526,8 +543,7 @@ class LiveGateway:
         self.records = read_usage(evidence)
         self.key_fingerprint = None if is_zen else hashlib.sha256(key.encode()).hexdigest()
         if is_zen:
-            diagnostic_key = hmac.digest(b'opencode-zen-anonymous', b'worker-bridge-prompt-diagnostics:' +
-                                         str(evidence.resolve()).encode(), 'sha256')
+            diagnostic_key = secrets.token_bytes(32)
         else:
             diagnostic_key = hmac.digest(key.encode(), b'worker-bridge-prompt-diagnostics:' +
                                          str(evidence.resolve()).encode(), 'sha256')
@@ -690,7 +706,7 @@ class LiveGateway:
                     body.pop(field, None)
                 if is_zen:
                     body.pop('usage', None)
-                    body.update(reasoning={'effort': effort}, max_tokens=output_tokens)
+                    body['max_tokens'] = output_tokens
                 else:
                     body.update(provider=pinned_provider,
                                 reasoning={'effort': effort}, max_tokens=output_tokens, usage={'include': True})
@@ -741,57 +757,18 @@ class LiveGateway:
                     return
                 with response:
                     content_type = response.headers.get_content_type()
-                    if is_zen and content_type == 'text/event-stream':
-                        entries = []
-                        stream_id = None
+                    if is_zen:
                         try:
-                            for line in response:
-                                packet = None
-                                if line.startswith(b'data: {'):
-                                    try:
-                                        packet = json.loads(line[6:])
-                                    except (UnicodeError, ValueError) as error:
-                                        raise _ZenMalformed('malformed stream packet') from error
-                                    _validate_zen_packet(packet, model, require_model=True, require_id=True)
-                                    if stream_id is None:
-                                        stream_id = packet['id']
-                                    elif packet['id'] != stream_id:
-                                        raise _ZenMalformed('stream id changed')
-                                entries.append((line, packet))
-                            if stream_id is None:
-                                raise _ZenMalformed('stream has no completion packet')
-                        except (OSError, _ZenMalformed):
+                            generation, usage, payload = _zen_response(response, content_type, model)
+                        except (OSError, ValueError, RecursionError):
                             parent.provider_error = 'OpenCode Zen returned a malformed response'
                             self.reply(502, {'error': {'message': parent.provider_error}})
                             return
+                        record(generation, usage, ZEN_ROUTE, length, output_tokens, diagnostics)
                         self.send_response(response.status)
                         self.send_header('Content-Type', content_type)
                         self.end_headers()
-                        generation = None
-                        serving_provider = None
-                        for line, packet in entries:
-                            if packet is not None:
-                                serving_provider = packet.get('provider') or serving_provider
-                                usage = _zen_usage(packet.get('usage'))
-                                if packet['id'] != generation or packet.get('usage'):
-                                    record(packet['id'], usage, serving_provider, length, output_tokens, diagnostics)
-                                generation = packet['id']
-                            self.wfile.write(line)
-                            self.wfile.flush()
-                    elif is_zen:
-                        try:
-                            packet = json.load(response)
-                            usage = _validate_zen_packet(packet, model, require_model=True, require_choices=True)
-                        except (OSError, ValueError, AttributeError, TypeError):
-                            parent.provider_error = 'OpenCode Zen returned a malformed response'
-                            self.reply(502, {'error': {'message': parent.provider_error}})
-                            return
-                        record(packet.get('id'), usage, packet.get('provider'), length, output_tokens,
-                               diagnostics)
-                        self.send_response(response.status)
-                        self.send_header('Content-Type', content_type)
-                        self.end_headers()
-                        self.wfile.write(json.dumps(packet).encode())
+                        self.wfile.write(payload)
                     else:
                         self.send_response(response.status)
                         self.send_header('Content-Type', content_type)

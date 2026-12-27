@@ -177,7 +177,7 @@ class CatalogTests(unittest.TestCase):
 
 class CompletionTests(unittest.TestCase):
     def body(self, **kw):
-        return {'model': BIG, 'messages': [{'role': 'user', 'content': 'hi'}],
+        return {'model': BIG, 'stream': True, 'messages': [{'role': 'user', 'content': 'hi'}],
                 'provider': {}, 'usage': {}, 'reasoning': {}, **kw}
 
     def test_exact_api_bare_id_stripping_no_key(self):

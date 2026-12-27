@@ -202,7 +202,7 @@ class ZenGatewayTests(unittest.TestCase):
             for field in ('provider', 'usage', 'reasoning', 'preset', 'plugins',
                           'service_tier', 'models'):
                 self.assertNotIn(field, sent['body'])
-            self.assertEqual(sent['body']['stream_options'], {'include_usage': True})
+            self.assertNotIn('stream_options', sent['body'])
             self.assertEqual(sent['body']['max_tokens'], 8192)
             row = broker.records['gen-zen-1']
             self.assertEqual(row['route'], ROUTE)
@@ -226,6 +226,7 @@ class ZenGatewayTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn('ne', raw)
             self.assertIn('[DONE]', raw)
+            self.assertEqual(opener.requests[0]['body']['stream_options'], {'include_usage': True})
             self.assertEqual(len(opener.requests), 1)
             self.assertEqual(opener.requests[0]['body']['model'], 'big-pickle')
             self.assertNotIn('authorization', opener.requests[0]['headers'])
@@ -237,6 +238,9 @@ class ZenGatewayTests(unittest.TestCase):
     def test_refuses_unexpected_model_nonzero_cost_and_malformed(self):
         cases = [
             FakeResponse(completion(model='opencode/deepseek-v4.1-flash-free')),
+            FakeResponse(b'data:{"model":"unapproved"}\n\ndata: [DONE]\n\n', 'text/event-stream'),
+            FakeResponse(b'data: ' + json.dumps(completion()).encode() + b'\n\n', 'text/event-stream'),
+            FakeResponse(completion(generation='')),
             FakeResponse(completion(usage={'prompt_tokens': 1, 'completion_tokens': 1,
                                            'total_tokens': 2, 'cost': 0.001})),
             FakeResponse(['not', 'an', 'object']),

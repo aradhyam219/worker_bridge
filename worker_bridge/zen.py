@@ -1,5 +1,4 @@
 """Anonymous, free-only OpenCode Zen catalog and completion transport."""
-import copy
 import json
 import math
 import tomllib
@@ -49,7 +48,7 @@ def validate_selection(model, route, privacy=None):
 
 def _zero(value):
     return not isinstance(value, bool) and isinstance(value, (int, float)) \
-        and math.isfinite(value) and value == 0
+        and value == 0
 
 
 def _document_limits(document):
@@ -62,8 +61,8 @@ def _document_limits(document):
         raise ValueError('Invalid Zen model catalog: deprecated must be a boolean')
     if document.get('deprecated') is True or document.get('status') == 'deprecated':
         raise ValueError('Invalid Zen model catalog: model is deprecated')
-    if 'status' in document and not isinstance(document['status'], str):
-        raise ValueError('Invalid Zen model catalog: status must be a string')
+    if 'status' in document and document['status'] != 'active':
+        raise ValueError('Invalid Zen model catalog: unrecognized model status')
     if any('tier' in key for key in document if isinstance(key, str)):
         raise ValueError('Invalid Zen model catalog: pricing tiers are unsupported')
 
@@ -145,14 +144,15 @@ def open_completion(opener, body, *, timeout=45):
         raise ValueError('Completion timeout must be a positive number of seconds')
     if opener is None or not hasattr(opener, 'open'):
         raise ValueError('A urllib opener is required')
-    options = copy.deepcopy(body.get('stream_options') or {})
+    options = body.get('stream_options') or {}
     if not isinstance(options, dict):
         raise ValueError('stream_options must be an object')
-    outgoing = copy.deepcopy(body)
+    outgoing = body.copy()
     for field in ('provider', 'usage', 'reasoning'):
         outgoing.pop(field, None)
-    options['include_usage'] = True
-    outgoing['stream_options'] = options
+    outgoing.pop('stream_options', None)
+    if body.get('stream') is True:
+        outgoing['stream_options'] = {**options, 'include_usage': True}
     outgoing['model'] = bare
     try:
         payload = json.dumps(outgoing, allow_nan=False).encode('utf-8')

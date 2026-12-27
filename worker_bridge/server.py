@@ -960,6 +960,9 @@ def reconcile_worker_costs(owner, runs):
             continue
         ledger = run.directory / 'usage.json'
         for generation, row in read_usage(ledger).items():
+            # Never disclose anonymous Zen request IDs to OpenRouter.
+            if row.get('route') == 'opencode-zen':
+                continue
             if row['usage'].get('cost') is None:
                 ledgers[generation] = (run.worker_id, ledger, row.get('key_fingerprint'))
     now = time.monotonic()
@@ -1303,7 +1306,25 @@ async def worker_privacy(ctx: Context, policy: dict | None = None, approval: dic
 
 @app.tool()
 async def worker_models(query: str = '', model: str = '') -> dict:
-    """List current text tool-calling models, or get a model's standard online routes and prices."""
+    """Search OpenRouter, use query="zen" for free candidates, or inspect an exact model."""
+    if model.startswith('opencode/') or (not model and query.casefold() in ('zen', 'opencode-zen')):
+        from worker_bridge import zen
+        policy = load_project_policy(RUNS / 'privacy.json')
+        notice = 'Free · Third-party availability · Data retention may apply'
+        if not model:
+            # Discovery is offline. Only an exact, permitted selection fetches pricing.
+            return {'route': zen.ROUTE, 'notice': notice, 'availability_checked': False,
+                    'models': [{'id': name, 'consented': name in policy.get('zen_models', []),
+                                'blocked': name in policy.get('blocked_models', [])}
+                               for name in zen.MODELS]}
+        zen.validate_selection(model, zen.ROUTE, policy)
+        limits = await asyncio.to_thread(zen.endpoint_limits, model)
+        return {'model': model, 'notice': notice, 'rates': 'USD per token',
+                'endpoints': [{'tag': zen.ROUTE, 'provider_name': 'OpenCode Zen',
+                               'pricing': {'prompt': '0', 'completion': '0'},
+                               'context_length': limits['context'], 'max_prompt_tokens': limits['prompt'],
+                               'max_completion_tokens': limits['completion'], 'strict_zdr_eligible': False,
+                               'privacy_eligible': True}]}
     if model:
         model_settings(model, 'meta', 'high')
         try:
