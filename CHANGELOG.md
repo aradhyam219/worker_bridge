@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Post-port follow-up phases 4 to 7 are separate from the port. Release 1.1.0 history below is unchanged.
+
+- Add a reproducible dependency image example. See the [isolation dependency image example](docs/ISOLATION.md).
+- Add an opt-in tracked-secret preflight. Findings report locations only.
+- Restrict broker chat payloads to supported fields. Message content must be text.
+- Move blocking dispatch work off the supervision event loop. Cancellation is remembered until started thread work finishes. Dispatch mutations stay serialized per process.
+- Report compact wait progress with per-wait cost deltas. Detailed wait output remains available on demand.
+- Place tool caches outside candidate checkouts. Isolated caches use per-container tmpfs.
+- Add preview-first cleanup for closed clean bridge-owned worktrees. Apply requires an exact preview digest or exact preview ids.
+- Extract progress reporting helpers into `worker_bridge/reporting.py`. Token accounting remains in `worker_bridge/telemetry.py`.
+- Define a paired benchmark pilot. See the [paired benchmark pilot](docs/PAIRED_BENCHMARK.md). The paired benchmark was NOT run. It remains high priority outstanding work.
+
 ## 1.1.0
 
 - Add a living [experimentation and technical debt backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md), including the v1.0.5 optimization baseline and open engineering questions.

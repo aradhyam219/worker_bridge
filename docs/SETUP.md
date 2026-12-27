@@ -124,6 +124,17 @@ Archive-restart handles drifted supervisor head state. It keeps the old branch a
 
 Corrupt primary records raise path-specific errors on normal load and stay preserved. Durable saves write atomically and refresh a `.bak` last-known-good copy beside the primary record. Recovery status lists damaged records and transfer and archive-restart refuse relevant damaged records.
 
+#### Post-port follow-up phases 4 to 7
+
+This branch work is separate from the port. Windows runtime validation remains outstanding.
+
+- **Isolation example.** Follow [ISOLATION](ISOLATION.md) to build a hash-pinned dependency image offline. Pin the resolved ID through the local policy CLI. Guests stay nonroot with networking disabled.
+- **Preflight.** Run `python3.11 "$bridge_home/launch.py" preflight /absolute/project` or add `--commit COMMIT`. It scans tracked blobs only. Findings report path, kind, and line, never secret values. Limits are 10,000 files, 1 MiB per file, 32 MiB total, and 1,000 findings. Clean is heuristic only. Exit 0 is clean. Exit 1 is findings. Exit 2 is incomplete or failed.
+- **Broker.** Payloads must use supported fields, text content, and function tools. Validation checks shape only, so valid text remains untrusted and still reaches the provider. Native mode remains trusted same-user execution.
+- **Responsiveness, caches, and waits.** Blocking dispatch work runs off the event loop behind a per-process gate, and cancellation waits for thread work to finish. Tool caches sit outside candidates, on tmpfs in isolated guests. Routine waits are compact by default, 20 seconds up to 120, with per-chat cost deltas and `detailed=true` on demand. A cancelled wait does not advance the baseline.
+- **Cleanup.** Preview with `python3.11 "$bridge_home/launch.py" cleanup /absolute/project`. Apply with `--apply --preview-digest DIGEST` after a locked recheck. Only closed, clean, bridge-owned linked worktrees qualify. Unpromoted commits block eligibility, and accounting records stay in place.
+- **Reporting and benchmark.** Progress helpers live in `worker_bridge/reporting.py`. Token accounting lives in `worker_bridge/telemetry.py`. The paired benchmark in [PAIRED_BENCHMARK](PAIRED_BENCHMARK.md) was NOT run. It remains high-priority outstanding work.
+
 ### Develop from source
 
 In the prepared cloud environment, activate `/workspace/.bridge/bin/activate` with `source` in the repository root. To reproduce the editable install elsewhere, run the first four commands below. The remaining checks exercise the supervisor without paid inference.
