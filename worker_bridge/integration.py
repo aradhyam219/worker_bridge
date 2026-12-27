@@ -31,6 +31,24 @@ def head(state):
     return git(cwd, 'rev-parse', 'HEAD')
 
 
+def drift_info(state):
+    """Report (without trusting) a supervisor checkout HEAD that moved off-record."""
+    recorded = state.get('head')
+    try:
+        actual = head(state)
+    except Exception as error:
+        return {'detected': True, 'recorded_head': recorded, 'actual_head': None,
+                'detail': f'cannot read supervisor HEAD/branch: {error}'}
+    return {'detected': actual != recorded, 'recorded_head': recorded, 'actual_head': actual,
+            'detail': None if actual == recorded else
+            f'supervisor HEAD {actual} differs from recorded head {recorded}'}
+
+
+RECOVERY_HINT = ('Run: worker-bridge recover <project> status, then archive-restart to preserve '
+                 'the drifted branch/checkout and start fresh. The drifted revision is never '
+                 'trusted automatically.')
+
+
 def start(root, file, owner):
     existing = load(file)
     if existing and not existing.get('closed'):
@@ -40,6 +58,10 @@ def start(root, file, owner):
         # Closed/archived sessions are never inherited; policy controls new ones.
         if isolation_floor.refresh(existing):
             save(file, existing)
+        recover(file, existing)
+        drift = drift_info(existing)
+        if drift['detected']:
+            raise ValueError(f"Supervisor HEAD drift detected: {drift['detail']}. {RECOVERY_HINT}")
         return existing
     if existing:
         archive = file.parent / 'supervisor-history' / (existing['branch'].rsplit('/', 1)[-1] + '.json')

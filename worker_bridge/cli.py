@@ -219,6 +219,10 @@ def smoke():
 
 
 def main():
+    if sys.argv[1:2] == ['recover']:
+        from worker_bridge.recovery import main as recover_main
+        sys.argv.pop(1)
+        return recover_main()
     if sys.argv[1:2] == ['codex-usage']:
         from worker_bridge.codex_telemetry import main as usage_main
         sys.argv.pop(1)

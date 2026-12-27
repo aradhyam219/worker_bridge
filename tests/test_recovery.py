@@ -1,0 +1,388 @@
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from worker_bridge import integration, project, recovery
+from worker_bridge.fixture import git
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base_dir = Path(self.temp.name)
+        self.root = self.base_dir / 'repo'
+        self.root.mkdir()
+        git(self.root, 'init', '-q')
+        git(self.root, 'config', 'user.name', 'Recovery Test')
+        git(self.root, 'config', 'user.email', 'recovery@example.invalid')
+        (self.root / 'app.txt').write_text('one\n', encoding='utf-8')
+        git(self.root, 'add', '--', 'app.txt')
+        git(self.root, 'commit', '-qm', 'initial')
+        self.destination_head = git(self.root, 'rev-parse', 'HEAD')
+        self.runs = self.base_dir / 'runs'
+        self.runs.mkdir()
+        patcher = patch.object(project, 'WORKTREES', self.base_dir / 'worktrees')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.supervisor_file = self.runs / 'supervisor.json'
+        self.state = integration.start(self.root, self.supervisor_file, 'old-owner')
+        self._worker_seq = 0
+
+    def worker(self, status='needs_attention', *, supervisor='old-owner', billing='resolved',
+               **extra):
+        self._worker_seq += 1
+        worker_id = f'{self._worker_seq:032x}'
+        directory = self.runs / worker_id
+        directory.mkdir()
+        cost = None if billing == 'unresolved' else 0.5
+        ledger = [{'generation': 'gen-1', 'usage': {'cost': cost}}]
+        # Real worker records carry usage (list), supervisor, backend and status.
+        state = {'target': 'project', 'status': status, 'supervisor': supervisor,
+                 'backend': 'live', 'base': self.state['head'],
+                 'checkout': str(self.base_dir / 'worker-checkout'), 'edit_paths': [],
+                 'checks': [], 'settings': {'model': 'example/model', 'route': 'route',
+                                            'effort': 'high'},
+                 'usage': ledger, 'request_limit': 20, 'workspace': self.state['branch'],
+                 'assignment': 'disposable recovery fixture', 'timeout_seconds': 300,
+                 'execution': 'native', 'reason': None, 'summary': '', 'progress': None,
+                 'verification': {'status': 'passed', 'passed': True}}
+        state.update(extra)
+        integration.save(directory / 'status.json', state)
+        (directory / 'usage.json').write_text(json.dumps(ledger), encoding='utf-8')
+        (directory / 'request-count.txt').write_text('1', encoding='utf-8')
+        return worker_id
+
+    def load_worker(self, worker_id):
+        return json.loads((self.runs / worker_id / 'status.json').read_text(encoding='utf-8'))
+
+    def direct_commit(self):
+        checkout = Path(self.state['checkout'])
+        (checkout / 'direct.txt').write_text('direct\n', encoding='utf-8')
+        git(checkout, 'add', '--', 'direct.txt')
+        git(checkout, 'commit', '-qm', 'direct commit outside the bridge')
+        return git(checkout, 'rev-parse', 'HEAD')
+
+    # -- diagnosis ---------------------------------------------------------
+    def test_status_is_read_only_and_reports_drift_and_unfinished(self):
+        worker_id = self.worker('ready_for_review')
+        actual = self.direct_commit()
+        before = {p: p.read_bytes() for p in
+                  [self.supervisor_file, self.runs / worker_id / 'status.json',
+                   self.runs / worker_id / 'usage.json']}
+        report = recovery.diagnose(self.runs, self.root)
+        self.assertTrue(report['drift']['detected'])
+        self.assertEqual(report['drift']['recorded_head'], self.state['head'])
+        self.assertEqual(report['drift']['actual_head'], actual)
+        self.assertIn(worker_id, report['unfinished_workers'])
+        self.assertTrue(any('drift' in b for b in report['blockers']))
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_status_reports_damaged_worker_and_preserves_it(self):
+        worker_id = self.worker()
+        damaged = self.runs / worker_id / 'status.json'
+        damaged.write_bytes(b'')
+        report = recovery.diagnose(self.runs, self.root)
+        self.assertTrue(any(row['file'] == str(damaged) for row in report['damaged']))
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(damaged.read_bytes(), b'')
+
+    # -- owner transfer ------------------------------------------------------
+    def test_transfer_including_unfinished_preserves_state_and_history(self):
+        ready = self.worker('ready_for_review')
+        attention = self.worker('needs_attention')
+        accepted = self.worker('accepted')
+        self.state['pending'] = {'worker_id': ready, 'sha256': 'a' * 64, 'status': 'staged',
+                                  'base': self.state['head'], 'staged_at': 1.0, 'commands': [],
+                                  'verification': None}
+        self.state['integrated'] = [{'commit': 'f' * 40, 'worker_id': ready}]
+        integration.save(self.supervisor_file, self.state)
+        result = recovery.transfer(self.runs, 'new-owner', expect_owner='old-owner')
+        self.assertEqual(result['generation'], 1)
+        live = integration.load(self.supervisor_file)
+        self.assertEqual(live['owner'], 'new-owner')
+        self.assertEqual(live['ownership_generation'], 1)
+        self.assertEqual(live['pending'], self.state['pending'])
+        self.assertEqual(live['integrated'], self.state['integrated'])
+        self.assertEqual(live['head'], self.state['head'])
+        self.assertEqual(live['owner_history'][0]['owner'], 'old-owner')
+        for worker_id in (ready, attention, accepted):
+            self.assertEqual(self.load_worker(worker_id)['supervisor'], 'new-owner')
+        archives = sorted((self.runs / 'supervisor-history').glob('*.json'))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(json.loads(archives[0].read_text())['owner'], 'old-owner')
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    def test_transfer_refuses_running_worker(self):
+        worker_id = self.worker('running')
+        with self.assertRaises(recovery.RecoveryError) as caught:
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertTrue(any('running' in b for b in caught.exception.blockers))
+        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'old-owner')
+
+    def test_transfer_refuses_running_verification(self):
+        self.worker(verification={'status': 'running'})
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+
+    def test_transfer_refuses_pending_export(self):
+        self.worker(export_pending=True)
+        with self.assertRaises(recovery.RecoveryError) as caught:
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertTrue(any('export' in b for b in caught.exception.blockers))
+
+    def test_transfer_refuses_uncertain_and_damaged_billing_without_override(self):
+        worker_id = self.worker(billing='unresolved')
+        with self.assertRaises(recovery.RecoveryError) as caught:
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertTrue(any('billing' in b for b in caught.exception.blockers))
+        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'old-owner')
+        with self.assertRaises(TypeError):  # no override hatch at all
+            recovery.transfer(self.runs, 'new-owner', allow_unresolved_billing=True)
+        (self.runs / worker_id / 'usage.json').write_bytes(b'not json')
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+
+    def test_transfer_refuses_stale_expected_owner(self):
+        self.worker()
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner', expect_owner='someone-else')
+
+    def test_interrupted_transfer_is_reported_and_resumed_to_same_owner_only(self):
+        worker_id = self.worker()
+        integration.save(self.runs / recovery.JOURNAL_NAME, {
+            'kind': 'transfer', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': 1, 'workers': [worker_id], 'started_at': 1.0})
+        flipped = self.load_worker(worker_id)
+        flipped['supervisor'] = 'new-owner'
+        flipped['ownership_generation'] = 1
+        integration.save(self.runs / worker_id / 'status.json', flipped)
+        report = recovery.diagnose(self.runs, self.root)
+        self.assertTrue(report['transfer_in_progress'])
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'different-owner')
+        recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(integration.load(self.supervisor_file)['owner'], 'new-owner')
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    def test_transfer_without_supervisor_record_moves_owned_workers(self):
+        worker_id = self.worker('ready_for_review')
+        self.supervisor_file.unlink()
+        result = recovery.transfer(self.runs, 'new-owner', expect_owner='old-owner')
+        self.assertEqual(result['transferred_workers'], [worker_id])
+        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'new-owner')
+
+    def test_multiple_transfers_and_closed_session(self):
+        worker_id = self.worker('ready_for_review')
+        recovery.transfer(self.runs, 'owner-2')
+        result = recovery.transfer(self.runs, 'owner-3', expect_owner='owner-2')
+        self.assertEqual(result['generation'], 2)
+        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'owner-3')
+        self.assertEqual(len(list((self.runs / 'supervisor-history').glob('*.json'))), 2)
+        closed = integration.load(self.supervisor_file)
+        closed['closed'] = True
+        integration.save(self.supervisor_file, closed)
+        recovery.transfer(self.runs, 'owner-4', expect_owner='owner-3')
+        live = integration.load(self.supervisor_file)
+        self.assertTrue(live['closed'])
+        self.assertEqual(live['owner'], 'owner-4')
+
+    def test_prior_owner_worker_does_not_block_or_move(self):
+        prior = self.worker('accepted', supervisor='previous-owner', billing='unresolved')
+        current = self.worker('needs_attention')
+        recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(self.load_worker(current)['supervisor'], 'new-owner')
+        self.assertEqual(self.load_worker(prior)['supervisor'], 'previous-owner')
+
+    def test_journal_blocks_mcp_project_acquire_until_removed(self):
+        from worker_bridge import server
+        self.worker()
+        integration.save(self.runs / recovery.JOURNAL_NAME, {
+            'kind': 'transfer', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': 1, 'workers': [], 'started_at': 1.0})
+        with patch.object(server, 'RUNS', self.runs):
+            with self.assertRaises(ValueError) as caught:
+                server.Project().acquire('old-owner')
+        self.assertIn('journal', str(caught.exception).casefold())
+        (self.runs / recovery.JOURNAL_NAME).unlink()
+        with patch.object(server, 'RUNS', self.runs):
+            claimed = server.Project()
+            claimed.acquire('old-owner')
+            claimed.release()
+
+    def test_arbitrary_journal_is_never_replayed(self):
+        worker_id = self.worker()
+        before = (self.runs / worker_id / 'status.json').read_bytes()
+        integration.save(self.runs / recovery.JOURNAL_NAME, {
+            'kind': 'transfer', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': '1', 'workers': ['../../evil'], 'started_at': 1.0})
+        report = recovery.diagnose(self.runs, self.root)
+        self.assertTrue(report['transfer_in_progress'])
+        self.assertTrue(report['journal_error'])
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual((self.runs / worker_id / 'status.json').read_bytes(), before)
+        self.assertTrue((self.runs / recovery.JOURNAL_NAME).is_file())
+
+    def test_journal_replay_refuses_worker_outside_journaled_owners(self):
+        worker_id = self.worker(supervisor='third-owner')
+        integration.save(self.runs / recovery.JOURNAL_NAME, {
+            'kind': 'transfer', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': 1, 'workers': [worker_id], 'started_at': 1.0})
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+
+    # -- HEAD drift ------------------------------------------------------------
+    def test_drift_blocks_supervisor_start_and_transfer_without_trusting_it(self):
+        self.worker()
+        recorded = self.state['head']
+        self.direct_commit()
+        with self.assertRaises(ValueError) as caught:
+            integration.start(self.root, self.supervisor_file, 'old-owner')
+        self.assertIn('recover', str(caught.exception).casefold())
+        self.assertEqual(integration.load(self.supervisor_file)['head'], recorded)
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+
+    def test_server_supervisor_state_blocks_drift(self):
+        from worker_bridge import server
+        self.direct_commit()
+        with patch.object(server, 'RUNS', self.runs):
+            with self.assertRaises(ValueError) as caught:
+                server.supervisor_state('old-owner')
+        self.assertIn('recover', str(caught.exception).casefold())
+
+    def test_no_adopt_path_and_cli_adopt_rejected(self):
+        self.assertFalse(hasattr(recovery, 'adopt_head'))
+        _, key = project.identify(self.root)
+        runtime = self.base_dir / 'runtime'
+        expected_runs = runtime / 'projects' / key / 'runs'
+        expected_runs.parent.mkdir(parents=True)
+        self.runs.rename(expected_runs)
+        with patch.object(recovery, 'RUNTIME', runtime), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                recovery.main([str(self.root), 'adopt', '--head', 'f' * 40,
+                               '--confirm-verified'])
+
+    def test_archive_restart_preserves_drift_dirty_and_pending_exactly(self):
+        worker_id = self.worker('ready_for_review')
+        checkout = Path(self.state['checkout'])
+        retained_head = self.direct_commit()
+        (checkout / 'app.txt').write_text('dirty local work\n', encoding='utf-8')
+        pending = {'worker_id': worker_id, 'sha256': 'b' * 64, 'status': 'needs_resolution',
+                   'base': self.state['head'], 'staged_at': 2.0, 'commands': [],
+                   'verification': None}
+        live = integration.load(self.supervisor_file)
+        live['pending'] = pending
+        integration.save(self.supervisor_file, live)
+        result = recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertEqual(result['retained_head'], retained_head)
+        self.assertEqual(result['retained_branch'], self.state['branch'])
+        self.assertEqual(result['retained_checkout'], self.state['checkout'])
+        self.assertEqual(result['recorded_head'], self.state['head'])
+        self.assertEqual(git(self.root, 'rev-parse', result['retained_branch']), retained_head)
+        self.assertEqual((checkout / 'app.txt').read_text(encoding='utf-8'), 'dirty local work\n')
+        archived = json.loads(Path(result['archive_file']).read_text(encoding='utf-8'))
+        self.assertEqual(archived['pending'], pending)
+        self.assertEqual(archived['retained_head'], retained_head)
+        fresh = integration.load(self.supervisor_file)
+        self.assertIsNone(fresh['pending'])
+        self.assertEqual(fresh['head'], self.destination_head)
+
+    def test_archive_restart_preserves_old_branch_and_starts_fresh(self):
+        worker_id = self.worker()
+        old_branch_ref = self.state['branch']
+        old_head = self.direct_commit()
+        result = recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertEqual(result['archived_branch'], old_branch_ref)
+        self.assertEqual(result['retained_head'], old_head)
+        self.assertEqual(result['retained_branch'], old_branch_ref)
+        self.assertEqual(result['retained_checkout'], self.state['checkout'])
+        self.assertEqual(git(self.root, 'rev-parse', old_branch_ref), old_head)
+        live = integration.load(self.supervisor_file)
+        self.assertNotEqual(live['branch'], old_branch_ref)
+        self.assertEqual(live['owner'], 'new-owner')
+        self.assertEqual(live['head'], self.destination_head)
+        self.assertFalse(live.get('closed'))
+        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'new-owner')
+        archived = [json.loads(p.read_text()) for p in
+                    (self.runs / 'supervisor-history').glob('*.json')]
+        self.assertTrue(any(row.get('closed') and row['head'] == self.state['head']
+                            for row in archived))
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+        self.assertEqual(integration.start(self.root, self.supervisor_file, 'new-owner')['branch'],
+                         live['branch'])
+
+    def test_archive_restart_resumes_after_close_before_restart(self):
+        worker_id = self.worker()
+        integration.save(self.runs / recovery.JOURNAL_NAME, {
+            'kind': 'archive-restart', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': 1, 'branch': self.state['branch'], 'workers': [worker_id],
+            'started_at': 1.0, 'retained_branch': self.state['branch'],
+            'retained_checkout': self.state['checkout'],
+            'retained_head': self.state['head'], 'recorded_head': self.state['head']})
+        closed = dict(self.state, closed=True)
+        integration.save(self.supervisor_file, closed)
+        recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        live = integration.load(self.supervisor_file)
+        self.assertEqual(live['owner'], 'new-owner')
+        self.assertFalse(live.get('closed'))
+        self.assertEqual(self.load_worker(worker_id)['supervisor'], 'new-owner')
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    # -- CLI -------------------------------------------------------------------
+    def test_cli_status_and_transfer_under_project_key(self):
+        self.worker()
+        _, key = project.identify(self.root)
+        runtime = self.base_dir / 'runtime'
+        expected_runs = runtime / 'projects' / key / 'runs'
+        expected_runs.parent.mkdir(parents=True)
+        self.runs.rename(expected_runs)
+        out = io.StringIO()
+        with patch.object(recovery, 'RUNTIME', runtime), redirect_stdout(out):
+            self.assertEqual(recovery.main([str(self.root), 'status']), 0)
+        self.assertEqual(json.loads(out.getvalue())['supervisor']['owner'], 'old-owner')
+        out = io.StringIO()
+        with patch.object(recovery, 'RUNTIME', runtime), redirect_stdout(out):
+            self.assertEqual(recovery.main(
+                [str(self.root), 'transfer', '--to', 'cli-owner',
+                 '--expect-owner', 'old-owner']), 0)
+        self.assertEqual(integration.load(expected_runs / 'supervisor.json')['owner'], 'cli-owner')
+
+    def test_cli_recover_dispatch(self):
+        from worker_bridge import cli
+        _, key = project.identify(self.root)
+        runtime = self.base_dir / 'runtime'
+        expected_runs = runtime / 'projects' / key / 'runs'
+        expected_runs.parent.mkdir(parents=True)
+        self.runs.rename(expected_runs)
+        out = io.StringIO()
+        with patch.object(recovery, 'RUNTIME', runtime), \
+                patch.object(sys, 'argv', ['worker-bridge', 'recover', str(self.root), 'status']), \
+                redirect_stdout(out):
+            self.assertEqual(cli.main(), 0)
+        self.assertEqual(json.loads(out.getvalue())['supervisor']['owner'], 'old-owner')
+
+    def test_cli_refusal_returns_one(self):
+        self.worker('running')
+        _, key = project.identify(self.root)
+        runtime = self.base_dir / 'runtime'
+        expected_runs = runtime / 'projects' / key / 'runs'
+        expected_runs.parent.mkdir(parents=True)
+        self.runs.rename(expected_runs)
+        err = io.StringIO()
+        with patch.object(recovery, 'RUNTIME', runtime), redirect_stderr(err):
+            code = recovery.main([str(self.root), 'transfer', '--to', 'new-owner'])
+        self.assertEqual(code, 1)
+        self.assertTrue(json.loads(err.getvalue())['blockers'])
+
+
+if __name__ == '__main__':
+    unittest.main()

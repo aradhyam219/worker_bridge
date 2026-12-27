@@ -140,6 +140,9 @@ class Project:
         self.claims = 0
 
     def acquire(self, owner):
+        if (RUNS / 'transfer-journal.json').is_file():
+            raise ValueError('A recovery transfer/restart journal is present; resume it with '
+                             'worker-bridge recover before any MCP ownership write')
         if self.stream is None:
             RUNS.mkdir(parents=True, exist_ok=True)
             if SOURCE:
@@ -784,7 +787,11 @@ def claim_project_work(owner):
             recovery.save()
         elif state['supervisor'] != owner and state['status'] in ('running', 'needs_attention', 'ready_for_review'):
             raise ValueError('Another supervising chat has unfinished work in this repository')
-    return supervisor_state
+        elif (state.get('supervisor') == owner and supervisor_state.get('ownership_generation') is not None
+              and state.get('ownership_generation') is not None
+              and state['ownership_generation'] != supervisor_state['ownership_generation']):
+            raise ValueError('Stale ownership generation: this worker was transferred to a new '
+                             'supervising chat; the previous owner cannot write to it')
 
 
 @app.tool()
@@ -1093,7 +1100,8 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
             integration.recover(RUNS / 'supervisor.json', workspace)
             pinned_head = workspace['head']
             if integration.head(workspace) != pinned_head:
-                raise ValueError('Supervisor HEAD differs from the recorded revision')
+                raise ValueError('Supervisor HEAD drift differs from the recorded revision. '
+                                 + integration.RECOVERY_HINT)
             if base is None:
                 base = pinned_head
             else:
@@ -1672,6 +1680,9 @@ def supervisor_state(owner):
     if state is None or state.get('closed') or state['owner'] != owner:
         raise ValueError('Start or recover your supervisor worktree first')
     integration.recover(file, state)
+    drift = integration.drift_info(state)
+    if drift['detected']:
+        raise ValueError(f"Supervisor HEAD drift detected: {drift['detail']}. {integration.RECOVERY_HINT}")
     if state['pending'] and (state['pending'].get('verification') or {}).get('status') == 'running':
         if integration_check is not None and not integration_check.task.done():
             state['pending']['verification'] = integration_check.result
