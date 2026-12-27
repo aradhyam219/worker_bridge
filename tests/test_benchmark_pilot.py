@@ -323,6 +323,18 @@ class PricingTests(unittest.TestCase):
         self.assertIsNone(api["solo_api_equivalent_usd"])
         self.assertIsNone(api["net_savings_usd"])
 
+    def test_missing_model_or_incomplete_worker_cost_blocks_comparison(self):
+        for missing in ("model", "worker_cost"):
+            with self.subTest(missing=missing):
+                solo, bridge = priced_pair()
+                if missing == "model":
+                    del solo["codex"]["model"]
+                else:
+                    bridge["missing_metrics"].append("provider_cost_usd")
+                api = PILOT.summarize_pair(solo, bridge, pricing_snapshot())["api_equivalent"]
+                self.assertFalse(api["valid"])
+                self.assertIsNone(api["net_savings_usd"])
+
     def test_incomplete_pricing_fails_closed(self):
         for field in ("model", "price_date", "source_url", "tier", "uncached_input_usd_per_million_tokens"):
             with self.subTest(field=field):

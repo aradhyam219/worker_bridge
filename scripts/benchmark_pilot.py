@@ -367,7 +367,9 @@ def _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, p
     if pricing is None:
         return block
     fmt = lambda value: _money(value) if value is not None else None
-    model = lambda record: record["codex"]["model"] if isinstance(record.get("codex"), dict) else None
+    def model(record):
+        codex = record.get("codex")
+        return codex.get("model") if isinstance(codex, dict) else None
     solo_model, bridge_model = model(solo), model(bridge)
     issues = []
     if solo.get("arm") != "solo" or bridge.get("arm") != "bridge":
@@ -386,6 +388,8 @@ def _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, p
         if cost is None: issues.append(label + " codex tokens are incomplete or impossible for pricing")
         if label == "Solo": solo_cost = cost
         else: bridge_cost = cost
+    if "provider_cost_usd" in bridge_check["missing_metrics"]:
+        issues.append("Bridge provider cost is marked incomplete")
     settled, found = _settled_bridge_cost(bridge)
     issues.extend(found)
     if not solo_check["valid"] or not bridge_check["valid"]: issues.append("A record is invalid for a saving claim")

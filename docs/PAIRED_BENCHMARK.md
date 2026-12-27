@@ -164,23 +164,19 @@ Keep the snapshot file with the pilot evidence so the comparison can be checked 
 }
 ```
 
-Uncached input tokens are supervisor input tokens minus cached input tokens.
-Reasoning tokens are already included in output tokens and are never priced again.
-The solo API equivalent prices solo uncached input and cached input and output at the snapshot rates.
-The bridge supervisor API equivalent prices bridge supervisor tokens at the same snapshot rates.
-The bridge combined cost adds the bridge supervisor API equivalent and settled OpenRouter spend.
-Gross Codex savings are solo API equivalent minus bridge supervisor API equivalent.
-Net savings are solo API equivalent minus bridge combined cost.
-Net savings percent compares net savings with the solo API equivalent.
+Use the same published rates for both runs. If a model has different rates by context length or service tier, use a single snapshot only when it covers every request in both runs. Include corrections and retries.
 
-A saving claim requires the solo record first and the bridge record second.
-It also requires valid records and matching prompt parity and both arms accepted.
-It also requires complete relevant supervisor counters for both arms.
-It also requires a valid pricing snapshot with finite non-negative rates and the exact pricing URL above.
-It also requires bridge worker `unresolved_charges` of 0 and bridge worker `missing_cost` of 0.
-It also requires bridge worker `reported_cost_usd` to match bridge `provider_cost_usd`.
-A mismatched model or an impossible token count or missing spend blocks the claim.
-Blocked comparisons report null values instead of a saving.
+| Measure | Calculation |
+| --- | --- |
+| Codex API equivalent | ((input − cached input) × input rate + cached input × cached rate + output × output rate) / 1,000,000 |
+| Gross Codex savings | Solo API equivalent − supervisor API equivalent |
+| Bridge total | Supervisor API equivalent + settled OpenRouter charges |
+| Net savings | Solo API equivalent − Bridge total |
+| Net savings (%) | 100 × net savings / solo API equivalent |
+
+Output already includes reasoning tokens. A negative saving means delegation cost more. API equivalents estimate token spend at published rates. Subscription quota consumption can differ.
+
+Supply the solo record first. Both runs must pass acceptance with matching prompts, the same exact model and complete pricing counters. The worker record must report zero for both `unresolved_charges` and `missing_cost`. Its `reported_cost_usd` must match the Bridge record’s `provider_cost_usd`. If these checks fail, the summary leaves net savings blank.
 
 ```bash
 python -B scripts/benchmark_pilot.py summarize solo-record.json bridge-record.json --pricing pricing.json
