@@ -124,7 +124,13 @@ async def main():
             await asyncio.sleep(0.2)
             await send('notifications/cancelled', {'requestId': 7, 'reason': 'Supervisor interrupted'})
             await stopped(group_pids[0] + group_pids[1])
-            _, status = await call(fresh, 'worker_list', 8)
+            async with asyncio.timeout(8):
+                while True:
+                    _, status = await call(fresh, 'worker_list', 8)
+                    if all(row['status'] == 'cancelled' for row in status['workers']
+                           if row['worker_id'] in group_ids):
+                        break
+                    await asyncio.sleep(0.15)
             assert all(row['status'] == 'cancelled' for row in status['workers']
                        if row['worker_id'] in group_ids), status
             print('Interrupting one group wait stopped both worker process trees.', flush=True)

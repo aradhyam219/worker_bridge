@@ -292,7 +292,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
             await server.worker_accept(run.worker_id, 'a' * 64, mock.Mock())
         self.assertNotEqual(run.state['status'], 'accepted')
         with self.assertRaisesRegex(ValueError, 'Isolation floor'):
-            server.start_verification(run, 'owner', 120)
+            await server._start_verification_async(run, 'owner', 120)
         self.assertIsNone(run.verification_job)
 
     async def test_compatible_isolated_accept_allowed_incompatible_blocked(self):

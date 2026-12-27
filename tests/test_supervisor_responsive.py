@@ -364,6 +364,99 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.counter.maximum, 1)
         self.assertGreaterEqual(len(ticks), 8)
 
+    async def test_worker_accept_heartbeat(self):
+        run, digest = self.make_run('b' * 64)
+        run.state['status'] = 'ready_for_review'
+        run.state['verification'] = {'passed': True, 'sha256': digest}
+
+        def slow_candidate():
+            self.counter.enter()
+            try:
+                time.sleep(self.delay['value'])
+                return b'patch', digest
+            finally:
+                self.counter.exit()
+
+        run.candidate = slow_candidate
+        patchers = [
+            mock.patch.object(server, 'get', return_value=run),
+            mock.patch.object(server, 'open_supervisor_state', return_value=None),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        result = await self.run_with_heartbeat(
+            server.worker_accept(run.worker_id, digest, mock.Mock()))
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(self.counter.maximum, 1)
+
+    async def test_worker_accept_rejects_candidate_changed_during_thread(self):
+        run, digest = self.make_run('c' * 64)
+        run.state['status'] = 'ready_for_review'
+        run.state['verification'] = {'passed': True, 'sha256': digest}
+
+        def changing_candidate():
+            time.sleep(0.05)
+            run.state['verification'] = {'passed': True, 'sha256': 'f' * 64}
+            return b'patch', digest
+
+        run.candidate = changing_candidate
+        patchers = [
+            mock.patch.object(server, 'get', return_value=run),
+            mock.patch.object(server, 'open_supervisor_state', return_value=None),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            await server.worker_accept(run.worker_id, digest, mock.Mock())
+        self.assertEqual(run.state['status'], 'ready_for_review')
+
+    async def test_supervisor_close_releases_gate_during_export(self):
+        run, _digest = self.make_run('d' * 64)
+        run.state.update(execution='isolated', image='img:A', status='accepted',
+                         export_pending=True, environment_released=False)
+        closed = []
+
+        class FakeWorkspace:
+            def __init__(self, directory, image, resources=None):
+                self.directory = directory
+
+            async def close(self):
+                closed.append(self.directory)
+
+        export_started = asyncio.Event()
+        export_release = asyncio.Event()
+
+        async def slow_export():
+            export_started.set()
+            await export_release.wait()
+            run.state['export_pending'] = False
+
+        run.export_isolated = slow_export
+        patchers = [
+            mock.patch.object(server, 'selected_runs', return_value=[run]),
+            mock.patch.object(server.integration, 'require_clean', lambda cwd: None),
+            mock.patch.object(server.integration, 'save', lambda file, value: None),
+            mock.patch.object(server.integration, 'start',
+                              lambda root, file, owner: self.record),
+            mock.patch.object(server, 'make_isolated_workspace',
+                              lambda directory, image, resources=None:
+                              FakeWorkspace(directory, image, resources)),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        close_task = asyncio.create_task(server.supervisor_close(mock.Mock()))
+        await asyncio.wait_for(export_started.wait(), 5)
+        started = await asyncio.wait_for(server.supervisor_start(mock.Mock()), 5)
+        export_release.set()
+        result = await asyncio.wait_for(close_task, 5)
+        self.assertEqual(started['owner'], 'owner')
+        self.assertTrue(result['closed'])
+        self.assertEqual(closed, [run.directory])
+        self.assertTrue(run.state['environment_released'])
+
 
 if __name__ == '__main__':
     unittest.main()

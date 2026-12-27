@@ -182,24 +182,15 @@ dispatch_gate = AsyncGate()
 
 def _run_snapshot(run):
     """A thread-owned copy of a run so worker threads never mutate live state."""
-    try:
-        snapshot = copy.copy(run)
-    except Exception:
-        return run
-    try:
-        snapshot.state = copy.deepcopy(run.state)
-    except Exception:
-        try:
-            snapshot.state = dict(run.state)
-        except Exception:
-            pass
+    snapshot = copy.copy(run)
+    snapshot.state = copy.deepcopy(run.state)
     return snapshot
 
 
 async def _candidate_async(run):
     """Compute a candidate fingerprint in a thread under the dispatch gate."""
-    snapshot = _run_snapshot(run)
     async with dispatch_gate:
+        snapshot = _run_snapshot(run)
         return await drain_to_thread(snapshot.candidate)
 
 
@@ -1692,50 +1683,6 @@ async def worker_release_environment(worker_id: str, ctx: Context, discard_unexp
                                                   discard_reason=discard_reason)
 
 
-def start_verification(run, owner, timeout_seconds):
-    if run.running or run.verifying:
-        raise ValueError('Wait for the worker or existing verification to finish')
-    if timeout_seconds < 1:
-        raise ValueError('Set a positive verification deadline')
-    patch, digest = run.candidate()
-    integrity_only = bool(run.project_run and read_only_report(
-        run.state.get('edit_paths'), run.state.get('checks'), patch))
-    project.acquire(owner)
-    try:
-        def finished(result):
-            try:
-                run.state['verification'] = {**result, 'sha256': digest}
-                run.save()
-            finally:
-                project.release()
-
-        # Verification executes candidate code: refuse native verification
-        # for a stale native worker while the open session is pinned.
-        if run.project_run:
-            isolation_floor.require(open_supervisor_state(),
-                                    'isolated' if run.isolated else 'native',
-                                    run.state.get('image'), 'verifying a worker')
-        kwargs = {}
-        if run.isolated:
-            workspace = run.isolated_workspace()
-            async def isolated_check(cwd, argv, timeout=None, log=None):
-                return await workspace.verify(cwd, argv, timeout_seconds, log)
-            kwargs.update(execute_command=isolated_check, execution='isolated', image=workspace.image)
-        elif load_execution_policy()['mode'] == 'isolated':
-            raise ValueError('This project requires isolated execution; use a new isolated worker')
-        else:
-            kwargs['execution'] = 'native'
-        run.verification_job = Verification(run.cwd, run.state['checks'], lambda: _worker_fingerprint(run),
-                                            digest, run.directory, timeout_seconds, finished,
-                                            integrity_only=integrity_only, **kwargs)
-        run.state['verification'] = {**run.verification_job.result, 'sha256': digest}
-        run.save()
-    except BaseException:
-        if run.verification_job is None:
-            project.release()
-        raise
-
-
 async def _start_verification_async(run, owner, timeout_seconds):
     async with dispatch_gate:
         if run.running or run.verifying:
@@ -1888,35 +1835,55 @@ async def worker_accept(worker_id: str, sha256: str, ctx: Context) -> dict:
     owner = supervisor(ctx)
     with project.claim(owner):
         run = get(worker_id, owner)
-        verification = run.state['verification'] or {}
-        if run.project_run and load_execution_policy()['mode'] == 'isolated' and not run.isolated:
-            raise ValueError('This project requires an isolated worker')
-        if run.project_run:
-            isolation_floor.require(open_supervisor_state(),
-                                    'isolated' if run.isolated else 'native',
-                                    run.state.get('image'), 'accepting a worker')
-        if run.state.get('discarded_unexported'):
-            raise ValueError('The unexported isolated candidate was discarded and cannot be accepted')
-        if run.isolated and run.state.get('export_pending'):
-            raise ValueError('Recover and export the isolated candidate before acceptance')
-        if verification.get('integrity_only') or verification.get('kind') == 'integrity_only':
-            # Integrity-only acceptance is for explicit read-only reports only:
-            # no patch, empty edit_paths and no checks, fingerprint re-verified
-            # by the candidate/sha256 checks below. Edits with no tests fail.
-            if not run.project_run or not read_only_report(
-                    run.state.get('edit_paths'), run.state.get('checks'), run.candidate()[0]):
-                raise ValueError('Integrity-only verification applies only to a read-only report '
-                                 'with no patch, no edit paths and no checks')
-        reviewable = run.state['status'] == 'ready_for_review' or (run.project_run and
-                     run.state['status'] == 'needs_attention' and run.state['reason'] == BUDGET_EXHAUSTED)
-        if (not reviewable or run.running or run.verifying
-                or not verification.get('passed') or verification.get('sha256') != sha256
-                or run.candidate()[1] != sha256):
-            raise ValueError('Candidate is stale, incomplete, or lacks passing verification')
-        run.state['status'] = 'accepted'
-        run.state['accepted_at'] = time.time()
-        run.save()
-        return public(run)
+        async with dispatch_gate:
+            snapshot = _run_snapshot(run)
+
+            def markers(state):
+                verification = state.get('verification') or {}
+                return (state.get('status'), state.get('base'), state.get('reason'),
+                        tuple(state.get('edit_paths') or []),
+                        tuple(tuple(row) for row in (state.get('checks') or [])),
+                        state.get('execution'), state.get('image'),
+                        bool(state.get('discarded_unexported')), bool(state.get('export_pending')),
+                        (verification.get('passed'), verification.get('sha256'),
+                         verification.get('integrity_only'), verification.get('kind')))
+
+            snapshot_markers = markers(snapshot.state)
+
+            def prepare():
+                if snapshot.project_run and load_execution_policy()['mode'] == 'isolated' and not snapshot.isolated:
+                    raise ValueError('This project requires an isolated worker')
+                if snapshot.project_run:
+                    isolation_floor.require(open_supervisor_state(),
+                                            'isolated' if snapshot.isolated else 'native',
+                                            snapshot.state.get('image'), 'accepting a worker')
+                if snapshot.state.get('discarded_unexported'):
+                    raise ValueError('The unexported isolated candidate was discarded and cannot be accepted')
+                if snapshot.isolated and snapshot.state.get('export_pending'):
+                    raise ValueError('Recover and export the isolated candidate before acceptance')
+                patch, digest = snapshot.candidate()
+                verification = snapshot.state.get('verification') or {}
+                if verification.get('integrity_only') or verification.get('kind') == 'integrity_only':
+                    if not snapshot.project_run or not read_only_report(
+                            snapshot.state.get('edit_paths'), snapshot.state.get('checks'), patch):
+                        raise ValueError('Integrity-only verification applies only to a read-only report '
+                                         'with no patch, no edit paths and no checks')
+                reviewable = snapshot.state.get('status') == 'ready_for_review' or (
+                    snapshot.project_run and snapshot.state.get('status') == 'needs_attention'
+                    and snapshot.state.get('reason') == BUDGET_EXHAUSTED)
+                if (not reviewable or snapshot.running or snapshot.verifying
+                        or not verification.get('passed') or verification.get('sha256') != sha256
+                        or digest != sha256):
+                    raise ValueError('Candidate is stale, incomplete, or lacks passing verification')
+                return digest
+
+            await drain_to_thread(prepare)
+            if markers(run.state) != snapshot_markers or run.running or run.verifying:
+                raise ValueError('Candidate is stale, incomplete, or lacks passing verification')
+            run.state['status'] = 'accepted'
+            run.state['accepted_at'] = time.time()
+            run.save()
+            return public(run)
 
 
 def supervisor_state(owner):
@@ -2168,18 +2135,39 @@ async def supervisor_close(ctx: Context, retain_unpromoted: bool = False,
     """
     owner = supervisor(ctx)
     with project.claim(owner):
-        file, state = supervisor_state(owner)
-        runs = selected_runs(owner, None)
-        if state['pending'] or any(run.running or run.verifying or run.state['status'] in (
-                'needs_attention', 'ready_for_review') for run in runs):
-            raise ValueError('Finish or close pending integrations and worker candidates first')
-        integration.require_clean(Path(state['checkout']))
-        if state['integrated'] and state.get('promoted') != state['head'] and not retain_unpromoted:
-            raise ValueError('Use retain_unpromoted to release the project while keeping its unpromoted branch')
-        releasable = [run for run in runs if run.isolated
-                      and not run.state.get('environment_released')
-                      and (run.state['status'] in ('accepted', 'cancelled', 'failed')
-                           or run.state.get('discarded_unexported'))]
+        def pending_key(state):
+            pending = state.get('pending') or {}
+            return (state.get('branch'), state.get('checkout'), state.get('head'),
+                    state.get('promoted'), pending.get('worker_id'), pending.get('sha256'),
+                    pending.get('base'),
+                    tuple((row.get('sha256'), row.get('commit'))
+                          for row in (state.get('integrated') or [])))
+
+        def validate(state, runs):
+            if state['pending'] or any(run.running or run.verifying or run.state['status'] in (
+                    'running', 'needs_attention', 'ready_for_review') for run in runs):
+                raise ValueError('Finish or close pending integrations and worker candidates first')
+            integration.require_clean(Path(state['checkout']))
+            if state['integrated'] and state.get('promoted') != state['head'] and not retain_unpromoted:
+                raise ValueError('Use retain_unpromoted to release the project while keeping its unpromoted branch')
+
+        def releasable_runs(runs):
+            return [run for run in runs if run.isolated
+                    and not run.state.get('environment_released')
+                    and (run.state['status'] in ('accepted', 'cancelled', 'failed')
+                         or run.state.get('discarded_unexported'))]
+
+        async with dispatch_gate:
+            def prepare():
+                file, state = supervisor_state(owner)
+                runs = selected_runs(owner, None)
+                validate(state, runs)
+                return releasable_runs(runs), pending_key(state), tuple(
+                    run.worker_id for run in runs)
+
+            releasable, markers, run_ids = await drain_to_thread(prepare)
+        # Exports and environment releases run outside the gate so gated
+        # dispatch and verification fingerprints are not blocked behind them.
         # Retry every pending export first so a transient failure gets its
         # chance, then refuse to close while any candidate remains unexported
         # without an explicit discard. Nothing is closed before this check.
@@ -2187,6 +2175,8 @@ async def supervisor_close(ctx: Context, retain_unpromoted: bool = False,
             if not run.state.get('discarded_unexported') and run.state.get('export_pending'):
                 try:
                     await run.export_isolated()
+                except asyncio.CancelledError:
+                    raise
                 except Exception as error:
                     if not run.state.get('export_error'):
                         run.state['export_error'] = str(error)[:600]
@@ -2201,9 +2191,22 @@ async def supervisor_close(ctx: Context, retain_unpromoted: bool = False,
         # release_isolated_environment records any explicit discard first.
         for run in releasable:
             await release_isolated_environment(run, discard_unexported=discard_unexported)
-        state['closed'] = True
-        integration.save(file, state)
-        return state
+        async with dispatch_gate:
+            def finish():
+                file, state = supervisor_state(owner)
+                runs = selected_runs(owner, None)
+                if pending_key(state) != markers or tuple(run.worker_id for run in runs) != run_ids:
+                    raise ValueError('Supervisor revision changed during close; retry closing the supervisor')
+                validate(state, runs)
+                if any(run.state.get('export_pending') and not run.state.get('discarded_unexported')
+                       for run in releasable):
+                    raise ValueError('Isolated candidates are not exported yet; recover their export or pass '
+                                     'discard_unexported=True to discard unexported cancelled/failed candidates')
+                state['closed'] = True
+                integration.save(file, state)
+                return state
+
+            return await drain_to_thread(finish)
 
 
 def main():
