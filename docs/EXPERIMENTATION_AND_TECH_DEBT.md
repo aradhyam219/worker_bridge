@@ -149,7 +149,32 @@ Source material sits in `docs/POST_PORT_REVIEW.md` under proposed order items 4 
 | 6. Control overhead, retention, chores and benchmarking | HIGH | Default routine responses to compact progress and cost deltas with detail on demand. Prefer vetted skill files for reusable guidance and short inline guidance for smaller needs. Keep group waits interruptible and aligned with MCP timeouts. Place tool caches outside the candidate and handle whole directories explicitly. Add preview-first cleanup for closed and clean and bridge-owned checkouts with unpromoted commits and accounting retained. Run benchmarking later with solo Codex and Worker Bridge on five matched tasks with fresh sessions and identical revisions and independent acceptance. Count supervisor input and cached input and output and corrections and failures and elapsed time through acceptance and external spend separately. Keep missing counters explicit and report quality and completion beside cost. Start with a single paired pilot. |
 | 7. Modularization and docs | LOW | Extract `server.py` components incrementally after regression coverage and update docs and release notes with each extraction. Modularization has no rush while the runtime contract keeps moving. |
 
-**Deferred separately.** Windows-specific executable resolution and validation remain open. The item covers trusted absolute tool paths per machine and exclusion of project and current-directory search entries and a trusted installation start directory and refresh of existing registrations. Windows executable selection remains a code-review concern with no runtime confirmation in this note. Registration and replacement and tool selection need Windows runtime testing when this deferred item starts. Phases 4 to 7 stay separate from this item.
+## Cross-platform validation debt
+
+Whenever a change leaves a platform or runtime unverified, add an item under that target. Track each target independently. Check off an item only after recording the evidence for that target.
+
+Use this format for new entries.
+
+- [ ] **Platform / runtime** — Describe the gap and expected outcome. Record the OS build, runtime version, commit, command and result when tested.
+
+### Windows
+
+#### Outstanding implementation
+
+- [ ] Resolve Git and Docker to trusted absolute paths. Exclude the project tree, current directory and relative PATH entries.
+
+#### Pending validation for phases 1–3
+
+- [ ] Complete a clean install and run the installed smoke test.
+- [ ] Refresh existing MCP registrations and confirm the server starts in the trusted installation directory.
+- [ ] With an editable install pointing elsewhere, confirm both worker and supervisor test the candidate checkout. Reject empty and all-skipped suites.
+- [ ] Confirm partial policy updates preserve omitted fields. In protected mode, reject unsigned relaxations and approvals for a different change.
+- [ ] With Docker Desktop, restart the supervisor and confirm the session retains its pinned image and rejects native fallback.
+- [ ] Confirm cancellation and disconnect both stop the worker process tree.
+- [ ] Transfer ownership and confirm only the new owner can resume work. Preserve pending changes and charges.
+- [ ] Move HEAD externally and confirm the supervisor reports drift before dispatch.
+- [ ] Exercise NTFS file locking and interrupted writes. Confirm competing writers cannot overwrite state and the last valid backup survives.
+- [ ] In a disposable project, corrupt a state record. Confirm recovery reports the damage and preserves billing history.
 
 ## Experiment reporting
 
