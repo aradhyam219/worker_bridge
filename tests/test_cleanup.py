@@ -1,6 +1,7 @@
 import io
 import json
 import shutil
+import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -169,6 +170,63 @@ class CleanupTest(unittest.TestCase):
         git(checkout, 'commit', '-qm', 'direct worker commit')
         row = self.blocked(f'worker-{worker_id}')
         self.assertTrue(any('unpromoted' in item for item in row['blockers']))
+
+    def test_worker_missing_base_blocked_even_when_clean(self):
+        worker_id, checkout = self.worker()
+        state_file = self.runs / worker_id / 'status.json'
+        state = json.loads(state_file.read_text(encoding='utf-8'))
+        state.pop('base', None)
+        integration.save(state_file, state)
+        row = self.blocked(f'worker-{worker_id}')
+        self.assertIsNotNone(row)
+        self.assertTrue(any('base' in item for item in row['blockers']))
+        self.assertTrue(checkout.is_dir())
+
+    def test_partial_failure_reports_removed_and_preserves_rest(self):
+        worker_id, checkout = self.worker()
+        plan = self.plan()
+        real_git = cleanup.git
+
+        def fake(cwd, *args, **kwargs):
+            if args == ('rev-parse', 'HEAD') and Path(cwd) == checkout:
+                raise subprocess.CalledProcessError(1, args)
+            return real_git(cwd, *args, **kwargs)
+
+        with patch.object(cleanup, 'git', fake):
+            with self.assertRaises(cleanup.CleanupError) as caught:
+                self.apply(digest=plan['digest'])
+        self.assertEqual(caught.exception.removed, [self.supervisor_id])
+        self.assertFalse(Path(self.supervisor['checkout']).exists())
+        self.assertTrue(checkout.is_dir())
+
+    def test_active_lock_symlink_refused(self):
+        worker_id, checkout = self.worker()
+        plan = self.plan()
+        target = self.base / 'lock-target.txt'
+        target.write_text('keep\n', encoding='utf-8')
+        try:
+            (self.runs / 'active.lock').symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks unavailable')
+        with self.assertRaises(cleanup.CleanupError):
+            self.apply(digest=plan['digest'])
+        self.assertEqual(target.read_text(encoding='utf-8'), 'keep\n')
+        self.assertTrue(checkout.is_dir())
+        self.assertTrue(Path(self.supervisor['checkout']).is_dir())
+
+    def test_worker_record_dir_symlink_fails_closed(self):
+        worker_id, checkout = self.worker()
+        elsewhere = self.base / 'elsewhere'
+        elsewhere.mkdir()
+        (self.runs / worker_id).rename(elsewhere / worker_id)
+        try:
+            (self.runs / worker_id).symlink_to(elsewhere / worker_id)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks unavailable')
+        plan = self.plan()
+        self.assertTrue(plan['damaged'])
+        self.assertEqual(plan['eligible'], [])
+        self.assertTrue(checkout.is_dir())
 
     def test_unexported_worker_blocked(self):
         worker_id, checkout = self.worker(status='cancelled', export_pending=True)

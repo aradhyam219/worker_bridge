@@ -50,6 +50,10 @@ def _plain_file(path):
     return Path(path).is_file() and not _is_link(path)
 
 
+def _link_exists(path):
+    return os.path.lexists(path) and _is_link(path)
+
+
 def _hash_file(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -69,10 +73,14 @@ def _load_record(path, kind, damaged):
 @contextmanager
 def _locked(runs):
     runs = Path(runs)
+    if _link_exists(runs):
+        raise CleanupError('Runs directory is a link')
     runs.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
         if not SOURCE:
             stream = (HOME / 'setup.lock')
+            if _link_exists(stream):
+                raise CleanupError('Setup lock path is a link')
             stream.parent.mkdir(parents=True, exist_ok=True)
             handle = stream.open('a+b')
             try:
@@ -83,6 +91,8 @@ def _locked(runs):
             stack.callback(handle.close)
             require_active_release()
         target = runs / 'active.lock'
+        if _link_exists(target):
+            raise CleanupError('Active lock path is a link')
         handle = target.open('a+b')
         try:
             lock(handle)
@@ -91,10 +101,6 @@ def _locked(runs):
             raise CleanupError('Another bridge process owns the active lock') from None
         stack.callback(handle.close)
         yield runs
-
-
-def _git_text(cwd, *args):
-    return git(cwd, *args)
 
 
 def _common_dir(root):
@@ -164,8 +170,10 @@ def _build(root, key, runs, worktrees):
     global_blockers = []
     if not runs.is_dir():
         global_blockers.append('runs directory is missing')
+    elif _is_link(runs):
+        global_blockers.append('runs directory is a link')
     journal = runs / 'transfer-journal.json'
-    if journal.exists():
+    if os.path.lexists(journal):
         global_blockers.append('interrupted transfer or recovery journal is present')
     supervisors = []
     workers = []
@@ -174,13 +182,18 @@ def _build(root, key, runs, worktrees):
         if value is not None:
             supervisors.append((runs / 'supervisor.json', value))
     history_dir = runs / 'supervisor-history'
-    if history_dir.is_dir():
+    if history_dir.is_dir() and _is_link(history_dir):
+        global_blockers.append('supervisor history directory is a link')
+    elif history_dir.is_dir():
         for file in sorted(history_dir.glob('*.json')):
             value = _load_record(file, 'supervisor', damaged)
             if value is not None:
                 supervisors.append((file, value))
     if runs.is_dir():
         for file in sorted(runs.glob('*/status.json')):
+            if _is_link(file.parent):
+                damaged.append({'file': str(file), 'error': 'worker record directory is a link'})
+                continue
             value = _load_record(file, 'worker', damaged)
             if value is not None:
                 workers.append((file.parent.name, file, value))
@@ -341,6 +354,8 @@ def _assess(root, key, runs, worktrees, worktrees_resolved, common, listed, item
         elif suffix and state['branch'] != f'refs/heads/codex/supervisor-{suffix}':
             blockers.append('supervisor branch does not match its checkout')
     if state is not None and kind == 'worker':
+        if not isinstance(state.get('checkout'), str) or not state['checkout']:
+            blockers.append('worker checkout is missing from its record')
         if worker_id != suffix:
             blockers.append('worker record directory does not match its checkout')
         if state.get('status') not in FINAL_WORKER:
@@ -408,7 +423,10 @@ def _assess(root, key, runs, worktrees, worktrees_resolved, common, listed, item
     if state is not None and kind == 'worker':
         if branch is not None or not entry or not entry.get('detached'):
             blockers.append('worker checkout is not detached')
-        if head and state.get('base') and head != state['base']:
+        base = state.get('base')
+        if not isinstance(base, str) or not SHA.fullmatch(base):
+            blockers.append('worker base is missing or is not a full commit')
+        elif head and head != base:
             blockers.append('worker HEAD has unpromoted commits')
         if state.get('execution') == 'isolated':
             blockers.append('isolated clone is not a linked worktree')
@@ -439,10 +457,6 @@ def preview(repository, *, runs_dir=None, worktrees_root=None):
     """Build a read-only preview bound by its digest."""
     plan, _ = _plan(repository, runs_dir, worktrees_root)
     return plan
-
-
-build_preview = preview
-preview_cleanup = preview
 
 
 def _recheck(entry, root):
@@ -478,7 +492,12 @@ def apply_preview(repository, *, digest=None, ids=None, runs_dir=None, worktrees
         if not plan['eligible']:
             raise CleanupError('No eligible worktrees in the current preview', removed=removed)
         for entry in plan['eligible']:
-            _recheck(entry, root)
+            try:
+                _recheck(entry, root)
+            except CleanupError as error:
+                raise CleanupError(str(error), removed=removed) from error
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                raise CleanupError(f'cannot reverify {entry["path"]} ({error})', removed=removed) from error
             try:
                 git(root, 'worktree', 'remove', entry['path'])
             except (OSError, subprocess.CalledProcessError) as error:
@@ -487,9 +506,6 @@ def apply_preview(repository, *, digest=None, ids=None, runs_dir=None, worktrees
                 raise CleanupError(f'worktree removal left {entry["path"]} in place', removed=removed)
             removed.append(entry['id'])
     return {'project': str(root), 'project_key': key, 'digest': plan['digest'], 'removed': removed, 'runs': str(runs)}
-
-
-apply_cleanup = apply_preview
 
 
 def main(argv=None, *, runs_dir=None, worktrees_root=None):
