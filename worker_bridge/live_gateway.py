@@ -377,6 +377,7 @@ class LiveGateway:
         self.closed = False
         self.exhausted = False
         self.size_error = None
+        self.provider_http_status = None
         self.provider_error = None
         self.request_limit = request_limit
         self.limits = limits or {'request_bytes': 300_000, 'output_tokens': 8192, 'context': 1048576}
@@ -477,6 +478,7 @@ class LiveGateway:
                         status = parent.retry_after_status \
                             if parent.retry_after_status in (429, 503) else 429
                         header = str(math.ceil(cooldown_remaining))
+                        parent.provider_http_status = status
                         parent.provider_error = \
                             'OpenRouter requested a delay before retrying'
                         self.reply(status, {'error': {'message': parent.provider_error}},
@@ -487,6 +489,7 @@ class LiveGateway:
                         self.reply(400, {'error': {'code': 'pilot_request_limit', 'message': BUDGET_EXHAUSTED}})
                         return
                     parent.size_error = None
+                    parent.provider_http_status = None
                     parent.provider_error = None
                     parent.requests += 1
                     if request_counter is not None:
@@ -511,6 +514,7 @@ class LiveGateway:
                 except urllib.error.HTTPError as error:
                     # Real urllib raises HTTPError for every non-2xx, so
                     # this is the only path that sees 429/503 responses.
+                    parent.provider_http_status = error.code
                     parent.provider_error = f'OpenRouter rejected the worker request (HTTP {error.code})'
                     headers = None
                     if error.code in (429, 503):

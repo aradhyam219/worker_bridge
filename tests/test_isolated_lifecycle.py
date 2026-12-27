@@ -279,7 +279,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         run.launch = mock.Mock()
         run.export_isolated = mock.AsyncMock(side_effect=OSError('still rejected'))
         patches = self.tool_patches(run) + [
-            mock.patch.object(server, 'claim_project_work', lambda owner: None),
+            mock.patch.object(server, 'claim_project_work', lambda owner, *, scope_states=None: None),
             mock.patch.object(server, 'load_execution_policy',
                               return_value={'mode': 'isolated', 'image': 'img:1'}),
             mock.patch.object(server, 'normalize_policy', return_value={}),
@@ -426,7 +426,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(server, 'PROJECT_ROOT', self.root),
             mock.patch.object(server, 'integration_check', None),
             self.claim_patch(),
-            mock.patch.object(server, 'claim_project_work', lambda owner: None),
+            mock.patch.object(server, 'claim_project_work', lambda owner, *, scope_states=None: None),
             mock.patch.object(server, 'selected_runs', return_value=[]),
             mock.patch.object(server, 'load_execution_policy', lambda: dict(current)),
             mock.patch.object(server.integration, 'save',

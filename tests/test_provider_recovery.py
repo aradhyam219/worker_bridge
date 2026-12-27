@@ -323,6 +323,7 @@ class BrokerPostTests(unittest.TestCase):
             with broker:
                 status, headers, body = self.post(broker)
                 self.assertEqual(status, 429)
+                self.assertEqual(broker.provider_http_status, 429)
                 self.assertEqual(header_value(headers, 'Retry-After'), '30')
                 self.assertNotIn(SECRET, json.dumps(body))
                 self.assertNotIn(SECRET, json.dumps(headers))

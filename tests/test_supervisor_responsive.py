@@ -96,7 +96,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(server, 'supervisor', return_value='owner'),
             mock.patch.object(server.project, 'claim', lambda owner: nullcontext()),
             mock.patch.object(server, 'integration_check', None),
-            mock.patch.object(server, 'claim_project_work', lambda owner: None),
+            mock.patch.object(server, 'claim_project_work', lambda owner, *, scope_states=None: None),
             mock.patch.object(server, 'supervisor_state',
                               return_value=(self.runs / 'supervisor.json', self.record)),
             mock.patch.object(server, 'load_execution_policy',

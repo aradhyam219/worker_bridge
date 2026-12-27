@@ -99,7 +99,7 @@ class SlowDispatchTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(server, 'resolve_skill_guidance', return_value=({}, {})),
             mock.patch.object(server, 'load_execution_policy',
                               return_value={'mode': 'native', 'image': 'img:A'}),
-            mock.patch.object(server, 'claim_project_work', lambda owner: None),
+            mock.patch.object(server, 'claim_project_work', lambda owner, *, scope_states=None: None),
             mock.patch.object(server.integration, 'load', return_value=None),
             mock.patch.object(server.Run, 'launch',
                               lambda run, instruction, owner: self.launched.append(run)),

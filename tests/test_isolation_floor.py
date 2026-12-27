@@ -260,7 +260,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(server, 'integration_check', None),
             # Mirror the real claim_project_work: return the supervisor state it loaded.
             mock.patch.object(server, 'claim_project_work',
-                              lambda owner: json.loads(
+                              lambda owner, *, scope_states=None: json.loads(
                                   (self.runs / 'supervisor.json').read_text(encoding='utf-8'))
                               if (self.runs / 'supervisor.json').is_file() else None),
         ]

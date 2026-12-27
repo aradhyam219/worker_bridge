@@ -6,7 +6,6 @@ supervisor records are seeded as real validated JSON files under a temp RUNS.
 """
 import asyncio
 import json
-import sys
 import tempfile
 import types
 import unittest
@@ -15,46 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 
-def _stub_mcp_dependencies():
-    try:
-        __import__('mcp.server.fastmcp')
-    except Exception:
-        fastmcp = types.ModuleType('mcp.server.fastmcp')
-
-        class Context:
-            pass
-
-        class FastMCP:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def tool(self, *args, **kwargs):
-                def decorator(function):
-                    return function
-                return decorator
-
-        fastmcp.Context = Context
-        fastmcp.FastMCP = FastMCP
-        package = types.ModuleType('mcp')
-        server_package = types.ModuleType('mcp.server')
-        sys.modules.setdefault('mcp', package)
-        sys.modules.setdefault('mcp.server', server_package)
-        sys.modules['mcp.server.fastmcp'] = fastmcp
-    try:
-        __import__('pydantic')
-    except Exception:
-        pydantic = types.ModuleType('pydantic')
-
-        class BaseModel:
-            pass
-
-        pydantic.BaseModel = BaseModel
-        sys.modules.setdefault('pydantic', pydantic)
-
-
-_stub_mcp_dependencies()
-
-from worker_bridge import integration, project as git_project, server  # noqa: E402
+from worker_bridge import integration, project as git_project, server
 
 
 def make_ctx(owner):

@@ -158,7 +158,7 @@ class ServerPrivacyTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(server, 'RUNS', self.runs),
             mock.patch.object(server, 'integration_check', None),
             mock.patch.object(server.project, 'claim', lambda owner: contextlib.nullcontext()),
-            mock.patch.object(server, 'claim_project_work', lambda owner: None),
+            mock.patch.object(server, 'claim_project_work', lambda owner, *, scope_states=None: None),
             mock.patch.object(server, 'selected_runs', return_value=[]),
             mock.patch.object(server, 'strict_key', return_value=KEY),
         ]
@@ -225,7 +225,7 @@ class ServerExecutionTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(server, 'RUNS', self.runs),
             mock.patch.object(server, 'integration_check', None),
             mock.patch.object(server.project, 'claim', lambda owner: contextlib.nullcontext()),
-            mock.patch.object(server, 'claim_project_work', lambda owner: None),
+            mock.patch.object(server, 'claim_project_work', lambda owner, *, scope_states=None: None),
             mock.patch.object(server, 'selected_runs', return_value=[]),
             mock.patch.object(server, 'load_execution_policy', lambda: dict(self.current)),
             mock.patch.object(server.integration, 'save', lambda file, policy: self.saved.update(policy)),

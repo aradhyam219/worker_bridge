@@ -406,6 +406,7 @@ class Run:
                 self.state['request_exhausted'] = gateway.exhausted
                 self.state['request_size_error'] = gateway.size_error
                 self.state['provider_error'] = gateway.provider_error
+                self.state['provider_http_status'] = getattr(gateway, 'provider_http_status', None)
                 self.gateway = None
             if gateway.exhausted or gateway.size_error:
                 self.state.update(status='needs_attention', reason=gateway.size_error or BUDGET_EXHAUSTED,
@@ -788,6 +789,7 @@ class Run:
             self.state.pop('finished_at', None)
             # The one-retry allowance is per launch, not permanent across launches.
             self.state.pop('model_recovery', None)
+            self.state.pop('provider_http_status', None)
             self.state.pop('model_mismatch', None)
             self.state.update(status='running', summary='', verification=None, reason=None, attention=None,
                               progress=None, worker_test=None, request_exhausted=False,
