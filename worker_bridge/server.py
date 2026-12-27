@@ -25,7 +25,7 @@ from worker_bridge.privacy import (load_project_policy, save_project_policy, mer
 from worker_bridge.approvals import require_approval
 from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
-from worker_bridge import integration, isolation_floor, project as git_project
+from worker_bridge import integration, isolation_floor, project as git_project, state_store
 from worker_bridge.provider import MODEL, ScriptedProvider, config
 from worker_bridge.verification import SUPERVISION_SECONDS, Verification
 
@@ -292,10 +292,9 @@ class Run:
         self.state.pop('agent_outcome', None)
         return True
 
-    def save(self):
-        temporary = self.directory / 'status.tmp'
-        temporary.write_text(json.dumps(self.state, indent=2), encoding='utf-8')
-        temporary.replace(self.directory / 'status.json')
+    def save(self, durable=True):
+        # Atomic validated write; durable=False is for hot intermediate progress.
+        state_store.save(self.directory / 'status.json', self.state, 'worker', durable=durable)
 
     def update(self, event):
         kind = event['sessionUpdate']
@@ -392,7 +391,9 @@ class Run:
             address = RUNTIME / 'live' / 'gateway.json'
             if not address.exists():
                 raise ValueError('The local OpenRouter pilot broker is offline')
-            endpoint = json.loads(address.read_text(encoding='utf-8'))
+            endpoint = state_store.load(address, 'gateway')
+            if endpoint is None:
+                raise ValueError('The local OpenRouter pilot broker is offline')
             if not endpoint['url'].startswith('http://127.0.0.1:'):
                 raise ValueError('Live pilot requires the local broker')
             settings = {field: endpoint[field] for field in ('model', 'route', 'effort')}
@@ -471,7 +472,7 @@ class Run:
         self._agent_status = status
         self._agent_final = final
         self.state['agent_outcome'] = status
-        self.save()
+        self.save(durable=False)  # hot progress; the post-export save below is durable
         if self.isolated:
             try:
                 await self.export_isolated()
@@ -640,7 +641,7 @@ def get(worker_id, owner):
         directory = RUNS / worker_id
         if not (directory / 'status.json').is_file():
             raise ValueError('No worker with that handle in this project')
-        state = json.loads((directory / 'status.json').read_text(encoding='utf-8'))
+        state = state_store.load(directory / 'status.json', 'worker')
         if state.get('supervisor') not in (None, owner):
             raise ValueError('This worker belongs to another supervising chat')
         run = Run(worker_id, directory, state)
@@ -665,8 +666,7 @@ def worker_accounting(run, include_tokens=True):
             rows = list(run.gateway.records.values())
             requested = run.gateway.requests
     else:
-        requests = run.directory / 'request-count.txt'
-        requested = int(requests.read_text()) if requests.is_file() else 0
+        requested = state_store.load_counter(run.directory / 'request-count.txt')
         rows = read_usage(ledger).values()
     with_usage = sum(bool(row['usage']) and row.get('cost_source') != 'generation' for row in rows)
     charges = {row['generation']: row['usage'].get('cost') for row in rows}
@@ -778,8 +778,10 @@ def claim_project_work(owner):
     supervisor_state = integration.load(RUNS / 'supervisor.json')
     if supervisor_state and not supervisor_state.get('closed') and supervisor_state['owner'] != owner:
         raise ValueError('Another supervising chat has unfinished work in this repository')
-    for file in RUNS.glob('*/status.json'):
-        state = json.loads(file.read_text(encoding='utf-8'))
+    for file in sorted(RUNS.glob('*/status.json')):
+        # Fail closed with the path identified: ownership/accounting must be
+        # known before any unsafe write; damaged records are never skipped.
+        state = state_store.load(file, 'worker')
         if state['status'] == 'running' and (file.parent.name not in active or not active[file.parent.name].running):
             recovery = Run(file.parent.name, file.parent, state)
             recovery.state.update(status='cancelled', progress=None,
@@ -800,8 +802,16 @@ async def worker_list(ctx: Context) -> dict:
     owner = supervisor(ctx)
     with project.claim(owner):
         workers = []
-        for status_file in RUNS.glob('*/status.json'):
-            state = json.loads(status_file.read_text(encoding='utf-8'))
+        for status_file in sorted(RUNS.glob('*/status.json')):
+            # Read-only listing stays available with a damaged record: it is
+            # reported (not skipped, not silently rolled back) alongside healthy workers.
+            diagnostic = state_store.diagnose(status_file, 'worker')
+            if not diagnostic['ok']:
+                workers.append({'worker_id': status_file.parent.name, 'status': 'damaged',
+                                'error': diagnostic['error'],
+                                'diagnostics': diagnostic})
+                continue
+            state = state_store.load(status_file, 'worker')
             if state.get('supervisor') == owner and 'supervisor' in state:
                 run = get(status_file.parent.name, owner)
                 workers.append({'worker_id': run.worker_id, 'status': observed_status(run),
@@ -1262,8 +1272,8 @@ async def worker_extend(worker_id: str, ctx: Context, extra_requests: int = 0,
 
 def selected_runs(owner, worker_ids):
     if worker_ids is None:
-        worker_ids = [file.parent.name for file in RUNS.glob('*/status.json')
-                      if integration.load(file).get('supervisor') == owner]
+        worker_ids = [file.parent.name for file in sorted(RUNS.glob('*/status.json'))
+                      if (integration.load(file) or {}).get('supervisor') == owner]
     return [get(worker_id, owner) for worker_id in dict.fromkeys(worker_ids)]
 
 
@@ -1777,12 +1787,11 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
                 # pin is likewise refused by construction there.
                 resources = pending.get('isolated_resources')
                 if resources is None:
-                    try:
-                        worker_state = json.loads(
-                            (RUNS / pending['worker_id'] / 'status.json').read_text(encoding='utf-8'))
-                        resources = worker_state.get('isolated_resources')
-                    except Exception:
-                        resources = None
+                    # A damaged worker record fails closed here rather than
+                    # silently falling back to different resource limits.
+                    worker_state = state_store.load(
+                        RUNS / pending['worker_id'] / 'status.json', 'worker')
+                    resources = worker_state.get('isolated_resources') if worker_state else None
                 if resources is None:
                     resources = load_execution_policy().get('isolated_resources')
                 workspace = make_isolated_workspace(RUNS / pending['worker_id'], image, resources)

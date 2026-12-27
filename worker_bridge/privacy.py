@@ -1,7 +1,8 @@
 """Trusted project policy and per-worker OpenRouter routing restrictions."""
-import json
 from pathlib import Path
 import re
+
+from worker_bridge import state_store
 
 
 def normalize_policy(policy=None):
@@ -107,17 +108,16 @@ def merge_policy(project_policy, worker_policy=None):
 
 def load_project_policy(path):
     path = Path(path)
-    return normalize_policy(json.loads(path.read_text(encoding='utf-8')) if path.exists() else None)
+    # Missing file means "no project policy yet"; an existing but corrupt or
+    # malformed file raises a typed, path-identifying error (fail closed).
+    loaded = state_store.load(path, 'privacy')
+    return normalize_policy(loaded)
 
 
 def save_project_policy(path, policy):
     path = Path(path)
     normalized = normalize_policy(policy)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_suffix('.tmp')
-    staged.write_text(json.dumps(normalized, indent=2), encoding='utf-8')
-    staged.replace(path)
-    return normalized
+    return state_store.save(path, normalized, 'privacy')
 
 
 def provider_policy(route, policy=None):

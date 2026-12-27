@@ -9,19 +9,31 @@ import uuid
 from pathlib import Path
 from contextlib import ExitStack
 
-from worker_bridge import isolation_floor, project
+from worker_bridge import isolation_floor, project, state_store
 from worker_bridge.fixture import git
 
 
-def save(file, state):
-    file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = file.with_suffix('.tmp')
-    temporary.write_text(json.dumps(state, indent=2), encoding='utf-8')
-    temporary.replace(file)
+def save(file, state, *, kind=None, durable=True, replace_corrupt=False):
+    """Atomically, durably save a validated record (see state_store).
+
+    ``replace_corrupt=True`` is only for explicit recovery paths that have
+    diagnosed a damaged record first; ordinary saves fail closed and
+    preserve a corrupt original.
+    """
+    return state_store.save(file, state, kind, durable=durable,
+                            replace_corrupt=replace_corrupt)
 
 
-def load(file):
-    return json.loads(file.read_text(encoding='utf-8')) if file.is_file() else None
+def load(file, *, kind=None, allow_backup=False):
+    """Load a validated record, None if missing. Corrupt records raise a typed
+    StateError (a ValueError) naming the path -- never a silent skip/rollback.
+    ``allow_backup=True`` explicitly opts into the last-known-good copy."""
+    return state_store.load(file, kind, allow_backup=allow_backup)
+
+
+def diagnose(file, *, kind=None):
+    """Read-only diagnostic for recovery tooling; never raises on damage."""
+    return state_store.diagnose(file, kind)
 
 
 def head(state):

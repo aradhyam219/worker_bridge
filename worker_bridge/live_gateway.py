@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from worker_bridge import state_store
 from worker_bridge.provider import MODEL
 from worker_bridge.privacy import (assert_route_privacy, normalize_policy,
                                    provider_policy, route_retention)
@@ -130,9 +131,10 @@ def upstream(opener, key, path, body=None, *, timeout=45):
 
 
 def read_usage(evidence):
-    if not evidence.is_file():
-        return {}
-    return {row['generation']: row for row in json.loads(evidence.read_text(encoding='utf-8'))}
+    # Corrupt/malformed billing records raise a typed, path-identifying error
+    # instead of being silently dropped or collapsed.
+    rows = state_store.load(evidence, 'usage')
+    return {row['generation']: row for row in rows} if rows else {}
 
 
 def key_metadata(key, opener=None):
@@ -143,9 +145,7 @@ def key_metadata(key, opener=None):
 
 
 def write_usage(evidence, records):
-    staged = evidence.with_suffix('.tmp')
-    staged.write_text(json.dumps(list(records.values()), indent=2), encoding='utf-8')
-    staged.replace(evidence)
+    state_store.save(evidence, list(records.values()), 'usage')
 
 
 def generation_costs(generations, fingerprint=None):
@@ -203,7 +203,7 @@ class LiveGateway:
             raise ValueError(f'This pilot requires an OpenRouter lifetime key cap of at most ${pilot_key_cap:g}')
 
         self.initial = initial
-        self.requests = int(request_counter.read_text()) if request_counter and request_counter.exists() else 0
+        self.requests = state_store.load_counter(request_counter) if request_counter else 0
         self.token = secrets.token_urlsafe(24)
         self.records = read_usage(evidence)
         self.key_fingerprint = hashlib.sha256(key.encode()).hexdigest()
@@ -308,9 +308,7 @@ class LiveGateway:
                     parent.provider_error = None
                     parent.requests += 1
                     if request_counter is not None:
-                        staged = request_counter.with_suffix('.tmp')
-                        staged.write_text(str(parent.requests), encoding='ascii')
-                        staged.replace(request_counter)
+                        state_store.save_counter(request_counter, parent.requests)
                 requested_output = body.get('max_completion_tokens') or body.get('max_tokens')
                 output_tokens = limits['output_tokens']
                 if type(requested_output) is int and requested_output > 0:
@@ -404,9 +402,9 @@ def main():
     stop = directory / 'stop'
     stop.unlink(missing_ok=True)
     with gateway:
-        state.write_text(json.dumps({'url': gateway.url, 'token': gateway.token,
-                                     'model': args.model, 'route': args.route, 'effort': args.effort}),
-                         encoding='utf-8')
+        state_store.save(state, {'url': gateway.url, 'token': gateway.token,
+                                 'model': args.model, 'route': args.route, 'effort': args.effort},
+                         'gateway', durable=False)
         try:
             for _ in range(480):
                 if stop.exists():
