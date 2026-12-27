@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -31,10 +32,10 @@ REQUEST_LIMIT = 20
 BUDGET_EXHAUSTED = 'Worker inference request limit reached'
 REQUEST_TOO_LARGE = 'Worker request exceeds its byte allowance'
 
-# Lightweight transient handling scope: catalog GETs retry at most once.
-# Broker POSTs are never replayed automatically (they may already have
-# been accepted / charged upstream, so a replay could double-charge).
+# Catalog GETs retry at most once. Broker POSTs get one reconnect only
+# on a proven pre-send failure; ambiguous failures are never replayed.
 CATALOG_TOTAL_TIMEOUT = 10.0
+POST_TOTAL_TIMEOUT = 45.0
 CATALOG_RETRY_BACKOFF = 0.5
 CATALOG_MAX_RETRY_DELAY = 5.0
 TRANSIENT_HTTP_STATUSES = frozenset((429, 502, 503, 504))
@@ -53,6 +54,43 @@ def _is_transient_connection_error(error):
         return isinstance(error.reason,
                           (ConnectionError, TimeoutError, ssl.SSLEOFError))
     return isinstance(error, (ConnectionError, TimeoutError, ssl.SSLEOFError))
+
+
+def _is_proven_pre_send_failure(error):
+    """True only for URLError wrapping ConnectionRefusedError or gaierror
+    EAI_AGAIN (both pre-send); everything else fails closed."""
+    if isinstance(error, urllib.error.HTTPError) \
+            or not isinstance(error, urllib.error.URLError):
+        return False
+    reason = getattr(error, 'reason', None)
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    return (isinstance(reason, socket.gaierror)
+            and getattr(reason, 'errno', None) is not None
+            and reason.errno == getattr(socket, 'EAI_AGAIN', None))
+
+
+def _chat_with_single_reconnect(opener, key, body, *, monotonic=None,
+                                can_retry=None):
+    """POST /chat/completions; retry once on a proven pre-send failure,
+    within the same overall POST_TOTAL_TIMEOUT budget."""
+    if monotonic is None:
+        monotonic = time.monotonic
+    started = monotonic()
+    try:
+        # No timeout kw: relies on upstream()'s identical 45s default,
+        # preserving the plain upstream(opener, key, path, body) call.
+        return upstream(opener, key, '/chat/completions', body)
+    except OSError as error:
+        if not _is_proven_pre_send_failure(error):
+            raise
+        if can_retry is not None and not can_retry():
+            raise
+        remaining = POST_TOTAL_TIMEOUT - (monotonic() - started)
+        if remaining <= 0:
+            raise
+        return upstream(opener, key, '/chat/completions', body,
+                        timeout=remaining)
 
 
 def parse_retry_after(value, *, now=None):
@@ -507,10 +545,14 @@ class LiveGateway:
                 with parent.lock:
                     previous = next(reversed(parent.records.values()), {}).get('prompt_diagnostics')
                 diagnostics = prompt_diagnostics(body, diagnostic_key, previous)
-                # Broker POST is never replayed automatically: an ambiguous
-                # failure may already have been accepted/charged upstream.
+                def may_reconnect():
+                    with parent.lock:
+                        return (not parent.closed
+                                and parent.retry_after_until - time.monotonic() <= 0)
+
                 try:
-                    response = upstream(opener, key, '/chat/completions', body)
+                    response = _chat_with_single_reconnect(
+                        opener, key, body, can_retry=may_reconnect)
                 except urllib.error.HTTPError as error:
                     # Real urllib raises HTTPError for every non-2xx, so
                     # this is the only path that sees 429/503 responses.
