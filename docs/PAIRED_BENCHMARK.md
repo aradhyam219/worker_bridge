@@ -127,13 +127,72 @@ Call worker_costs in the bridge session with the selected worker ID after the wo
 Save the reported cost token totals missing counts and unresolved charge count.
 Call worker_costs again after any pending settlement has had a chance to complete.
 Record unresolved charges explicitly when they remain.
+Record worker `unresolved_charges` and worker `missing_cost` as explicit zero values only after settlement.
+Record worker `reported_cost_usd` equal to the bridge record `provider_cost_usd`.
 The reported worker cost is provider reported OpenRouter spend for the bridge arm.
 The solo arm has no worker charge.
 Record solo provider cost as null and list it in missing_metrics unless an exact same scope billing source is available.
-Do not convert Codex tokens into money with an assumed rate.
+Do not convert Codex tokens into money without a recorded pricing snapshot.
 Do not subtract worker spend from Codex tokens or merge the token sets.
+Worker spend is combined only with the bridge supervisor API equivalent in a priced summary.
 Overlap between supervisor Codex counters and worker counters is unverified.
 No deduplicated project token total is reported.
+
+## API equivalent pricing
+
+The primary comparison uses one shared pricing snapshot for the solo supervisor and the bridge supervisor.
+Supply the records as solo then bridge in that order.
+Both runs must carry the same exact `codex.model` value and it must match the pricing `model` exactly.
+A priced summary is optional and unpriced summaries keep the legacy behavior with no saving claim.
+
+Create a local pricing JSON file from the official OpenAI pricing page at https://openai.com/api/pricing/ as it applied on the run date.
+Copy the exact model identifier and the tier label shown beside the rates you use.
+Record the USD price per million tokens for uncached input and for cached input and for output.
+Use quoted decimal strings for the rates so the calculation stays exact in Decimal arithmetic.
+Replace every placeholder in the template below with a value copied from that page.
+Keep the snapshot file with the pilot evidence so the comparison can be checked later.
+
+```json
+{
+  "model": "exact-model-from-pricing-page",
+  "price_date": "YYYY-MM-DD",
+  "source_url": "https://openai.com/api/pricing/",
+  "tier": "tier-label-from-pricing-page",
+  "uncached_input_usd_per_million_tokens": "rate-from-pricing-page",
+  "cached_input_usd_per_million_tokens": "rate-from-pricing-page",
+  "output_usd_per_million_tokens": "rate-from-pricing-page"
+}
+```
+
+Uncached input tokens are supervisor input tokens minus cached input tokens.
+Reasoning tokens are already included in output tokens and are never priced again.
+The solo API equivalent prices solo uncached input and cached input and output at the snapshot rates.
+The bridge supervisor API equivalent prices bridge supervisor tokens at the same snapshot rates.
+The bridge combined cost adds the bridge supervisor API equivalent and settled OpenRouter spend.
+Gross Codex savings are solo API equivalent minus bridge supervisor API equivalent.
+Net savings are solo API equivalent minus bridge combined cost.
+Net savings percent compares net savings with the solo API equivalent.
+
+A saving claim requires the solo record first and the bridge record second.
+It also requires valid records and matching prompt parity and both arms accepted.
+It also requires complete relevant supervisor counters for both arms.
+It also requires a valid pricing snapshot with finite non-negative rates and the exact pricing URL above.
+It also requires bridge worker `unresolved_charges` of 0 and bridge worker `missing_cost` of 0.
+It also requires bridge worker `reported_cost_usd` to match bridge `provider_cost_usd`.
+A mismatched model or an impossible token count or missing spend blocks the claim.
+Blocked comparisons report null values instead of a saving.
+
+```bash
+python -B scripts/benchmark_pilot.py summarize solo-record.json bridge-record.json --pricing pricing.json
+python -B scripts/benchmark_pilot.py summarize solo-record.json bridge-record.json
+```
+
+The first command above writes the priced comparison and the second keeps the legacy unpriced report.
+The bridge settled OpenRouter amount stays separate from both API equivalents in the output.
+The API equivalents are hypothetical at snapshot rates and are not a Codex subscription charge.
+The worker model is not repriced because its settled spend is already reported by the provider.
+Rates can change over time so the price date and source must stay with the result.
+One priced pair still cannot establish a general saving.
 
 ## Pilot record and report
 
@@ -157,7 +216,10 @@ python -B scripts/benchmark_pilot.py summarize solo-record.json bridge-record.js
 | failures | Failed verification attempts and failed worker attempts |
 | codex tokens | Supervisor tokens from the existing Codex telemetry reader |
 | worker tokens | Bridge worker tokens from worker_costs |
-| provider cost | Worker spend only when a cost source is recorded |
+| API equivalents | Supervisor tokens priced from one shared snapshot when pricing is supplied |
+| settled OpenRouter spend | Bridge worker spend reported separately from API equivalents |
+| gross Codex savings | Solo API equivalent minus bridge supervisor API equivalent |
+| net savings | Solo API equivalent minus bridge combined cost when the claim gates pass |
 | missing_metrics | Every metric that could not be observed exactly |
 
 Report the evaluator JSON and Codex telemetry JSON beside the summary.
@@ -189,6 +251,7 @@ The evaluator checks the final labels.py file and does not judge chat quality.
 Local Codex telemetry can contain missing fields or counter resets.
 Worker charges can settle after the worker stops.
 Requests without a generation ID can remain unresolved.
+API equivalents depend on the recorded snapshot and do not measure subscription billing.
 Linux is the tested platform for this change.
 The script is standalone and is not imported by the runtime.
 Windows runtime behavior is therefore unchanged by this pilot material.
