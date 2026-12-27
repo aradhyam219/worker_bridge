@@ -252,6 +252,10 @@ def main():
         from worker_bridge.integration import main as promote
         sys.argv.pop(1)
         return promote()
+    if sys.argv[1:2] == ['cleanup']:
+        from worker_bridge.cleanup import main as cleanup_main
+        sys.argv.pop(1)
+        return cleanup_main()
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('doctor')
@@ -270,6 +274,7 @@ def main():
     commands.add_parser('smoke')
     commands.add_parser('build-isolation', help='Prepare the pinned Linux worker image locally')
     commands.add_parser('promote', help='Promote an explicitly approved local commit')
+    commands.add_parser('cleanup', help='Preview or apply cleanup of closed clean bridge-owned worktrees')
     policy_command = commands.add_parser(
         'policy', help='Human-only local policy changes MCP cannot make (channel separation, not '
                        'consent proof in ordinary local mode; signed approval required if a key is pinned)')
