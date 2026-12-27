@@ -39,6 +39,84 @@ POST_TOTAL_TIMEOUT = 45.0
 CATALOG_RETRY_BACKOFF = 0.5
 CATALOG_MAX_RETRY_DELAY = 5.0
 TRANSIENT_HTTP_STATUSES = frozenset((429, 502, 503, 504))
+ZEN_ROUTE = 'opencode-zen'
+ZEN_PREFIX = 'opencode/'
+
+
+class _ZenMalformed(ValueError):
+    pass
+
+
+def _zen_shape(model, route):
+    model_zen = isinstance(model, str) and model.startswith(ZEN_PREFIX)
+    route_zen = route == ZEN_ROUTE
+    if model_zen != route_zen:
+        raise ValueError('OpenCode Zen models require the opencode-zen route, and the '
+                         'opencode-zen route requires an opencode/ model')
+    return model_zen
+
+
+def _validated_zen_limits(raw):
+    if not isinstance(raw, dict):
+        raise ValueError('OpenCode Zen endpoint limits are unusable')
+    values = {}
+    for field in ('context', 'prompt', 'completion'):
+        value = raw.get(field)
+        if type(value) is not int or value < 1:
+            raise ValueError('OpenCode Zen endpoint limits are unusable')
+        values[field] = value
+    if values['context'] < 2 or values['prompt'] > values['context'] \
+            or values['completion'] > values['context']:
+        raise ValueError('OpenCode Zen endpoint limits exceed its context')
+    return {'context': values['context'],
+            'prompt': min(values['prompt'], values['context'] - 1),
+            'completion': min(values['completion'], values['context'] - 1)}
+
+
+def _zen_usage(usage):
+    if usage is None:
+        return {'cost': 0}
+    if not isinstance(usage, dict):
+        raise _ZenMalformed('usage is not an object')
+    result = dict(usage)
+    for field in ('cost', 'total_cost'):
+        if field in result:
+            value = result[field]
+            if type(value) is bool or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value != 0:
+                raise _ZenMalformed('nonzero cost')
+            result[field] = 0
+    for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+        if field in result and result[field] is not None:
+            if type(result[field]) is not int or result[field] < 0:
+                raise _ZenMalformed('invalid token count')
+    result['cost'] = 0
+    return result
+
+
+def _validate_zen_packet(packet, model, *, require_model=False, require_id=False, require_choices=False):
+    if not isinstance(packet, dict):
+        raise _ZenMalformed('response is not an object')
+    if require_id and (not isinstance(packet.get('id'), str) or not packet['id']):
+        raise _ZenMalformed('missing response id')
+    if require_model:
+        if packet.get('model') != model:
+            raise _ZenMalformed('unexpected returned model')
+    elif 'model' in packet and packet.get('model') != model:
+        raise _ZenMalformed('unexpected returned model')
+    for field in ('cost', 'total_cost'):
+        if field in packet:
+            value = packet[field]
+            if type(value) is bool or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value != 0:
+                raise _ZenMalformed('nonzero cost')
+    if require_choices and not isinstance(packet.get('choices'), list):
+        raise _ZenMalformed('response has no choices')
+    if 'choices' in packet and not isinstance(packet['choices'], list):
+        raise _ZenMalformed('choices is not a list')
+    if 'usage' in packet and packet['usage'] is not None:
+        return _zen_usage(packet['usage'])
+    return {'cost': 0}
 
 
 def _is_transient_connection_error(error):
@@ -175,16 +253,28 @@ def _catalog_retry_delay(error, *, remaining, now=None):
 
 
 def model_settings(model, route, effort, privacy=None):
+    if _zen_shape(model, route):
+        if effort not in ('low', 'medium', 'high', 'max'):
+            raise ValueError('Select low, medium, high or max reasoning')
+        from worker_bridge import zen
+        zen.validate_selection(model, route, privacy)
+        settings = {'model': model, 'route': route, 'effort': effort}
+        if privacy is not None:
+            settings['privacy'] = normalize_policy(privacy)
+        return settings
     if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', model) or 'batch' in model.split('-'):
         raise ValueError('Expected a standard online OpenRouter model ID')
     if not re.fullmatch(r'[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?', route) or 'batch' in re.split(r'[-/]', route):
         raise ValueError('Expected a standard online OpenRouter provider route')
     if effort not in ('low', 'medium', 'high', 'max'):
         raise ValueError('Select low, medium, high or max reasoning')
-    provider_policy(route, privacy)
+    normalized = normalize_policy(privacy)
+    if model in (normalized.get('blocked_models') or []):
+        raise ValueError(f'The selected model is blocked: {model}')
+    provider_policy(route, normalized)
     settings = {'model': model, 'route': route, 'effort': effort}
     if privacy is not None:
-        settings['privacy'] = normalize_policy(privacy)
+        settings['privacy'] = normalized
     return settings
 
 
@@ -266,16 +356,27 @@ def route_privacy(model, rows, policy=None):
 
 
 def enforce_route_policy(model, route, privacy=None):
-    fields = provider_policy(route, privacy)
+    if _zen_shape(model, route):
+        from worker_bridge import zen
+        zen.validate_selection(model, route, privacy)
+        return {}
+    normalized = normalize_policy(privacy)
+    if model in (normalized.get('blocked_models') or []):
+        raise ValueError(f'The selected model is blocked: {model}')
+    fields = provider_policy(route, normalized)
     if fields.get('zdr'):
         rows = catalog('/endpoints/zdr')
         if not isinstance(rows, list):
             raise ValueError('Could not verify strict ZDR route eligibility')
-        assert_route_privacy(model, route, privacy, rows)
+        assert_route_privacy(model, route, normalized, rows)
     return fields
 
 
 def endpoint_limits(settings):
+    if _zen_shape(settings['model'], settings['route']):
+        from worker_bridge import zen
+        zen.validate_selection(settings['model'], settings['route'], settings.get('privacy'))
+        return _validated_zen_limits(zen.endpoint_limits(settings['model']))
     enforce_route_policy(settings['model'], settings['route'], settings.get('privacy'))
     data = catalog(f"/models/{settings['model']}/endpoints")
     rows = [row for row in data['endpoints'] if row.get('tag') == settings['route']
@@ -375,35 +476,62 @@ class LiveGateway:
     def __init__(self, evidence: Path, model: str, route: str, effort: str, *,
                  request_limit=REQUEST_LIMIT, request_counter=None, pilot_key_cap=None, limits=None,
                  privacy=None):
-        pinned_provider = enforce_route_policy(model, route, privacy)
-        if pilot_key_cap is not None and (not math.isfinite(pilot_key_cap) or pilot_key_cap <= 0):
-            raise ValueError('The pilot key cap must be a positive USD amount')
-        key = pilot_key()
-        if pinned_provider.get('zdr') and hashlib.sha256(key.encode()).hexdigest() != privacy['strict_key_fingerprint']:
-            raise ValueError('OpenRouter credential changed; reconfirm strict account ZDR-only settings')
-        opener = urllib.request.build_opener(NoRedirect())
+        is_zen = _zen_shape(model, route)
+        if effort not in ('low', 'medium', 'high', 'max'):
+            raise ValueError('Select low, medium, high or max reasoning')
+        record_privacy = normalize_policy(privacy)
+        zen_module = None
+        fresh_limits = None
+        if is_zen:
+            if pilot_key_cap is not None:
+                raise ValueError('Pilot key caps do not apply to OpenCode Zen; no paid credential is used')
+            from worker_bridge import zen as zen_module
+            zen_module.validate_selection(model, route, privacy)
+            fresh_limits = _validated_zen_limits(zen_module.endpoint_limits(model))
+            pinned_provider = {}
+            key = None
+            opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
 
-        def budget():
-            return key_metadata(key, opener)
+            def budget():
+                return {'limit': None, 'limit_reset': None, 'limit_remaining': None, 'usage': 0}
 
-        self.budget = budget
-        initial = budget()
-        remaining = initial['limit_remaining']
-        if remaining is not None and remaining <= 0:
-            raise ValueError('The OpenRouter key has reached its spending limit')
-        if pilot_key_cap is not None and (
-                initial['limit'] is None or initial['limit'] > pilot_key_cap
-                or initial['limit_reset'] is not None or remaining is None):
-            raise ValueError(f'This pilot requires an OpenRouter lifetime key cap of at most ${pilot_key_cap:g}')
+            self.budget = budget
+            initial = budget()
+        else:
+            pinned_provider = enforce_route_policy(model, route, privacy)
+            if pilot_key_cap is not None and (not math.isfinite(pilot_key_cap) or pilot_key_cap <= 0):
+                raise ValueError('The pilot key cap must be a positive USD amount')
+            key = pilot_key()
+            if pinned_provider.get('zdr') and hashlib.sha256(key.encode()).hexdigest() != privacy['strict_key_fingerprint']:
+                raise ValueError('OpenRouter credential changed; reconfirm strict account ZDR-only settings')
+            opener = urllib.request.build_opener(NoRedirect())
+
+            def budget():
+                return key_metadata(key, opener)
+
+            self.budget = budget
+            initial = budget()
+            remaining = initial['limit_remaining']
+            if remaining is not None and remaining <= 0:
+                raise ValueError('The OpenRouter key has reached its spending limit')
+            if pilot_key_cap is not None and (
+                    initial['limit'] is None or initial['limit'] > pilot_key_cap
+                    or initial['limit_reset'] is not None or remaining is None):
+                raise ValueError(f'This pilot requires an OpenRouter lifetime key cap of at most ${pilot_key_cap:g}')
 
         self.initial = initial
+        self.is_zen = is_zen
         self.requests = state_store.load_counter(request_counter) if request_counter else 0
         self.token = secrets.token_urlsafe(24)
         self.records = read_usage(evidence)
-        self.key_fingerprint = hashlib.sha256(key.encode()).hexdigest()
-        diagnostic_key = hmac.digest(key.encode(), b'worker-bridge-prompt-diagnostics:' +
-                                     str(evidence.resolve()).encode(), 'sha256')
-        if any(row.get('key_fingerprint') not in (None, self.key_fingerprint) and row['usage'].get('cost') is None
+        self.key_fingerprint = None if is_zen else hashlib.sha256(key.encode()).hexdigest()
+        if is_zen:
+            diagnostic_key = hmac.digest(b'opencode-zen-anonymous', b'worker-bridge-prompt-diagnostics:' +
+                                         str(evidence.resolve()).encode(), 'sha256')
+        else:
+            diagnostic_key = hmac.digest(key.encode(), b'worker-bridge-prompt-diagnostics:' +
+                                         str(evidence.resolve()).encode(), 'sha256')
+        if not is_zen and any(row.get('key_fingerprint') not in (None, self.key_fingerprint) and row['usage'].get('cost') is None
                for row in self.records.values()):
             raise ValueError('A previous credential has unresolved charges. Reconcile them before resuming this worker.')
         self.lock = threading.Lock()
@@ -418,7 +546,26 @@ class LiveGateway:
         self.provider_http_status = None
         self.provider_error = None
         self.request_limit = request_limit
-        self.limits = limits or {'request_bytes': 300_000, 'output_tokens': 8192, 'context': 1048576}
+        if is_zen:
+            if limits is None:
+                derived = call_limits(fresh_limits, effort)
+                self.limits = {'request_bytes': derived['request_bytes'],
+                               'output_tokens': derived['output_tokens'], 'context': derived['context']}
+            else:
+                if not isinstance(limits, dict):
+                    raise ValueError('Invalid OpenCode Zen gateway limits')
+                values = {}
+                for field in ('request_bytes', 'output_tokens', 'context'):
+                    value = limits.get(field)
+                    if type(value) is not int or value < 1:
+                        raise ValueError('Invalid OpenCode Zen gateway limits')
+                    values[field] = value
+                transport = max(65536, 16 * fresh_limits['prompt'])
+                self.limits = {'request_bytes': min(values['request_bytes'], transport),
+                               'output_tokens': min(values['output_tokens'], fresh_limits['completion']),
+                               'context': min(values['context'], fresh_limits['context'])}
+        else:
+            self.limits = limits or {'request_bytes': 300_000, 'output_tokens': 8192, 'context': 1048576}
         parent = self
 
         def record(generation, usage, provider, request_bytes, output_tokens, diagnostics):
@@ -433,7 +580,7 @@ class LiveGateway:
                                        'effort': effort, 'time': datetime.now(timezone.utc).isoformat(),
                                        'request_bytes': request_bytes, 'max_output_tokens': output_tokens, 'usage': {},
                                        'key_fingerprint': parent.key_fingerprint,
-                                       'privacy': normalize_policy(privacy),
+                                       'privacy': dict(record_privacy),
                                        'prompt_diagnostics': diagnostics}
                     row['provider'] = provider or row.get('provider')
                     row['usage'].update(usage or {})
@@ -518,7 +665,8 @@ class LiveGateway:
                         header = str(math.ceil(cooldown_remaining))
                         parent.provider_http_status = status
                         parent.provider_error = \
-                            'OpenRouter requested a delay before retrying'
+                            ('OpenCode Zen requested a delay before retrying' if is_zen
+                             else 'OpenRouter requested a delay before retrying')
                         self.reply(status, {'error': {'message': parent.provider_error}},
                                    headers={'Retry-After': header})
                         return
@@ -540,8 +688,12 @@ class LiveGateway:
                               'provider', 'reasoning_effort',
                               'max_completion_tokens', 'service_tier'):
                     body.pop(field, None)
-                body.update(provider=pinned_provider,
-                            reasoning={'effort': effort}, max_tokens=output_tokens, usage={'include': True})
+                if is_zen:
+                    body.pop('usage', None)
+                    body.update(reasoning={'effort': effort}, max_tokens=output_tokens)
+                else:
+                    body.update(provider=pinned_provider,
+                                reasoning={'effort': effort}, max_tokens=output_tokens, usage={'include': True})
                 with parent.lock:
                     previous = next(reversed(parent.records.values()), {}).get('prompt_diagnostics')
                 diagnostics = prompt_diagnostics(body, diagnostic_key, previous)
@@ -551,13 +703,18 @@ class LiveGateway:
                                 and parent.retry_after_until - time.monotonic() <= 0)
 
                 try:
-                    response = _chat_with_single_reconnect(
-                        opener, key, body, can_retry=may_reconnect)
+                    if is_zen:
+                        response = zen_module.open_completion(opener, body, timeout=45)
+                    else:
+                        response = _chat_with_single_reconnect(
+                            opener, key, body, can_retry=may_reconnect)
                 except urllib.error.HTTPError as error:
                     # Real urllib raises HTTPError for every non-2xx, so
                     # this is the only path that sees 429/503 responses.
                     parent.provider_http_status = error.code
-                    parent.provider_error = f'OpenRouter rejected the worker request (HTTP {error.code})'
+                    parent.provider_error = (
+                        f'OpenCode Zen rejected the worker request (HTTP {error.code})' if is_zen
+                        else f'OpenRouter rejected the worker request (HTTP {error.code})')
                     headers = None
                     if error.code in (429, 503):
                         parts = _retry_after(error.headers)
@@ -572,33 +729,92 @@ class LiveGateway:
                                headers=headers)
                     return
                 except OSError:
-                    parent.provider_error = 'OpenRouter connection failed'
+                    parent.provider_error = ('OpenCode Zen connection failed' if is_zen
+                                             else 'OpenRouter connection failed')
+                    self.reply(502, {'error': {'message': parent.provider_error}})
+                    return
+                except ValueError:
+                    if not is_zen:
+                        raise
+                    parent.provider_error = 'OpenCode Zen returned a malformed response'
                     self.reply(502, {'error': {'message': parent.provider_error}})
                     return
                 with response:
                     content_type = response.headers.get_content_type()
-                    self.send_response(response.status)
-                    self.send_header('Content-Type', content_type)
-                    self.end_headers()
-                    if content_type == 'text/event-stream':
+                    if is_zen and content_type == 'text/event-stream':
+                        entries = []
+                        stream_id = None
+                        try:
+                            for line in response:
+                                packet = None
+                                if line.startswith(b'data: {'):
+                                    try:
+                                        packet = json.loads(line[6:])
+                                    except (UnicodeError, ValueError) as error:
+                                        raise _ZenMalformed('malformed stream packet') from error
+                                    _validate_zen_packet(packet, model, require_model=True, require_id=True)
+                                    if stream_id is None:
+                                        stream_id = packet['id']
+                                    elif packet['id'] != stream_id:
+                                        raise _ZenMalformed('stream id changed')
+                                entries.append((line, packet))
+                            if stream_id is None:
+                                raise _ZenMalformed('stream has no completion packet')
+                        except (OSError, _ZenMalformed):
+                            parent.provider_error = 'OpenCode Zen returned a malformed response'
+                            self.reply(502, {'error': {'message': parent.provider_error}})
+                            return
+                        self.send_response(response.status)
+                        self.send_header('Content-Type', content_type)
+                        self.end_headers()
                         generation = None
                         serving_provider = None
-                        for line in response:
-                            if line.startswith(b'data: {'):
-                                packet = json.loads(line[6:])
-                                response_id = packet.get('id') or generation
+                        for line, packet in entries:
+                            if packet is not None:
                                 serving_provider = packet.get('provider') or serving_provider
-                                usage = packet.get('usage')
-                                if response_id != generation or usage:
-                                    record(response_id, usage, serving_provider, length, output_tokens, diagnostics)
-                                generation = response_id
+                                usage = _zen_usage(packet.get('usage'))
+                                if packet['id'] != generation or packet.get('usage'):
+                                    record(packet['id'], usage, serving_provider, length, output_tokens, diagnostics)
+                                generation = packet['id']
                             self.wfile.write(line)
                             self.wfile.flush()
-                    else:
-                        packet = json.load(response)
-                        record(packet.get('id'), packet.get('usage'), packet.get('provider'), length, output_tokens,
+                    elif is_zen:
+                        try:
+                            packet = json.load(response)
+                            usage = _validate_zen_packet(packet, model, require_model=True, require_choices=True)
+                        except (OSError, ValueError, AttributeError, TypeError):
+                            parent.provider_error = 'OpenCode Zen returned a malformed response'
+                            self.reply(502, {'error': {'message': parent.provider_error}})
+                            return
+                        record(packet.get('id'), usage, packet.get('provider'), length, output_tokens,
                                diagnostics)
+                        self.send_response(response.status)
+                        self.send_header('Content-Type', content_type)
+                        self.end_headers()
                         self.wfile.write(json.dumps(packet).encode())
+                    else:
+                        self.send_response(response.status)
+                        self.send_header('Content-Type', content_type)
+                        self.end_headers()
+                        if content_type == 'text/event-stream':
+                            generation = None
+                            serving_provider = None
+                            for line in response:
+                                if line.startswith(b'data: {'):
+                                    packet = json.loads(line[6:])
+                                    response_id = packet.get('id') or generation
+                                    serving_provider = packet.get('provider') or serving_provider
+                                    usage = packet.get('usage')
+                                    if response_id != generation or usage:
+                                        record(response_id, usage, serving_provider, length, output_tokens, diagnostics)
+                                    generation = response_id
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                        else:
+                            packet = json.load(response)
+                            record(packet.get('id'), packet.get('usage'), packet.get('provider'), length, output_tokens,
+                                   diagnostics)
+                            self.wfile.write(json.dumps(packet).encode())
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f'http://127.0.0.1:{self.server.server_port}/v1'
@@ -637,7 +853,8 @@ def main():
         parser.exit(1, f'OpenRouter key validation failed (HTTP {error.code}).\n')
     except ValueError as error:
         parser.error(str(error))
-    print('Verified OpenRouter pilot budget:', json.dumps(gateway.initial), flush=True)
+    print(('Verified OpenCode Zen gateway:' if gateway.is_zen else 'Verified OpenRouter pilot budget:'),
+          json.dumps(gateway.initial), flush=True)
     if args.operation == 'check':
         gateway.server.server_close()
         return
@@ -653,7 +870,8 @@ def main():
                 if stop.exists():
                     break
                 time.sleep(1)
-            print('Final OpenRouter pilot budget:', json.dumps(gateway.budget()), flush=True)
+            print(('Final OpenCode Zen gateway:' if gateway.is_zen else 'Final OpenRouter pilot budget:'),
+                  json.dumps(gateway.budget()), flush=True)
         finally:
             state.unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
