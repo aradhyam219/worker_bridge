@@ -1,6 +1,7 @@
 """Project-scoped MCP server for supervised OpenCode workers."""
 import argparse
 import asyncio
+import copy
 from contextlib import contextmanager
 from decimal import Decimal
 import hashlib
@@ -177,6 +178,33 @@ class Project:
 
 project = Project()
 dispatch_gate = AsyncGate()
+
+
+def _run_snapshot(run):
+    """A thread-owned copy of a run so worker threads never mutate live state."""
+    try:
+        snapshot = copy.copy(run)
+    except Exception:
+        return run
+    try:
+        snapshot.state = copy.deepcopy(run.state)
+    except Exception:
+        try:
+            snapshot.state = dict(run.state)
+        except Exception:
+            pass
+    return snapshot
+
+
+async def _candidate_async(run):
+    """Compute a candidate fingerprint in a thread under the dispatch gate."""
+    snapshot = _run_snapshot(run)
+    async with dispatch_gate:
+        return await drain_to_thread(snapshot.candidate)
+
+
+async def _worker_fingerprint(run):
+    return (await _candidate_async(run))[1]
 
 
 def validated_isolated_resources(value):
@@ -792,7 +820,8 @@ def claim_project_work(owner):
         # known before any unsafe write; damaged records are never skipped.
         state = state_store.load(file, 'worker')
         unfinished = state['status'] in ('running', 'needs_attention', 'ready_for_review')
-        if state['status'] == 'running' and (file.parent.name not in active or not active[file.parent.name].running):
+        live_run = active.get(file.parent.name)
+        if state['status'] == 'running' and (live_run is None or not live_run.running):
             # Holding the project lock proves no live bridge owns this record:
             # a persisted 'running' is interrupted, not active. Cancel it
             # explicitly (evidence in the record is preserved), unless its
@@ -1172,7 +1201,6 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                 return current
 
             def cleanup():
-                active.pop(worker_id, None)
                 if checkout_attempted:
                     try:
                         git_project.discard_checkout(
@@ -1220,6 +1248,7 @@ async def worker_start_project(assignment: str, model: str, route: str, ctx: Con
                 return public(run)
             except BaseException:
                 if not launched:
+                    active.pop(worker_id, None)
                     try:
                         await drain_to_thread(cleanup)
                     except BaseException:
@@ -1696,7 +1725,7 @@ def start_verification(run, owner, timeout_seconds):
             raise ValueError('This project requires isolated execution; use a new isolated worker')
         else:
             kwargs['execution'] = 'native'
-        run.verification_job = Verification(run.cwd, run.state['checks'], lambda: run.candidate()[1],
+        run.verification_job = Verification(run.cwd, run.state['checks'], lambda: _worker_fingerprint(run),
                                             digest, run.directory, timeout_seconds, finished,
                                             integrity_only=integrity_only, **kwargs)
         run.state['verification'] = {**run.verification_job.result, 'sha256': digest}
@@ -1705,6 +1734,72 @@ def start_verification(run, owner, timeout_seconds):
         if run.verification_job is None:
             project.release()
         raise
+
+
+async def _start_verification_async(run, owner, timeout_seconds):
+    async with dispatch_gate:
+        if run.running or run.verifying:
+            raise ValueError('Wait for the worker or existing verification to finish')
+        if timeout_seconds < 1:
+            raise ValueError('Set a positive verification deadline')
+        snapshot = _run_snapshot(run)
+        markers = (snapshot.state.get('status'), snapshot.state.get('base'),
+                   tuple(snapshot.state.get('edit_paths') or []),
+                   tuple(tuple(row) for row in (snapshot.state.get('checks') or [])),
+                   snapshot.state.get('execution'), snapshot.state.get('image'))
+
+        def prepare():
+            patch, digest = snapshot.candidate()
+            integrity_only = bool(snapshot.project_run and read_only_report(
+                snapshot.state.get('edit_paths'), snapshot.state.get('checks'), patch))
+            if snapshot.project_run:
+                isolation_floor.require(open_supervisor_state(),
+                                        'isolated' if snapshot.isolated else 'native',
+                                        snapshot.state.get('image'), 'verifying a worker')
+            prepared = {}
+            if snapshot.isolated:
+                workspace = snapshot.isolated_workspace()
+
+                async def isolated_check(cwd, argv, timeout=None, log=None):
+                    return await workspace.verify(cwd, argv, timeout_seconds, log)
+
+                prepared.update(execute_command=isolated_check, execution='isolated', image=workspace.image)
+            elif load_execution_policy()['mode'] == 'isolated':
+                raise ValueError('This project requires isolated execution; use a new isolated worker')
+            else:
+                prepared['execution'] = 'native'
+            from worker_bridge.python_checks import verifier_config
+            prepared['verifier'] = verifier_config(
+                snapshot.cwd, snapshot.state.get('checks'),
+                execution=prepared.get('execution', 'native'), image=prepared.get('image'))
+            return patch, digest, integrity_only, prepared
+
+        patch, digest, integrity_only, kwargs = await drain_to_thread(prepare)
+        live_markers = (run.state.get('status'), run.state.get('base'),
+                        tuple(run.state.get('edit_paths') or []),
+                        tuple(tuple(row) for row in (run.state.get('checks') or [])),
+                        run.state.get('execution'), run.state.get('image'))
+        if live_markers != markers or run.running or run.verifying:
+            raise ValueError('Candidate changed before verification')
+        project.acquire(owner)
+        try:
+            def finished(result):
+                try:
+                    run.state['verification'] = {**result, 'sha256': digest}
+                    run.save()
+                finally:
+                    project.release()
+
+            run.verification_job = Verification(
+                run.cwd, list(run.state['checks']), lambda: _worker_fingerprint(run),
+                digest, run.directory, timeout_seconds, finished,
+                integrity_only=integrity_only, **kwargs)
+            run.state['verification'] = {**run.verification_job.result, 'sha256': digest}
+            run.save()
+        except BaseException:
+            if run.verification_job is None:
+                project.release()
+            raise
 
 
 @app.tool()
@@ -1717,7 +1812,7 @@ async def worker_verify_start(worker_id: str, ctx: Context, timeout_seconds: int
             raise ValueError('Asynchronous verification requires a registered project worker')
         if run.isolated and run.state.get('export_pending'):
             await run.export_isolated()
-        start_verification(run, owner, timeout_seconds)
+        await _start_verification_async(run, owner, timeout_seconds)
         return public(run)
 
 
@@ -1748,14 +1843,14 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
             raise ValueError('Wait for the worker or its verification to finish')
         if run.isolated and run.state.get('export_pending'):
             await run.export_isolated()
-        patch, digest = run.candidate()
+        patch, digest = await _candidate_async(run)
         if run.state['verification'] and run.state['verification']['sha256'] != digest:
             run.state['verification'] = None
             if run.state['status'] == 'accepted':
                 run.state['status'] = 'ready_for_review'
             run.save()
         if verify_candidate and run.project_run:
-            start_verification(run, owner, 120)
+            await _start_verification_async(run, owner, 120)
             job = run.verification_job
             try:
                 while not job.task.done():
@@ -1768,13 +1863,13 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
             run.fixture_verifying = True
             try:
                 verification = await verify(run.cwd, run.state['base'], click_trial=run.click_trial)
-                if run.candidate() != (patch, digest):
+                if await _candidate_async(run) != (patch, digest):
                     raise ValueError('Candidate changed during verification')
                 run.state['verification'] = {**verification, 'sha256': digest}
                 run.save()
             finally:
                 run.fixture_verifying = False
-        if verify_candidate and run.candidate() != (patch, digest):
+        if verify_candidate and await _candidate_async(run) != (patch, digest):
             raise ValueError('Candidate changed during verification')
         if run.project_run:
             patch_path = run.directory / f'{digest}.patch'
@@ -1849,9 +1944,13 @@ async def supervisor_start(ctx: Context) -> dict:
     if PROJECT_ROOT is None or not owner:
         raise ValueError('A registered repository and a supervising Codex chat ID are required')
     with project.claim(owner):
-        claim_project_work(owner)
-        integration.start(PROJECT_ROOT, RUNS / 'supervisor.json', owner)
-        return supervisor_state(owner)[1]
+        async with dispatch_gate:
+            def work():
+                claim_project_work(owner)
+                integration.start(PROJECT_ROOT, RUNS / 'supervisor.json', owner)
+                return supervisor_state(owner)[1]
+
+            return await drain_to_thread(work)
 
 
 @app.tool()
@@ -1860,28 +1959,51 @@ async def supervisor_integrate(worker_id: str, sha256: str, expected_head: str, 
     """Stage an accepted worker candidate against an exact supervisor HEAD. Review the staged diff before checking it."""
     owner = supervisor(ctx)
     with project.claim(owner):
-        file, state = supervisor_state(owner)
-        run = get(worker_id, owner)
-        evidence = run.state.get('verification') or {}
-        if load_execution_policy()['mode'] == 'isolated' and not run.isolated:
-            raise ValueError('This project requires an isolated worker')
-        isolation_floor.require(state, 'isolated' if run.isolated else 'native',
-                                run.state.get('image'), 'integrating a worker')
-        if run.state.get('discarded_unexported'):
-            raise ValueError('The unexported isolated candidate was discarded and cannot be integrated')
-        if (not run.project_run or run.state.get('workspace') not in (None, state['branch'])
-                or run.state['status'] != 'accepted' or run.running or run.verifying
-                or not evidence.get('passed') or evidence.get('sha256') != sha256):
-            raise ValueError('Accept the current verified worker candidate first')
-        patch, digest = run.candidate()
-        if digest != sha256:
-            raise ValueError('The accepted worker candidate has changed')
-        commands = run.state['checks'].copy()
-        for argv in git_project.check_commands(checks or []):
-            if argv not in commands:
-                commands.append(argv)
-        integration.stage(file, state, run, patch, digest, expected_head, commands)
-        return state
+        async with dispatch_gate:
+            run = get(worker_id, owner)
+            snapshot = _run_snapshot(run)
+
+            def work():
+                file, state = supervisor_state(owner)
+                evidence = snapshot.state.get('verification') or {}
+                isolated = snapshot.state.get('execution') == 'isolated'
+                if load_execution_policy()['mode'] == 'isolated' and not isolated:
+                    raise ValueError('This project requires an isolated worker')
+                isolation_floor.require(state, 'isolated' if isolated else 'native',
+                                        snapshot.state.get('image'), 'integrating a worker')
+                if snapshot.state.get('discarded_unexported'):
+                    raise ValueError('The unexported isolated candidate was discarded and cannot be integrated')
+                snapshot_task = getattr(snapshot, 'task', None)
+                snapshot_running = snapshot_task is not None and not snapshot_task.done()
+                snapshot_job = getattr(snapshot, 'verification_job', None)
+                snapshot_verifying = bool(getattr(snapshot, 'fixture_verifying', False)) or (
+                    snapshot_job is not None and not snapshot_job.task.done())
+                if (snapshot.state.get('target') != 'project'
+                        or snapshot.state.get('workspace') not in (None, state['branch'])
+                        or snapshot.state.get('status') != 'accepted' or snapshot_running
+                        or snapshot_verifying or not evidence.get('passed')
+                        or evidence.get('sha256') != sha256):
+                    raise ValueError('Accept the current verified worker candidate first')
+                patch, digest = snapshot.candidate()
+                if digest != sha256:
+                    raise ValueError('The accepted worker candidate has changed')
+                commands = snapshot.state['checks'].copy()
+                for argv in git_project.check_commands(checks or []):
+                    if argv not in commands:
+                        commands.append(argv)
+                integration.stage(file, state, snapshot, patch, digest, expected_head, commands)
+                return state
+
+            state = await drain_to_thread(work)
+            live_evidence = run.state.get('verification') or {}
+            pending = state.get('pending') or {}
+            if (run.state.get('status') != 'accepted' or live_evidence.get('sha256') != sha256
+                    or run.running or run.verifying or state.get('head') != expected_head
+                    or pending.get('worker_id') not in (None, worker_id)
+                    or pending.get('sha256') not in (None, sha256)
+                    or pending.get('base') not in (None, expected_head)):
+                raise ValueError('Supervisor or candidate revision changed during integration; review the staged revision')
+            return state
 
 
 @app.tool()
@@ -1892,67 +2014,95 @@ async def supervisor_verify_start(ctx: Context, timeout_seconds: int = 120) -> d
     if timeout_seconds < 1:
         raise ValueError('Set a positive verification deadline')
     with project.claim(owner):
-        file, state = supervisor_state(owner)
-        pending = state['pending']
-        if pending is None or pending.get('commit') or (integration_check and not integration_check.task.done()):
-            raise ValueError('Stage an integration and finish any running verification first')
-        # A native pending candidate on top of this session's isolated
-        # integrations must still be verified in isolation with the pin.
-        pending_isolated = pending.get('execution') == 'isolated'
-        if pending_isolated and not pending.get('image'):
-            raise ValueError('The pending isolated integration has no recorded image; '
-                             'resolve its image explicitly instead of falling back')
-        pinned = isolation_floor.pinned_image(state)
-        project.acquire(owner)
-        try:
-            def finished(result):
-                try:
-                    pending['verification'] = result
-                    integration.save(file, state)
-                finally:
-                    project.release()
+        async with dispatch_gate:
+            def prepare():
+                file, prepared_state = supervisor_state(owner)
+                pending = prepared_state['pending']
+                current = integration_check
+                current_task = getattr(current, 'task', None) if current else None
+                if pending is None or pending.get('commit') or (
+                        current_task is not None and not current_task.done()):
+                    raise ValueError('Stage an integration and finish any running verification first')
+                # A native pending candidate on top of this session's isolated
+                # integrations must still be verified in isolation with the pin.
+                pending_isolated = pending.get('execution') == 'isolated'
+                if pending_isolated and not pending.get('image'):
+                    raise ValueError('The pending isolated integration has no recorded image; '
+                                     'resolve its image explicitly instead of falling back')
+                pinned = isolation_floor.pinned_image(prepared_state)
+                kwargs = {}
+                if pending_isolated or pinned or load_execution_policy()['mode'] == 'isolated':
+                    from worker_bridge.isolation import resolve_image
+                    if pending_isolated:
+                        image = pending['image']
+                    elif pinned:
+                        image = pinned
+                    else:
+                        image = resolve_image(load_execution_policy()['image'])
+                    # pinned_image above already fails on contradictory/missing
+                    # images in this session; a pending image differing from the
+                    # pin is likewise refused by construction there.
+                    resources = pending.get('isolated_resources')
+                    if resources is None:
+                        # A damaged worker record fails closed here rather than
+                        # silently falling back to different resource limits.
+                        worker_state = state_store.load(
+                            RUNS / pending['worker_id'] / 'status.json', 'worker')
+                        resources = worker_state.get('isolated_resources') if worker_state else None
+                    if resources is None:
+                        resources = load_execution_policy().get('isolated_resources')
+                    workspace = make_isolated_workspace(RUNS / pending['worker_id'], image, resources)
+                    pending.update(execution='isolated', image=image)
 
-            kwargs = {}
-            if pending_isolated or pinned or load_execution_policy()['mode'] == 'isolated':
-                from worker_bridge.isolation import resolve_image
-                if pending_isolated:
-                    image = pending['image']
-                elif pinned:
-                    image = pinned
+                    async def isolated_check(cwd, argv, timeout=None, log=None):
+                        return await workspace.verify(cwd, argv, timeout_seconds, log)
+
+                    kwargs.update(execute_command=isolated_check, execution='isolated', image=image)
                 else:
-                    image = await asyncio.to_thread(
-                        resolve_image, load_execution_policy()['image'])
-                # pinned_image above already fails on contradictory/missing
-                # images in this session; a pending image differing from the
-                # pin is likewise refused by construction there.
-                resources = pending.get('isolated_resources')
-                if resources is None:
-                    # A damaged worker record fails closed here rather than
-                    # silently falling back to different resource limits.
-                    worker_state = state_store.load(
-                        RUNS / pending['worker_id'] / 'status.json', 'worker')
-                    resources = worker_state.get('isolated_resources') if worker_state else None
-                if resources is None:
-                    resources = load_execution_policy().get('isolated_resources')
-                workspace = make_isolated_workspace(RUNS / pending['worker_id'], image, resources)
-                pending.update(execution='isolated', image=image)
-                async def isolated_check(cwd, argv, timeout=None, log=None):
-                    return await workspace.verify(cwd, argv, timeout_seconds, log)
-                kwargs.update(execute_command=isolated_check, execution='isolated', image=image)
-            else:
-                kwargs['execution'] = 'native'
-            digest, _ = integration.fingerprint(state)
-            integration_check = Verification(Path(state['checkout']), pending['commands'],
-                                             lambda: integration.fingerprint(state)[0],
-                                             digest, RUNS, timeout_seconds, finished, **kwargs)
-            integration_check.owner = owner
-        except BaseException:
-            project.release()
-            raise
-        pending['status'] = 'staged'
-        pending['verification'] = integration_check.result
-        integration.save(file, state)
-        return state
+                    kwargs['execution'] = 'native'
+                digest, _ = integration.fingerprint(prepared_state)
+                from worker_bridge.python_checks import verifier_config
+                kwargs['verifier'] = verifier_config(
+                    Path(prepared_state['checkout']), pending['commands'],
+                    execution=kwargs.get('execution', 'native'), image=kwargs.get('image'))
+                markers = (pending.get('worker_id'), pending.get('sha256'), pending.get('base'),
+                           prepared_state.get('head'), digest)
+                return file, prepared_state, digest, kwargs, markers
+
+            file, state, digest, kwargs, markers = await drain_to_thread(prepare)
+            pending = state['pending']
+            live_task = getattr(integration_check, 'task', None) if integration_check else None
+            live_markers = (pending.get('worker_id'), pending.get('sha256'), pending.get('base'),
+                            state.get('head'), digest)
+            if live_task is not None and not live_task.done():
+                raise ValueError('Stage an integration and finish any running verification first')
+            if live_markers != markers:
+                raise ValueError('Supervisor revision changed before verification')
+            project.acquire(owner)
+            try:
+                def finished(result):
+                    try:
+                        pending['verification'] = result
+                        integration.save(file, state)
+                    finally:
+                        project.release()
+
+                async def fingerprint():
+                    async with dispatch_gate:
+                        return (await drain_to_thread(
+                            lambda: integration.fingerprint(state)[0]))
+
+                integration_check = Verification(Path(state['checkout']), pending['commands'],
+                                                 fingerprint, digest, RUNS, timeout_seconds,
+                                                 finished, **kwargs)
+                integration_check.owner = owner
+            except BaseException:
+                project.release()
+                raise
+            pending['status'] = 'staged'
+            pending['verification'] = integration_check.result
+            integration.save(file, state)
+            return state
 
 
 @app.tool()
@@ -1960,11 +2110,13 @@ async def supervisor_verify_cancel(ctx: Context) -> dict:
     """Stop the supervisor verifier and retain its staged changes."""
     owner = supervisor(ctx)
     with project.claim(owner):
-        supervisor_state(owner)
+        async with dispatch_gate:
+            await drain_to_thread(lambda: supervisor_state(owner))
         if integration_check and not integration_check.task.done():
             integration_check.interrupt('Supervisor cancelled integration verification')
             await asyncio.shield(integration_check.task)
-        return supervisor_state(owner)[1]
+        async with dispatch_gate:
+            return (await drain_to_thread(lambda: supervisor_state(owner)))[1]
 
 
 @app.tool()
@@ -1972,9 +2124,17 @@ async def supervisor_commit(sha256: str, subject: str, body: str, ctx: Context) 
     """Commit the verified staged fingerprint on the supervisor branch only."""
     owner = supervisor(ctx)
     with project.claim(owner):
-        file, state = supervisor_state(owner)
-        integration.commit(file, state, sha256, subject, body)
-        return state
+        async with dispatch_gate:
+            def work():
+                file, state = supervisor_state(owner)
+                before_head = state.get('head')
+                revision = integration.commit(file, state, sha256, subject, body)
+                return state, before_head, revision
+
+            state, before_head, revision = await drain_to_thread(work)
+            if state.get('head') not in (before_head, revision):
+                raise ValueError('Supervisor revision changed during commit; review the committed revision')
+            return state
 
 
 @app.tool()
@@ -1982,13 +2142,19 @@ async def supervisor_clear_pending(ctx: Context) -> dict:
     """Clear a pending integration record after checking that the supervisor worktree is clean."""
     owner = supervisor(ctx)
     with project.claim(owner):
-        file, state = supervisor_state(owner)
-        if integration_check and not integration_check.task.done():
-            raise ValueError('Stop verification before clearing the pending integration')
-        integration.require_clean(Path(state['checkout']))
-        state['pending'] = None
-        integration.save(file, state)
-        return state
+        async with dispatch_gate:
+            def work():
+                file, state = supervisor_state(owner)
+                current = integration_check
+                current_task = getattr(current, 'task', None) if current else None
+                if current_task is not None and not current_task.done():
+                    raise ValueError('Stop verification before clearing the pending integration')
+                integration.require_clean(Path(state['checkout']))
+                state['pending'] = None
+                integration.save(file, state)
+                return state
+
+            return await drain_to_thread(work)
 
 
 @app.tool()

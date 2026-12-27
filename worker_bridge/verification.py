@@ -1,5 +1,6 @@
 """Cancellable independent checks bound to a candidate fingerprint."""
 import asyncio
+import inspect
 import time
 import uuid
 
@@ -33,17 +34,23 @@ class Verification:
         self.logs = directory / ('checks-' + uuid.uuid4().hex)
         self.logs.mkdir()
 
+        async def current():
+            value = fingerprint()
+            if inspect.isawaitable(value):
+                value = await value
+            return value
+
         async def check():
-            if fingerprint() != expected:
+            if await current() != expected:
                 raise ValueError('Candidate changed before verification')
             for index, argv in enumerate(commands, 1):
                 log = self.logs / f'{index}.log'
                 result = await execute_command(cwd, argv, timeout=None, log=log)
                 result['log'] = result.pop('output')
                 self.result['checks'].append({'argv': argv, **result})
-                if fingerprint() != expected:
+                if await current() != expected:
                     raise ValueError('Candidate changed during verification')
-            if not commands and fingerprint() != expected:
+            if not commands and await current() != expected:
                 raise ValueError('Candidate changed during verification')
 
         self.task = asyncio.create_task(self.execute(check, timeout))

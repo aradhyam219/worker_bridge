@@ -49,6 +49,12 @@ class AsyncGate:
 
     async def __aexit__(self, exc_type, exc, traceback):
         lock = self._lock
-        if lock is not None and lock.locked():
+        if lock is None or not lock.locked():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        if self._loop is loop:
             lock.release()
         return False
