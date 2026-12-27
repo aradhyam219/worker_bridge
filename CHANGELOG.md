@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.6
+## 1.1.0
 
 - Add a living [experimentation and technical debt backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md), including the v1.0.5 optimization baseline and open engineering questions.
 - Add compact actionable group waits, bounded review leases, and lifecycle timestamps.
@@ -12,6 +12,10 @@
 - Bound candidate archive depth, path and count, and relay request bytes and concurrency; run heavy archive and mirror work asynchronously off the supervision event loop.
 - Preserve the prompt outcome while `export_pending`, block candidate acceptance until export succeeds, and allow export to be retried.
 - Require explicit `discard_unexported` plus `discard_reason` on `worker_release_environment` for failed/cancelled workers, and an explicit discard option on `supervisor_close`; unexported candidates are never silently discarded.
+- Signal failed relay streams explicitly and bound response backpressure.
+- Establish aggressive OpenRouter delegation with native Codex subagents disabled while Worker Bridge is active.
+
+Verification: 63 discovered unit tests (one conditional filesystem skip), seven privacy and skill tests, native MCP and crash recovery, isolated Docker and MCP lifecycle, portable installation, and two final paid Vertex smoke tests. Larger workload comparisons remain in the experimentation backlog.
 
 ## 1.0.5
 

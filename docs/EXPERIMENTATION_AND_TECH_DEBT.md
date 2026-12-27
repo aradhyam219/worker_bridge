@@ -64,7 +64,13 @@ handling and token diagnostics have been implemented. Codex parent/child telemet
 overlap remains unverified. Broader real-project comparisons, compaction
 experiments, additional isolated environment types, Git-sensitive isolated
 verifiers and support for currently rejected repository layouts remain open.
-General-purpose agent runtime abstraction remains deferred.
+
+### Low-priority technical debt
+
+- **Runtime modularization.** Keep OpenCode as the established runtime. Revisit a
+  modular executor interface when a credible alternative demonstrates meaningful
+  gains in speed, cost, reliability or worker capabilities. Mold the interface
+  around verified requirements and preserve existing delegation behavior.
 
 ### Checkpoint before release
 

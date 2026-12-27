@@ -21,7 +21,7 @@ If the Python launcher is installed, `py -3.11 --version` is also suitable. Inst
 Use the GitHub repository or release location supplied by the user. For this repository, pin the desired published release tag. For example:
 
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.6
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.1.0
 codex plugin add worker-bridge@worker-bridge
 ```
 

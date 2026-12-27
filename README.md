@@ -76,7 +76,7 @@ Privacy is set explicitly with `worker_privacy(policy)`. `standard` uses `data_c
 ### 1. Install
 
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.0.6
+codex plugin marketplace add aradhyam219/worker_bridge --ref v1.1.0
 codex plugin add worker-bridge@worker-bridge
 ```
 
