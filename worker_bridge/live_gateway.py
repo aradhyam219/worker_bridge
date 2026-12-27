@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 
 from worker_bridge import state_store
+from worker_bridge.broker_payload import PayloadRejected, validate_chat_payload
 from worker_bridge.provider import MODEL
 from worker_bridge.privacy import (assert_route_privacy, normalize_policy,
                                    provider_policy, route_retention)
@@ -283,6 +284,12 @@ class LiveGateway:
                     return
                 if body.get('model') != model:
                     self.reply(403, {'error': {'message': 'Unexpected model for pilot'}})
+                    return
+                try:
+                    validate_chat_payload(body)
+                except PayloadRejected as error:
+                    self.reply(400, {'error': {'code': error.code, 'field': error.field,
+                                               'message': str(error)}})
                     return
                 if body.get('service_tier') not in (None, 'default'):
                     self.reply(403, {'error': {'message': 'Pilot requires standard online requests'}})
