@@ -13,8 +13,9 @@ from unittest import mock
 
 from worker_bridge import cli as cli_module
 from worker_bridge import host, integration, project as project_module, server
-from worker_bridge.approvals import (PUBLIC_KEY_ENV, PINNED_KEY_FILENAME, canonical_message,
-                                     load_pinned_public_key, require_approval_when_protected, verify_approval)
+from worker_bridge.approvals import (PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV, PINNED_KEY_FILENAME,
+                                     canonical_message, load_pinned_public_key,
+                                     require_approval_when_protected, verify_approval)
 from worker_bridge.privacy import (assert_monotonic_policy, load_project_policy, normalize_policy,
                                    patch_policy, policy_relaxations, save_project_policy)
 
@@ -569,7 +570,10 @@ class PromoteApprovalTests(unittest.TestCase):
             self.assertEqual(result['commit'], self.head)
 
     def test_ordinary_local_promotion_unchanged(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
+        # Pop only the approval keys; clearing PATH breaks real Git on Windows.
+        with mock.patch.dict(os.environ) as env:
+            env.pop(PUBLIC_KEY_ENV, None)
+            env.pop(PUBLIC_KEY_FILE_ENV, None)
             result = integration.promote(self.file, dict(self.state), self.head, self.head)
             self.assertEqual(result['commit'], self.head)
 
