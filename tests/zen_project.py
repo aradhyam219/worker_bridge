@@ -1,12 +1,15 @@
 """Offline OpenCode → MCP broker → anonymous Zen wire contract."""
 import asyncio
+from io import BytesIO
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event, Lock
 import tomllib
 
-from tests.parallel_recovery import call, connection
+from tests.parallel_recovery import call, connection, rejected
 from worker_bridge.fixture import git
 from worker_bridge.fixture_script import tool_call
 from worker_bridge.provider import ScriptedProvider
@@ -57,24 +60,123 @@ server.main()
 """
 
 
+def zen_entry(temp, fake, *, verify=False):
+    """Registered fixture repo wired to the local fake Zen upstream."""
+    repo = Path(temp) / 'repo'
+    repo.mkdir()
+    (repo / 'app.py').write_text('VALUE = 1\n')
+    if verify:
+        (repo / 'verify.py').write_text('from app import VALUE\nassert VALUE == 2\n')
+    git(repo, 'init', '-q')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Fixture')
+    entry = tomllib.loads(register(repo).read_text())['mcp_servers'][NAME]
+    subprocess.run([sys.executable, '-m', 'worker_bridge.cli', 'policy', 'privacy', str(repo),
+                    '--zen-models', MODEL, '--accept-zen-retention', '--routes', 'opencode-zen'], check=True)
+    entry['args'][:2] = ['-c', f'catalog={CATALOG!r}\ntarget={fake.url!r}\n' + BOOTSTRAP]
+    return entry
+
+
+async def interrupted_replay():
+    """A truncated Zen SSE must not be replayed by OpenCode."""
+    with tempfile.TemporaryDirectory() as temp:
+        lock, task_records, truncated = Lock(), [], Event()
+
+        def task_count():
+            with lock:
+                return len(task_records)
+
+        with ScriptedProvider(lambda body: {'role': 'assistant', 'content': 'Done.'}) as fake:
+            original = fake.server.RequestHandlerClass
+
+            class Handler(original):
+                def do_POST(self):
+                    raw = self.rfile.read(int(self.headers['Content-Length']))
+                    body = json.loads(raw)
+                    first_task = False
+                    if body.get('tools'):
+                        with lock:
+                            # Failure messages must not leak prompt bodies.
+                            task_records.append({'model': body.get('model'),
+                                                 'provider_present': 'provider' in body})
+                            first_task = len(task_records) == 1
+                    if first_task:
+                        # Partial content, no generation ID, then EOF before [DONE]:
+                        # ambiguous whether upstream accepted/billed the task.
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.end_headers()
+                        chunk = {'model': body['model'], 'object': 'chat.completion.chunk',
+                                 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Working'},
+                                              'finish_reason': None}]}
+                        self.wfile.write(f'data: {json.dumps(chunk)}\n\n'.encode())
+                        self.wfile.flush()
+                        truncated.set()
+                        self.close_connection = True
+                        return
+                    # Tool-less background (and any later task) succeeds normally:
+                    # a replay reaching here would make the worker falsely succeed.
+                    stream = self.rfile
+                    try:
+                        self.rfile = BytesIO(raw)
+                        super().do_POST()
+                    finally:
+                        self.rfile = stream
+
+            fake.server.RequestHandlerClass = Handler
+            entry = zen_entry(temp, fake)
+            seq = iter(range(2, 100))
+
+            async def invoke(client, name, **kw):
+                error, result = await call(client, name, next(seq), **kw)
+                assert not error, result
+                return result
+
+            async def settled(client, worker):
+                async with asyncio.timeout(90):
+                    while True:
+                        row = await invoke(client, 'worker_wait', worker_id=worker, seconds=10)
+                        if row['status'] != 'running':
+                            return row
+
+            async with connection(entry) as client:
+                assert (await invoke(client, 'worker_models', model=MODEL))['endpoints'][0]['tag'] == 'opencode-zen'
+                await invoke(client, 'supervisor_start')
+                row = await invoke(client, 'worker_start_project',
+                                   assignment='Report VALUE from app.py in text only; do not edit or call tools.',
+                                   model=MODEL, route='opencode-zen', request_limit=6)
+                worker = row['worker_id']
+                assert await asyncio.to_thread(truncated.wait, 20), 'upstream never truncated the task stream'
+                row = await settled(client, worker)
+                assert task_count() == 1, task_records
+                assert row['status'] == 'needs_attention' and row.get('replay_blocked') is True, row
+                accounting = row['accounting']
+                assert accounting['requests_without_generation_id'] >= 1, accounting
+                assert accounting['unresolved_charges'] >= 1, accounting
+                assert accounting['reported_cost_usd'] == 0, accounting
+                assert all(r['model'] == 'big-pickle' and not r['provider_present'] for r in task_records), task_records
+
+            # MCP restart: the durable ID-less block must refuse a fresh prompt locally.
+            async with connection(entry) as client:
+                row = await invoke(client, 'worker_wait', worker_id=worker, seconds=0)
+                assert row['status'] == 'needs_attention' and row.get('replay_blocked') is True, row
+                assert row['accounting']['unresolved_charges'] >= 1, row['accounting']
+                error = await rejected(client, 'worker_message', next(seq), worker_id=worker,
+                                       instruction='Continue after the interruption.')
+                assert 'unresolved charges' in error, error
+                assert task_count() == 1, task_records
+                await invoke(client, 'worker_cancel', worker_id=worker)
+                await invoke(client, 'supervisor_close', retain_unpromoted=True)
+    print('Interrupted Zen stream blocked replay after exactly one upstream task.')
+
+
 async def main():
     with tempfile.TemporaryDirectory() as temp:
-        repo = Path(temp) / 'repo'
-        repo.mkdir()
-        (repo / 'app.py').write_text('VALUE = 1\n')
-        (repo / 'verify.py').write_text('from app import VALUE\nassert VALUE == 2\n')
-        git(repo, 'init', '-q')
-        git(repo, 'add', '.')
-        git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Fixture')
-        entry = tomllib.loads(register(repo).read_text())['mcp_servers'][NAME]
-        subprocess.run([sys.executable, '-m', 'worker_bridge.cli', 'policy', 'privacy', str(repo),
-                        '--zen-models', MODEL, '--accept-zen-retention', '--routes', 'opencode-zen'], check=True)
         steps = iter([tool_call('edit', path='app.py', oldString='VALUE = 1', newString='VALUE = 2'),
                       {'role': 'assistant', 'content': 'Done.'}])
         with ScriptedProvider(lambda body: next(steps) if body.get('tools') else
                               {'role': 'assistant', 'content': 'Fixture'}) as fake:
-            code = f'catalog={CATALOG!r}\ntarget={fake.url!r}\n' + BOOTSTRAP
-            entry['args'][:2] = ['-c', code]
+            entry = zen_entry(temp, fake, verify=True)
             async with connection(entry) as client:
                 seq = iter(range(2, 100))
 
@@ -106,6 +208,7 @@ async def main():
                 finally:
                     await invoke('worker_cancel', worker_id=worker)
                     await invoke('supervisor_close', retain_unpromoted=True)
+    await interrupted_replay()
     print('Anonymous Zen broker, tool continuation, verification and zero cost passed.')
 
 
