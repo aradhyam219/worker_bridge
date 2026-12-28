@@ -7,7 +7,6 @@ import asyncio
 from contextlib import nullcontext
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -57,6 +56,7 @@ def _stub_mcp_dependencies():
 _stub_mcp_dependencies()
 
 from worker_bridge import integration, isolation_floor, project as git_project, server  # noqa: E402
+from worker_bridge.fixture import git  # noqa: E402
 import worker_bridge.isolation as isolation  # noqa: E402
 
 
@@ -153,19 +153,13 @@ class FloorUnitTests(unittest.TestCase):
             isolation_floor.pinned_image({'integrated': 'nope', 'pending': None})
 
 
-def git(repo, *args, binary=False):
-    result = subprocess.run(['git', '-C', str(repo), *args], check=True,
-                            capture_output=True)
-    return result.stdout if binary else result.stdout.decode().strip()
-
-
 class IntegrationFloorTests(unittest.TestCase):
     def test_start_does_not_inherit_closed_session_and_stage_enforces_pin(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             repo = root / 'repo'
             repo.mkdir()
-            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            git(repo, 'init', '-q')
             (repo / 'app.py').write_text('VALUE = 1\n', encoding='utf-8')
             git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', 'app.py')
             git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'one')
@@ -191,7 +185,7 @@ class IntegrationFloorTests(unittest.TestCase):
                 worker_dir = root / 'worker-checkout'
                 git(repo, 'worktree', 'add', '-q', str(worker_dir), head)
                 (worker_dir / 'app.py').write_text('VALUE = 2\n', encoding='utf-8')
-                patch = git(worker_dir, 'diff', '--binary', binary=True)
+                patch = git(worker_dir, 'diff', '--binary', raw=True)
 
                 class FakeRun:
                     worker_id = 'f' * 32
@@ -219,7 +213,7 @@ class IntegrationFloorTests(unittest.TestCase):
             root = Path(temp)
             repo = root / 'repo'
             repo.mkdir()
-            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            git(repo, 'init', '-q')
             (repo / 'app.py').write_text('VALUE = 1\n', encoding='utf-8')
             git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', 'app.py')
             git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'one')

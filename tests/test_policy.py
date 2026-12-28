@@ -3,7 +3,6 @@ import contextlib
 import hashlib
 import json
 import os
-import subprocess
 import tempfile
 import time
 import unittest
@@ -16,6 +15,7 @@ from worker_bridge import host, integration, project as project_module, server
 from worker_bridge.approvals import (PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV, PINNED_KEY_FILENAME,
                                      canonical_message, load_pinned_public_key,
                                      require_approval_when_protected, verify_approval)
+from worker_bridge.fixture import git
 from worker_bridge.privacy import (assert_monotonic_policy, load_project_policy, normalize_policy,
                                    patch_policy, policy_relaxations, save_project_policy)
 
@@ -541,14 +541,12 @@ class PromoteApprovalTests(unittest.TestCase):
         self.repo.mkdir()
         for argv in (['init', '-q'], ['config', 'user.email', 't@example.invalid'],
                      ['config', 'user.name', 'T']):
-            subprocess.run(['git', *argv], cwd=self.repo, check=True, capture_output=True)
+            git(self.repo, *argv)
         (self.repo / 'a.txt').write_text('a\n', encoding='utf-8')
-        subprocess.run(['git', 'add', 'a.txt'], cwd=self.repo, check=True, capture_output=True)
-        subprocess.run(['git', 'commit', '-qm', 'init'], cwd=self.repo, check=True, capture_output=True)
-        self.head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=self.repo, check=True,
-                                   capture_output=True, text=True).stdout.strip()
-        branch = subprocess.run(['git', 'symbolic-ref', 'HEAD'], cwd=self.repo, check=True,
-                                capture_output=True, text=True).stdout.strip()
+        git(self.repo, 'add', 'a.txt')
+        git(self.repo, 'commit', '-qm', 'init')
+        self.head = git(self.repo, 'rev-parse', 'HEAD')
+        branch = git(self.repo, 'symbolic-ref', 'HEAD')
         self.state = {'owner': 'owner', 'checkout': str(self.repo), 'branch': branch,
                       'destination': str(self.repo), 'destination_branch': branch,
                       'base': self.head, 'head': self.head, 'pending': None,
