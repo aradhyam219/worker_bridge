@@ -35,8 +35,9 @@ jobs:
           package-manager-cache: false
       - name: Install source dependencies
         run: |
-          python -m pip install -r requirements-windows.txt -e .
+          python -m pip install -r requirements-windows.txt -e . pytest==9.2.0
           python -m pip check
+          python -c "import pytest"
           npm install --prefix .runtime --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
             "@opencode/cli-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64@2.4.5"
           python -m worker_bridge.cli doctor
