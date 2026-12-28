@@ -5,7 +5,6 @@ from importlib.metadata import version
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
@@ -50,6 +49,7 @@ def credential(action, *, allow_unresolved=False):
 
 def doctor():
     from worker_bridge.host import read_key
+    from worker_bridge.host_tools import find_trusted_executable
     from worker_bridge import server
     try:
         read_key()
@@ -61,7 +61,7 @@ def doctor():
     env.pop('OPENROUTER_API_KEY', None)
     executable = subprocess.run([str(EXE), '--version'], env=env, capture_output=True, text=True, timeout=15) if EXE.is_file() else None
     result = {'version': version('worker-bridge'), 'python': sys.executable, 'data': str(RUNTIME),
-              'git': shutil.which('git'), 'opencode': executable.stdout.strip() if executable and executable.returncode == 0 else None,
+              'git': find_trusted_executable('git'), 'opencode': executable.stdout.strip() if executable and executable.returncode == 0 else None,
               'credential_saved': saved, 'mcp': bool(server.app)}
     print(json.dumps(result, indent=2))
     return 0 if result['git'] and result['opencode'] and result['mcp'] else 1
