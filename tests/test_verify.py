@@ -591,6 +591,98 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
         finally:
             live.finish(remove_file=False)
 
+    def test_marker_lock_held_by_other_process_blocks_then_reclaims(self):
+        # The same-process test above cannot prove the lock is visible
+        # across processes, so hold the real marker in a child Python
+        # process: recovery must preserve it while busy and reclaim it
+        # only after the child releases the lock in an orderly finish.
+        import time
+        from contextlib import suppress
+        from textwrap import dedent
+
+        volume = self.volume_name()
+        marker_dir = self.root / self.isolation.VERIFY_MARKER_DIRNAME
+        marker_path = marker_dir / volume
+        marker_dir.mkdir()
+        unrelated = self.root / 'unrelated.txt'
+        unrelated.write_bytes(b'unrelated host file\n')
+        persistent = marker_dir / f'worker-bridge-{self.owner}-workspace'
+        persistent.write_bytes(b'persistent workspace marker\n')
+        fake, calls = self.make_fake(labels=lambda name: self.labels(name))
+        ready = self.root / 'ready'
+        script = dedent('''
+            import sys
+            from pathlib import Path
+            from worker_bridge.isolation import _VerifyMarker
+            registry, owner, volume, ready = sys.argv[1:5]
+            marker = _VerifyMarker.create(registry, owner, volume)
+            try:
+                Path(ready).write_text('ready', encoding='utf-8')
+                sys.stdin.readline()
+            finally:
+                marker.finish(remove_file=False)
+            ''')
+        # cwd puts this checkout first for `-c`, so the child imports
+        # the repo's worker_bridge rather than an installed copy.
+        repo = Path(__file__).resolve().parents[1]
+        child = subprocess.Popen(
+            [PY, '-B', '-c', script, str(self.root), self.owner, volume,
+             str(ready)],
+            cwd=str(repo), stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists():
+                if child.poll() is not None:
+                    raise AssertionError(
+                        f'child exited rc={child.returncode} before ready')
+                if time.monotonic() >= deadline:
+                    raise AssertionError('timed out waiting for child ready')
+                time.sleep(0.02)
+
+            # Busy: the other process still holds the marker lock, so
+            # recovery preserves the marker and makes no Docker call.
+            self.assertEqual(self.cleanup(fake), 0)
+            self.assertFalse(calls, calls)
+            self.assertTrue(marker_path.is_file())
+            self.assertEqual(unrelated.read_bytes(), b'unrelated host file\n')
+            self.assertEqual(persistent.read_bytes(),
+                             b'persistent workspace marker\n')
+
+            # Orderly release through stdin: the child finishes (keeping
+            # the marker file) and exits, making it reclaimable.
+            child.stdin.write(b'go\n')
+            child.stdin.flush()
+            self.assertEqual(child.wait(timeout=10), 0)
+            self.assertEqual(
+                marker_path.read_text(encoding='utf-8'),
+                f'owner={self.owner}\nvolume={volume}\n'
+                f'container={volume}-run\n')
+            self.assertEqual(self.cleanup(fake), 1)
+            self.assertIn(('volume', 'rm', volume), calls)
+            self.assertFalse(marker_path.exists())
+            self.assertEqual(unrelated.read_bytes(), b'unrelated host file\n')
+            self.assertEqual(persistent.read_bytes(),
+                             b'persistent workspace marker\n')
+        finally:
+            # Closing stdin gives EOF (an orderly release if the child is
+            # still waiting); then bounded wait/terminate/kill directly
+            # on the process so it can never be left behind.
+            with suppress(Exception):
+                if child.stdin is not None:
+                    child.stdin.close()
+            if child.poll() is None:
+                with suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=2)
+            if child.poll() is None:
+                child.terminate()
+                with suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=2)
+            if child.poll() is None:
+                child.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=2)
+
     def test_foreign_or_unlabelled_volume_never_removed(self):
         volume = self.volume_name()
         path = self.dead_marker(volume)
