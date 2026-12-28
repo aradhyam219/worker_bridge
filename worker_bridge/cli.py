@@ -2,6 +2,7 @@
 import argparse
 from getpass import getpass
 from importlib.metadata import version
+import itertools
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,11 @@ def credential(action, *, allow_unresolved=False):
     from worker_bridge.live_gateway import key_metadata
     if action in ('set', 'remove') and not allow_unresolved:
         from worker_bridge.live_gateway import read_usage
-        for ledger in RUNTIME.glob('projects/*/runs/*/usage.json'):
+        # The standalone live gateway bills the same credential and records
+        # at live/usage.json, outside any project's runs.
+        ledgers = itertools.chain(RUNTIME.glob('projects/*/runs/*/usage.json'),
+                                  (RUNTIME / 'live' / 'usage.json',))
+        for ledger in ledgers:
             if any(row['usage'].get('cost') is None for row in read_usage(ledger).values()):
                 raise ValueError('Unreconciled generation charges exist. Reconcile them first, or explicitly use --allow-unresolved after reviewing the outstanding charges.')
     if action in ('set', 'migrate'):
