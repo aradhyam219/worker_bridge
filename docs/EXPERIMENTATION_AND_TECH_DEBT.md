@@ -115,8 +115,48 @@ forward-slash relative target raised WinError 123 at `samefile`. Use the
 native outside path for the filesystem link as in the earlier passing
 Windows fixture. Keep the relative Git blob and verify both identities.
 
-- [ ] Confirm the privileged symlink case and subsequent Windows steps on
-  the next hosted run. Recheck Ubuntu against the same SHA.
+[Run 6](https://github.com/aradhyam219/worker_bridge/actions/runs/52306528830)
+at `696a565` passed both platforms. Windows passed 511 tests with 19
+platform skips, including a pass for the privileged symlink case. Ubuntu
+passed 529 with the NTFS case skipped. Both ran installed and native
+checks. Ubuntu also ran Docker and the offline dependency image.
+
+### Windows follow-up (2026-12-29)
+
+On Windows 10.0.26300 with Python 3.11.9 and OpenCode 2.4.5, installed
+`696a565` into a clean home and upgraded a second test home from tag
+`v1.1.0`. Both passed launcher doctor, registration replacement,
+`python -m tests.portable_install` and launcher smoke. The upgrade kept
+the previous version and data path. The saved registration and supervisor
+record were byte-identical before refreshing registration. The upgraded
+launcher detected the Windows credential. Its preflight returned 0 for a
+clean commit, 1 for a committed test key, 0 for the earlier snapshot and
+2 for an invalid revision. The finding contained only path, line and kind.
+
+Docker Desktop started from stopped with Linux x86-64 engine 29.8.0.
+The first build fell back to the legacy builder and rejected a secret
+mount. With only ProgramFiles restored for Windows builds, Buildx was
+discoverable and `build-isolation`, `tests.isolated_backend` and
+`tests.isolated_project` passed. The example wheel passed hash verification
+and its offline image ran two tests without networking as UID 65532.
+
+Additional manual probes use disposable repositories and no paid requests.
+Run them from a configured source environment with OpenCode 2.4.5.
+
+- `python -m tests.replay_interruption` exercises real OpenCode with
+  loopback responses. Count background requests separately from task
+  prompts. Check interruption before the generation ID and during streaming,
+  replay blocking across MCP restart and explicit continuation after
+  scripted reconciliation.
+- `python -m tests.docker_recovery` needs a local Docker engine and the
+  prepared image. Stop the probe's verifier process during a running check,
+  verify recovery of the abandoned marker and volume and check that the
+  original candidate and unrelated resources survive. This leaves the
+  Docker daemon running.
+
+- [ ] Repeat both platforms' CI on the combined candidate. Verify Desktop
+  discovery separately from subprocess MCP discovery. Check upgrade with
+  populated project policies, sessions and billing ledgers.
 
 ### Anonymous Zen validation
 
@@ -138,11 +178,11 @@ of paid routes, unrecognized aliases and unsupported protocols.
 
 #### Outstanding implementation
 
-- [ ] Resolve Git and Docker to trusted absolute paths. Exclude the project tree, current directory and relative PATH entries.
+- [x] Resolve Git and Docker to trusted absolute paths. Exclude the project tree, current directory and relative PATH entries. Windows checks at 1c1bf16 used python -m unittest tests.test_host_tools, including real junctions and nested project paths.
 
 #### Pending validation for phases 1–3
 
-- [ ] Complete a clean install and run the installed smoke test.
+- [x] Complete a clean install and run the installed smoke test. See Windows follow-up above.
 - [ ] Refresh existing MCP registrations and confirm the server starts in the trusted installation directory.
 - [ ] With an editable install pointing elsewhere, confirm both worker and supervisor test the candidate checkout. Reject empty and all-skipped suites.
 - [ ] Confirm partial policy updates preserve omitted fields. In protected mode, reject unsigned relaxations and approvals for a different change.
