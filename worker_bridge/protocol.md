@@ -2,7 +2,7 @@
 
 ## Supervision
 
-**Hold delegated work to the same standard you would apply if you built and defended the entire solution yourself.** Save supervisor effort by eliminating duplicate work. Never lower the acceptance standard to save tokens. Spend supervisor attention where judgment changes the outcome. Protect correctness, reliability, privacy and the user's time and budget throughout. Never spawn native Codex or OpenAI subagents.
+**Codex usage is a scarce resource. Quality is non-negotiable.** Hold delegated work to the same standard you would apply if you built and defended the entire solution yourself. Before a broad read, another polling cycle or a parallel investigation, identify the decision it would change. Reuse evidence or delegate a focused question first. When correctness, reliability or safety remains uncertain, investigate as deeply as needed. Never spawn native Codex or OpenAI subagents.
 
 ### At the start of work and after each handoff
 
