@@ -1,173 +1,65 @@
 # Experimentation and technical debt
 
-Living engineering backlog for Worker Bridge. Update this document when an experiment
-produces evidence or a technical limitation is resolved. Record shipped changes in
-the [changelog](../CHANGELOG.md). The [operating protocol](../worker_bridge/protocol.md)
-remains the authority for current behavior.
+**High priority: run the [paired benchmark pilot](PAIRED_BENCHMARK.md).** The pilot
+has not run. The historical trials measured worker costs. They cannot establish
+how much Codex usage delegation saves.
 
-## Optimization baseline (v1.0.5)
+See [open work](#open-work), [platform checks](#cross-platform-validation-debt),
+[experiments](#further-experiments) and [evidence](#implementation-evidence).
+The [operating protocol](../worker_bridge/protocol.md) defines current behavior.
+Record shipped changes in the [changelog](../CHANGELOG.md).
 
-The supervised SQLite inventory benchmark used Muse Ember 1.1 at High reasoning
-on Meta and Google Vertex. Each worker implemented reservations, idempotency and
-lifecycle transitions, then expiration in the same saved session. A second round
-added explicit context reuse, targeted reads and permitted-command guidance.
-All four final candidates passed 17 regression tests and 20 additional concurrent
-lifecycle checks per candidate.
+## Open work
 
-| Metric | Meta baseline | Meta revised | Vertex baseline | Vertex revised |
-| --- | ---: | ---: | ---: | ---: |
-| Input tokens | 486,332 | 328,353 | 573,240 | 353,750 |
-| Uncached input tokens | 29,172 | 20,521 | 36,720 | 25,450 |
-| Cache hit rate | 94.00% | 93.75% | 93.59% | 92.81% |
-| Output tokens | 11,472 | 9,940 | 11,112 | 9,328 |
-| Worker execution time | 79.31s | 63.19s | 55.14s | 45.84s |
-| OpenRouter cost | $0.006972 | $0.005531 | $0.007533 | $0.005703 |
+### Paired benchmark and telemetry
 
-The guidance reduced observed cost by 20.7% on Meta and 24.3% on Vertex.
-All 102 inference charges were reconciled, totaling $0.025738. This is a small
-sample, with stochastic model behavior and potentially warm provider caches during
-the second round. The results support the protocol change shipped in v1.0.5.
-Absolute token use and cost through acceptance are the optimization targets.
-
-## Further experiments
-
-| Experiment | Question to answer | Evidence required |
-| --- | --- | --- |
-| Stable prompt prefixes | Can consistent ordering of system instructions, skills and tool definitions improve cache reuse? | Compare prefix stability, uncached tokens, costs and acceptance against the existing prompt assembly. |
-| Cache diagnostics | Can we explain misses from prompt growth, changed prefixes, new sessions or provider behavior? | Per-request input, cached and uncached tokens, output, cost, route and safe prefix fingerprints or lengths without recording additional raw prompts. Identify missing telemetry. |
-| Saved worker reuse | When does continuing a session beat starting a fresh worker with a concise handoff? | Compare related assignments, corrections, elapsed time, costs, retained context and acceptance quality. Preserve scope and settings boundaries. |
-| Context compaction | At what point does summarizing old context pay for its own cost and cache invalidation? | Compare long sessions with equivalent tasks and checks. Measure summary overhead, context loss, rework, cost and time through acceptance. |
-| Representative coding workload | Do the observed gains transfer to larger projects? | Multi-file implementation, unfamiliar bug investigation, API compatibility and multi-stage tasks with corrections. Use frozen acceptance criteria and independently review candidates. |
-| Provider evaluation | Do route advantages persist across workload sizes and time? | Repeat controlled comparisons with the same model, effort and base revision. Separate provider throughput from complete worker execution and account for cold and warm caches. |
-
-Retain stable provider routing for related work where appropriate. Avoid extra
-inference solely to keep caches warm. Use the results to guide dynamic worker
-counts, reasoning levels and session reuse. No new fixed concurrency or spending
-caps are proposed.
-
-## Technical debt and issues for discussion
-
-### Implementation evidence
-
-The new execution path passed synthetic real-OpenCode checks for isolation, relay,
-candidate export, independent verification and cancellation, plus the normal MCP
-start, correction, acceptance, integration, commit and release path. A small paid
-Muse Ember 1.1 High / Vertex trial used identical log-filter fixtures. Native
-execution took 14.67 seconds through worker and independent verification, costing
-$0.001687; isolated execution took 13.76 seconds and $0.001184. Both passed. This is
-one pair of runs in an already running Docker engine; model variability dominates
-the observed difference. Repeated cold/warm startup, resource usage and larger
-repository benchmarks remain pending.
-
-Compact waits, review leases, scoped skill files, privacy routing, known artifact
-handling and token diagnostics have been implemented. Codex parent/child telemetry
-overlap remains unverified. Broader real-project comparisons, compaction
-experiments, additional isolated environment types, Git-sensitive isolated
-verifiers and support for currently rejected repository layouts remain open.
-
-### Low-priority technical debt
-
-- **Runtime modularization.** Keep OpenCode as the established runtime. Revisit a
-  modular executor interface when a credible alternative demonstrates meaningful
-  gains in speed, cost, reliability or worker capabilities. Mold the interface
-  around verified requirements and preserve existing delegation behavior.
-
-### Checkpoint before release
-
-The independent Ember review identified five issues to address before promoting
-the new isolated backend beyond experimentation. All five are now marked
-**implemented and verified in the release candidate**:
-
-1. A rejected guest export can prevent releasing its environment or closing
-   supervisor ownership. Provide explicit discard/recovery with evidence.
-   _Implemented:_ explicit
-   `discard_unexported` + `discard_reason` on `worker_release_environment` for
-   failed/cancelled workers and an explicit `supervisor_close` discard option;
-   unexported candidates are never silently discarded.
-2. A transient export failure can lose the completed prompt's reviewable status.
-   Preserve the completion outcome and require a successful export before acceptance.
-   _Implemented:_ the prompt outcome is
-   preserved while `export_pending`, acceptance is blocked until export
-   succeeds, and export can be retried.
-3. Introduce task-sized container CPU, memory and temporary filesystem bounds.
-   _Implemented:_ normalized
-   `isolated_resources` (`cpu` 0.05–16, default 2; `memory_mb` 128–16384,
-   default 2048; `tmpfs_mb` 16–4096, default 512) on `worker_execution` and
-   `worker_start_project`. These are sandbox bounds, not a worker-count,
-   concurrency or spend cap.
-4. Bound directory count, depth and path length; move heavy archive and mirror
-   operations off the supervision event loop.
-   _Implemented:_ archive depth/path/count
-   are bounded and archive/mirror work runs asynchronously.
-5. Pass the effective broker request-byte allowance to the isolated relay and
-   bound concurrent relay work.
-   _Implemented:_ relay request bytes and
-   concurrency are bounded.
-
-The final release candidate passed 63 discovered unit tests (one conditional
-filesystem skip), seven privacy and skill tests, native MCP project and recovery
-checks, Docker backend and isolated MCP lifecycle checks, and a disposable
-installation/registration. A second paid Ember 1.1 High / Vertex fixture pair
-passed independent verification: native 18.22 seconds (These were review findings, not all reproduced failures. The existing synthetic
-native and isolated suites and small live route comparison recorded above are
-prior evidence only. Keep the installed v1.0.5 release active until the final
-combined verification of the hardening changes passes; broader benchmark and
-containment limitations below remain outstanding..001848), isolated
-15.77 seconds (These were review findings, not all reproduced failures. The existing synthetic
-native and isolated suites and small live route comparison recorded above are
-prior evidence only. Keep the installed v1.0.5 release active until the final
-combined verification of the hardening changes passes; broader benchmark and
-containment limitations below remain outstanding..001351). Both workers were accepted and closed. These are small,
-warm-engine smoke tests; broader cost, resource and containment comparisons below
-remain outstanding.
-
-The following items came up in the external review of v1.0.5. The following table preserves the v1.0.5 review baseline. The implementation
-evidence above records progress; remaining limitations stay in the backlog.
-
-| Area | Current limitation | Candidate direction |
-| --- | --- | --- |
-| Execution containment | Workers and independent checks execute under the Windows user's authority. Git worktrees and command allowlists cannot contain arbitrary code executed by a permitted test. Worktrees also share Git refs. | Evaluate isolated clones and OS-level containment (restricted identity, containers or VM), with the broker, credentials and authoritative Git repository outside the worker boundary. |
-| Supervision lease | Active workers or verifiers may time out after 60 seconds without a lease renewal, including during extended review of other workers. | Assess group-wide activity renewal and reliable supervisor lifecycle detection while preserving cancellation and bounded orphan recovery. |
-| Generated artifacts | Ignored files such as Python bytecode can block candidate acceptance. | Evaluate explicit handling for known disposable artifacts while preserving scope checks, candidate integrity and review of unexpected changes. |
-| Provider retention | The broker pins provider routes but does not set explicit data collection or ZDR restrictions. Account policies may apply independently. | Investigate per-project privacy policies, endpoint capability checks and fail-closed routing. Verify current eligibility and implications for cost, caching and availability. |
-
-Containment should be evaluated against actual attempts to access host credentials
-and unrelated files, mutate authoritative refs, bypass the broker, access the
-network, and survive cancellation, using synthetic secrets and disposable repositories.
-Include independent verification in the containment design. Compare startup time,
-memory, disk usage, test execution and time to acceptance with native execution.
-The findings and design choices require a separate discussion before implementation.
-
-## Post-port follow-up priorities
-
-Source material sits in `docs/POST_PORT_REVIEW.md` under proposed order items 4 to 6 and the savings method and the closing modularization note from item 6. Phases 4, 5 and 6 carry **HIGH priority**. Phase 7 carries **LOW priority**. Earlier backlog entries on this page remain unchanged.
-
-| Phase | Priority | Work |
-| --- | --- | --- |
-| 4. Make isolation practical | HIGH | Implemented in this branch as separate post-port follow-up. Work includes a reproducible dependency-image example with a hash-pinned wheel, the nonroot guest contract, and disabled runtime networking. See [ISOLATION](ISOLATION.md). A launcher preflight scans tracked blobs only. Findings report locations only. Exit 0 means clean, exit 1 means findings, and exit 2 means incomplete coverage or failure. Broker payloads restrict top-level fields by allowlist. Nested content must be supported text, and only function tools are forwarded. Native execution remains trusted on both systems. A same-user process may reach host credentials despite a filtered environment. Provider fetching of an external URL remains plausible. It was not demonstrated. Submitted text necessarily reaches the model. |
-| 5. Keep parallel work responsive | HIGH | Implemented in this branch as separate post-port follow-up. Blocking dispatch work runs off the supervision event loop. Dispatch mutations stay serialized through an async gate. Cancellation is remembered until started thread work finishes. Failed launch cleanup takes the same drained path. Policy and revision revalidation remain in sequence. Real disconnect responsiveness and watchdog cleanup evidence remains outstanding under Windows validation debt below. |
-| 6. Control overhead, retention, chores, and benchmarking | HIGH | Implemented in this branch as separate post-port follow-up, except the benchmark run. Routine waits default to compact progress with per-wait cost deltas. Detail stays available on demand. Tool caches live outside the candidate, on per-container tmpfs for isolated guests. Cleanup is preview-first for closed, clean, bridge-owned checkouts. Unpromoted commits block eligibility, and accounting records are retained. The paired benchmark was NOT run. See [PAIRED_BENCHMARK](PAIRED_BENCHMARK.md). Running it remains high-priority outstanding work. The plan uses solo Codex and Worker Bridge on matched tasks with fresh sessions, identical revisions, and independent acceptance. Count supervisor tokens, worker tokens, corrections, failures, and elapsed time through acceptance. Report external spend separately. Keep missing counters explicit. Report quality beside cost. Start with a single paired pilot. |
-| 7. Modularization and docs | LOW | Progress helpers now live in `worker_bridge/reporting.py`. Token accounting and prompt diagnostics live in `worker_bridge/telemetry.py`. Broker validation, async dispatch helpers, cleanup, and preflight live in dedicated modules. Future modularization is LOW priority. It has no rush while the runtime contract keeps moving. Update docs with each future extraction. |
+- [ ] Run one matched pair with solo Codex and Worker Bridge. Use fresh sessions, identical starting revisions and independent acceptance checks. Include retries, corrections and integration review in elapsed time and cost.
+- [ ] Price supervisor tokens at the same model's [API rates](PAIRED_BENCHMARK.md#api-equivalent-pricing). Report worker spend separately and include it in the delegated total. Compare defects, acceptance quality and savings together.
+- [ ] Determine whether parent and child Codex telemetry overlaps before aggregating it. Flag missing counters and uncertain attribution.
+- [ ] Compare native and isolated execution on larger repositories. Repeat with cold and warm Docker engines. Record startup time, memory, disk use, check duration and time through acceptance.
 
 ### Operational reliability follow-up
 
 - [ ] Reproduce unexpected OpenCode model selection under concurrent startup and resume. The guarded retry limits the impact. The original cause remains unconfirmed.
-- [ ] Benchmark opt-in startup admission on slow Docker storage. Verify that cleanup after a crash can prove ownership and preserve unexported work before removing abandoned resources.
-- [ ] Test interrupted provider and verifier sessions. Reuse the exact candidate for verification and require settled accounting before considering any further inference. Leave ambiguous charges and overlapping intent to the supervisor.
-- [ ] Measure supervisor API-equivalent cost through acceptance in the paired pilot, including retries, correction and integration review. Check for missed defects alongside savings.
+- [ ] Benchmark opt-in startup admission on slow Docker storage. Compare default concurrency with automatic and explicit startup limits.
+- [ ] After a real crash, verify ownership checks and cleanup of abandoned verifier volumes. Confirm active volumes, unexported changes, worker profiles and unrelated resources survive.
+- [ ] Test interrupted provider and verifier sessions. Reuse the exact candidate for verification. Confirm ambiguous requests are never replayed and unresolved charges remain visible.
+- [ ] Test supervision lease expiry during long reviews and real disconnects. Evaluate group renewal and supervisor lifecycle detection while preserving cancellation and bounded orphan recovery.
+
+### Isolation and security
+
+- [ ] Evaluate containment for workers and independent checks in disposable repositories with synthetic secrets. Check access to host credentials, unrelated files, authoritative Git refs, the broker and the network. Confirm processes stop on cancellation.
+- [ ] Investigate whether providers fetch external URLs embedded in submitted text. This remains unconfirmed. The model receives submitted text, and native processes retain the host user's authority.
+- [ ] Assess additional isolated environments, Git-sensitive verifiers and currently rejected repository layouts. Discuss the evidence and proposed design before expanding support.
+
+### Low-priority technical debt
+
+Keep OpenCode as the runtime. Revisit a modular executor interface when a
+credible alternative demonstrates a meaningful improvement in speed, cost,
+reliability or capability. Preserve existing delegation behavior and update
+documentation alongside each extraction.
 
 ## Cross-platform validation debt
 
+Track each target independently. Add an unchecked item when a change leaves a
+platform or runtime unverified. Before checking it off, record the OS build,
+runtime version, commit, command and result for that target.
+
 ### Anonymous Zen validation
 
-- [ ] **Linux and Windows.** On a network permitting OpenCode Zen, run a disposable non-sensitive project through an explicitly approved anonymous model. Verify tool continuation, zero cost, cancellation, interrupted streams and a rejected paid route. Check native execution and Docker isolation. The offline CI test uses real OpenCode with a local upstream fixture.
-- [ ] Check provider access restrictions and the model ID returned in real replies. Keep rejection of unrecognized aliases and unsupported protocols. Verify consent revocation and model blocks from an installed Windows launcher.
+The offline CI test uses real OpenCode with a local upstream fixture. Live
+validation requires a network that permits Zen and a disposable, non-sensitive
+project with explicit consent for the selected model.
 
-Whenever a change leaves a platform or runtime unverified, add an item under that target. Track each target independently. Check off an item only after recording the evidence for that target.
+For each target below, check service access, the returned model ID, tool
+continuation, zero cost, cancellation and interrupted streams. Confirm rejection
+of paid routes, unrecognized aliases and unsupported protocols.
 
-Use this format for new entries.
-
-- [ ] **Platform / runtime** — Describe the gap and expected outcome. Record the OS build, runtime version, commit, command and result when tested.
+- [ ] Linux native
+- [ ] Linux Docker
+- [ ] Windows native
+- [ ] Windows Docker Desktop
+- [ ] Verify consent revocation and individual model blocks from an installed Windows launcher.
 
 ### Windows
 
@@ -201,10 +93,25 @@ Use this format for new entries.
 #### Operational reliability
 
 - [ ] **Windows / recovery automation.** Exercise process exit before and after prompt dispatch, startup queue cancellation, verifier marker file locks across processes, toolkit reconnects and clean-stage revalidation on an advanced revision.
-
 - [ ] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
 - [ ] **Windows / Docker Desktop.** Exercise cold start, guest exit before readiness, cancellation and delayed volume release. Confirm preserved work survives and unrelated containers stay untouched.
 - [ ] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed.
+
+## Further experiments
+
+| Experiment | Question to answer | Evidence required |
+| --- | --- | --- |
+| Stable prompt prefixes | Can consistent ordering of system instructions, skills and tool definitions improve cache reuse? | Compare prefix stability, uncached tokens, costs and acceptance against the existing prompt assembly. |
+| Cache diagnostics | Can we explain misses from prompt growth, changed prefixes, new sessions or provider behavior? | Per-request input, cached and uncached tokens, output, cost, route and safe prefix fingerprints or lengths without recording additional raw prompts. Identify missing telemetry. |
+| Saved worker reuse | When does continuing a session beat starting a fresh worker with a concise handoff? | Compare related assignments, corrections, elapsed time, costs, retained context and acceptance quality. Preserve scope and settings boundaries. |
+| Context compaction | At what point does summarizing old context pay for its own cost and cache invalidation? | Compare long sessions with equivalent tasks and checks. Measure summary overhead, context loss, rework, cost and time through acceptance. |
+| Representative coding workload | Do the observed gains transfer to larger projects? | Multi-file implementation, unfamiliar bug investigation, API compatibility and multi-stage tasks with corrections. Use frozen acceptance criteria and independently review candidates. |
+| Provider evaluation | Do route advantages persist across workload sizes and time? | Repeat controlled comparisons with the same model, effort and base revision. Separate provider throughput from complete worker execution and account for cold and warm caches. |
+
+Retain stable provider routing for related work where appropriate. Avoid extra
+inference solely to keep caches warm. Use the results to guide dynamic worker
+counts, reasoning levels and session reuse. No new fixed concurrency or spending
+caps are proposed.
 
 ## Experiment reporting
 
@@ -219,3 +126,87 @@ Use this format for new entries.
 - Promote an optimization to the protocol or engine only after evidence supports
   its benefit and any correctness tradeoffs are understood. Document the change
   in the changelog for the applicable release.
+
+## Implementation evidence
+
+### Post-port follow-up priorities
+
+The [post-port review](POST_PORT_REVIEW.md) assigned high priority to phases
+4–6 and low priority to phase 7. The table separates implemented work from
+the remaining checks above.
+
+| Phase | Implemented on this branch | Remaining work |
+| --- | --- | --- |
+| 4. Practical isolation | [Hash-pinned dependency image](ISOLATION.md), nonroot guest, disabled runtime networking, tracked-file preflight and broker payload restrictions | Broader containment evaluation and Windows checks |
+| 5. Parallel responsiveness | Blocking dispatch work moved off the event loop. Mutations stay serialized, cancellation drains started work, and policy and revision checks remain in sequence. | Real disconnect and watchdog checks on Windows |
+| 6. Overhead and retention | Compact waits and cost deltas, external tool caches, isolated tmpfs caches and preview-first cleanup for closed, clean, bridge-owned checkouts. Unpromoted commits block cleanup and accounting survives. | Paired pilot and resource measurements |
+| 7. Modularization and docs | Reporting, telemetry, broker validation, asynchronous dispatch, cleanup and preflight have dedicated modules. | Further extraction as justified |
+
+The v1.0.5 review also raised concerns about generated artifacts, supervision
+leases and provider retention. Known disposable artifacts now have explicit
+handling. Review leases and compact waits are available. OpenRouter supports
+route restrictions and strict ZDR. Anonymous Zen requires separate consent
+and is excluded under strict ZDR.
+
+### Linux recovery and Zen checks
+
+At `1a9b62e`, 470 tests passed and one was skipped. A forced pre-prompt
+OpenCode exit recovered with a single prompt. The Docker backend check passed,
+and a clean integration on an advanced revision triggered verification.
+Recovery covers pre-send connection failures and transient verifier setup.
+The supervisor still reviews ambiguous work and charges.
+
+At `dd9af7d`, 516 tests passed and one was skipped. The installed smoke test,
+live OpenRouter check and offline Zen workflow passed. The cloud network
+blocked live Zen inference.
+
+### Historical isolation checks (v1.1.0)
+
+The five release-candidate findings were addressed and verified.
+
+1. Failed or cancelled workers can explicitly discard an unexported candidate with a recorded reason. Supervisor closure also has an explicit discard option.
+2. A failed export preserves the prompt outcome. Acceptance waits for a successful export.
+3. Container limits cover CPU (0.05–16, default 2), memory (128–16384 MiB, default 2048) and temporary storage (16–4096 MiB, default 512).
+4. Archive depth, path length and directory counts are bounded. Archive and mirror operations run asynchronously.
+5. The isolated relay enforces the request-byte allowance and bounds concurrent work.
+
+The [v1.1.0 release checks](../README.md#tested-through-real-delegation)
+recorded 62 passes and one conditional filesystem skip across 63 discovered
+tests, plus seven privacy and skill tests. Native MCP, recovery, Docker,
+isolated lifecycle and disposable installation checks passed.
+
+Both paid comparisons used Muse Ember 1.1 at High reasoning through Google
+Vertex, with matching fixtures and independent verification.
+
+| Trial | Native time | Native cost | Isolated time | Isolated cost |
+| --- | ---: | ---: | ---: | ---: |
+| Initial log-filter fixture | 14.67 s | $0.001687 | 13.76 s | $0.001184 |
+| Release candidate | 18.22 s | $0.001848 | 15.77 s | $0.001351 |
+
+Both release-candidate workers were accepted and closed. These small trials
+used an already running Docker engine. Model variability limits conclusions
+about isolation overhead.
+
+## Optimization baseline (v1.0.5)
+
+The supervised SQLite inventory benchmark used Muse Ember 1.1 at High reasoning
+on Meta and Google Vertex. Each worker implemented reservations, idempotency and
+lifecycle transitions, then expiration in the same saved session. A second round
+added explicit context reuse, targeted reads and permitted-command guidance.
+All four final candidates passed 17 regression tests and 20 additional concurrent
+lifecycle checks per candidate.
+
+| Metric | Meta baseline | Meta revised | Vertex baseline | Vertex revised |
+| --- | ---: | ---: | ---: | ---: |
+| Input tokens | 486,332 | 328,353 | 573,240 | 353,750 |
+| Uncached input tokens | 29,172 | 20,521 | 36,720 | 25,450 |
+| Cache hit rate | 94.00% | 93.75% | 93.59% | 92.81% |
+| Output tokens | 11,472 | 9,940 | 11,112 | 9,328 |
+| Worker execution time | 79.31s | 63.19s | 55.14s | 45.84s |
+| OpenRouter cost | $0.006972 | $0.005531 | $0.007533 | $0.005703 |
+
+The guidance reduced observed cost by 20.7% on Meta and 24.3% on Vertex.
+All 102 inference charges were reconciled, totaling $0.025738. This is a small
+sample, with stochastic model behavior and potentially warm provider caches during
+the second round. The results support the protocol change shipped in v1.0.5.
+Absolute token use and cost through acceptance are the optimization targets.
