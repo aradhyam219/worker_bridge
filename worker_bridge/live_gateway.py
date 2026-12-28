@@ -3,6 +3,7 @@ import argparse
 import email.utils
 import hashlib
 import hmac
+import http.client
 from datetime import datetime, timezone
 import json
 import math
@@ -134,6 +135,25 @@ def _zen_response(response, content_type, model):
         if not stream:
             break
     return generation, usage, payload
+
+
+def _openrouter_packet(packet, generation=None):
+    """Keep the first generation ID and any usage, including on error packets."""
+    if not isinstance(packet, dict):
+        raise ValueError('completion packet is not an object')
+    packet_id = packet.get('id')
+    if packet_id is not None:
+        if not isinstance(packet_id, str) or not packet_id.strip():
+            raise ValueError('completion packet has an invalid generation id')
+        if generation is not None and packet_id != generation:
+            raise ValueError('completion packet changed generation id')
+        generation = packet_id
+    usage = packet.get('usage')
+    ok = packet.get('error') is None
+    if usage is not None and not isinstance(usage, dict):
+        usage = None
+        ok = False
+    return generation, usage, packet.get('provider'), ok
 
 
 def _is_transient_connection_error(error):
@@ -556,6 +576,8 @@ class LiveGateway:
         # and do not increment the request counter.
         self.retry_after_until = 0.0
         self.retry_after_status = 429
+        # OpenRouter only: once set, no later paid completion is sent.
+        self.replay_blocked = False
         self.closed = False
         self.exhausted = False
         self.size_error = None
@@ -635,6 +657,7 @@ class LiveGateway:
                 except ValueError:
                     length = 0
                 limits = parent.limits
+                blocked_message = 'OpenRouter response interrupted; replay blocked'
                 if not 0 < length <= limits['request_bytes']:
                     parent.size_error = f'{REQUEST_TOO_LARGE} ({length} > {limits["request_bytes"]} bytes)'
                     self.reply(413, {'error': {'message': parent.size_error}})
@@ -671,6 +694,10 @@ class LiveGateway:
                 with parent.lock:
                     if parent.closed:
                         self.reply(503, {'error': {'message': 'The local broker is shutting down'}})
+                        return
+                    if not is_zen and parent.replay_blocked:
+                        parent.provider_error = blocked_message
+                        self.reply(400, {'error': {'message': blocked_message}})
                         return
                     cooldown_remaining = parent.retry_after_until - time.monotonic()
                     if cooldown_remaining > 0:
@@ -715,8 +742,17 @@ class LiveGateway:
                 diagnostics = prompt_diagnostics(body, diagnostic_key, previous)
                 def may_reconnect():
                     with parent.lock:
-                        return (not parent.closed
+                        return (not parent.closed and not parent.replay_blocked
                                 and parent.retry_after_until - time.monotonic() <= 0)
+
+                def failure(message, status=None, *, ambiguous=False):
+                    # Concurrent replies cannot clear an earlier interruption.
+                    with parent.lock:
+                        if not parent.replay_blocked:
+                            parent.replay_blocked = ambiguous and not is_zen
+                            parent.provider_error = blocked_message if parent.replay_blocked else message
+                            parent.provider_http_status = status
+                        return parent.provider_error
 
                 try:
                     if is_zen:
@@ -727,10 +763,12 @@ class LiveGateway:
                 except urllib.error.HTTPError as error:
                     # Real urllib raises HTTPError for every non-2xx, so
                     # this is the only path that sees 429/503 responses.
-                    parent.provider_http_status = error.code
-                    parent.provider_error = (
+                    message = (
                         f'OpenCode Zen rejected the worker request (HTTP {error.code})' if is_zen
                         else f'OpenRouter rejected the worker request (HTTP {error.code})')
+                    # Ambiguous proxy 5xx (except explicit 503) may have been
+                    # accepted/charged upstream; 4xx rejections are explicit.
+                    message = failure(message, error.code, ambiguous=500 <= error.code < 600 and error.code != 503)
                     headers = None
                     if error.code in (429, 503):
                         parts = _retry_after(error.headers)
@@ -741,19 +779,16 @@ class LiveGateway:
                                 parent.retry_after_until = time.monotonic() + delay
                                 parent.retry_after_status = error.code
                     error.close()
-                    self.reply(error.code, {'error': {'message': parent.provider_error}},
+                    self.reply(error.code, {'error': {'message': message}},
                                headers=headers)
                     return
-                except OSError:
-                    parent.provider_error = ('OpenCode Zen connection failed' if is_zen
-                                             else 'OpenRouter connection failed')
-                    self.reply(502, {'error': {'message': parent.provider_error}})
-                    return
-                except ValueError:
-                    if not is_zen:
-                        raise
-                    parent.provider_error = 'OpenCode Zen returned a malformed response'
-                    self.reply(502, {'error': {'message': parent.provider_error}})
+                except (OSError, http.client.HTTPException, ValueError) as error:
+                    if is_zen and isinstance(error, ValueError):
+                        message = 'OpenCode Zen returned a malformed response'
+                    else:
+                        message = 'OpenCode Zen connection failed' if is_zen else 'OpenRouter connection failed'
+                    message = failure(message, ambiguous=not _is_proven_pre_send_failure(error))
+                    self.reply(502, {'error': {'message': message}})
                     return
                 with response:
                     content_type = response.headers.get_content_type()
@@ -769,29 +804,56 @@ class LiveGateway:
                         self.send_header('Content-Type', content_type)
                         self.end_headers()
                         self.wfile.write(payload)
-                    else:
+                        return
+
+                    stream = content_type == 'text/event-stream'
+                    downstream_started = False
+                    generation = serving_provider = None
+
+                    def observe(packet):
+                        nonlocal generation, serving_provider
+                        previous = generation
+                        generation, usage, provider, ok = _openrouter_packet(packet, previous)
+                        serving_provider = provider or serving_provider
+                        if generation and (previous is None or usage):
+                            record(generation, usage, serving_provider, length, output_tokens, diagnostics)
+                        if not ok:
+                            raise ValueError('invalid completion')
+
+                    try:
+                        if not stream:
+                            packet = json.load(response)
+                            observe(packet)
+                            if not generation:
+                                raise ValueError('missing generation ID')
+                        downstream_started = True
                         self.send_response(response.status)
                         self.send_header('Content-Type', content_type)
                         self.end_headers()
-                        if content_type == 'text/event-stream':
-                            generation = None
-                            serving_provider = None
-                            for line in response:
-                                if line.startswith(b'data: {'):
-                                    packet = json.loads(line[6:])
-                                    response_id = packet.get('id') or generation
-                                    serving_provider = packet.get('provider') or serving_provider
-                                    usage = packet.get('usage')
-                                    if response_id != generation or usage:
-                                        record(response_id, usage, serving_provider, length, output_tokens, diagnostics)
-                                    generation = response_id
-                                self.wfile.write(line)
-                                self.wfile.flush()
-                        else:
-                            packet = json.load(response)
-                            record(packet.get('id'), packet.get('usage'), packet.get('provider'), length, output_tokens,
-                                   diagnostics)
+                        if not stream:
                             self.wfile.write(json.dumps(packet).encode())
+                            return
+
+                        # Fail before forwarding an error that could trigger a
+                        # client retry. Never wait for EOF after a complete event.
+                        for line in response:
+                            if line.startswith(b'data:'):
+                                payload = line[5:].strip()
+                                if payload == b'[DONE]':
+                                    if not generation:
+                                        raise ValueError('missing generation ID')
+                                    self.wfile.write(b'data: [DONE]\n\n')
+                                    self.wfile.flush()
+                                    return
+                                if payload:
+                                    observe(json.loads(payload))
+                            self.wfile.write(line)
+                            self.wfile.flush()
+                        raise ValueError('incomplete event stream')
+                    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+                        failure(blocked_message, ambiguous=True)
+                        if not downstream_started:
+                            self.reply(502, {'error': {'message': blocked_message}})
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f'http://127.0.0.1:{self.server.server_port}/v1'

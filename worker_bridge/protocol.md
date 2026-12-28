@@ -35,6 +35,7 @@ Set request allowances dynamically per task and extend them as corrections justi
 Use the compact `recovery` field to choose the next check. Inspect `crash_recovery` and `model_recovery` for startup retries. Confirm the evidence before acting.
 
 - **Infrastructure.** Allow bounded setup recovery to finish. For unavailable tools, fix the environment and rerun the affected check on the same candidate. If the revision changed, invalidate earlier evidence. Never relax timeouts, isolation or tests just to get a pass.
+- **Interrupted inference.** If `replay_blocked` is set, inspect the candidate and call `worker_costs`. Allow time for known generation IDs to reconcile. A request without an ID may remain unresolved indefinitely. Check provider records and report the uncertainty. Never start a replacement to bypass the block. Once charges settle, use `worker_message` only for a deliberate follow-up that accounts for completed work.
 - **Worker correction.** When a reproducible failure points to the implementation, send the saved worker the failing case and expected behavior. Review the delta. Switch to independent investigation if a correction repeats the failure or uncertainty remains.
 - **Supervisor decision.** Inspect conflicting changes, ambiguous failures, policy issues and budget limits yourself. After cancellation or disconnect, check ownership, export state, pending changes and charges. Recover exports before releasing resources. Never automatically replay a prompt, spend beyond the allowance or assume an interrupted provider request was free.
 

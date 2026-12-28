@@ -9,6 +9,7 @@
 
 ### Recovery automation
 
+- Block further OpenRouter requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the worker.
 - Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.
 - Retry transient Docker verifier setup failures before check execution. Reclaim abandoned verification volumes on subsequent checks in the same project when host locks, labels and Docker usage agree. Keep persistent workspaces and profiles.
 - Add opt-in startup scheduling and automatic verification for clean integrations on advanced revisions. Reviewed commits remain explicit.

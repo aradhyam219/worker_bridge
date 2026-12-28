@@ -85,6 +85,8 @@ WAIT_SECONDS = 120
 DEFAULT_WAIT_SECONDS = 20
 REVIEW_SECONDS = 600
 group_observations = {}
+REPLAY_BLOCKED_REASON = 'Inference interrupted. Check billing before resuming.'
+REPLAY_BLOCKED_ATTENTION = 'Review partial work and billing before resuming.'
 
 
 class SkillGuidance(BaseModel):
@@ -317,7 +319,19 @@ class Run:
                           reason=None if status == 'ready_for_review'
                           else (final or self.state.get('reason')))
         self.state.pop('agent_outcome', None)
+        self._apply_replay_blocked()
         return True
+
+    def _replay_blocked(self):
+        return self.project_run and (
+            getattr(self.gateway, 'replay_blocked', False) is True
+            or self.state.get('replay_blocked') is True)
+
+    def _apply_replay_blocked(self):
+        if self._replay_blocked() and self.state.get('status') != 'cancelled':
+            self.state['replay_blocked'] = True
+            self.state.update(status='needs_attention', reason=REPLAY_BLOCKED_REASON,
+                              attention=REPLAY_BLOCKED_ATTENTION)
 
     def save(self, durable=True):
         # Atomic validated write; durable=False is for hot intermediate progress.
@@ -370,6 +384,7 @@ class Run:
         finally:
             self.deadline = None
             self.worker = None
+            self._apply_replay_blocked()
             self.state['finished_at'] = time.time()
             self.state['attempts'][-1].update(finished_at=self.state['finished_at'], status=self.state['status'])
             self.save()
@@ -409,6 +424,8 @@ class Run:
                 self.state['request_size_error'] = gateway.size_error
                 self.state['provider_error'] = gateway.provider_error
                 self.state['provider_http_status'] = getattr(gateway, 'provider_http_status', None)
+                if getattr(gateway, 'replay_blocked', False) is True:
+                    self.state['replay_blocked'] = True
                 self.gateway = None
             if gateway.exhausted or gateway.size_error:
                 self.state.update(status='needs_attention', reason=gateway.size_error or BUDGET_EXHAUSTED,
@@ -442,8 +459,9 @@ class Run:
     def _settled_snapshot(self):
         """Only stable, fully priced request IDs can authorize a setup retry."""
         gateway = self.gateway
-        if gateway is None or any(self.state.get(field) for field in
-                                  ('request_exhausted', 'request_size_error', 'provider_error')):
+        if gateway is None or getattr(gateway, 'replay_blocked', False) is True or any(
+                self.state.get(field) for field in
+                ('request_exhausted', 'request_size_error', 'provider_error')):
             return None
         try:
             with gateway.lock:
@@ -836,6 +854,10 @@ class Run:
             raise ValueError('The unexported isolated changes were discarded; start a new worker')
         if self.state.get('environment_released'):
             raise ValueError('The isolated environment was released; start a new worker')
+        if (self.state.get('replay_blocked') is True
+                and worker_accounting(self, include_tokens=False)['unresolved_charges']):
+            raise ValueError('Replay blocked: unresolved charges remain; '
+                             'wait for billing to settle before resuming.')
         self._agent_status = None
         self._agent_final = None
         project.acquire(owner)
@@ -850,6 +872,7 @@ class Run:
             self.state.pop('provider_http_status', None)
             self.state.pop('model_mismatch', None)
             self.state.pop('crash_recovery', None)
+            self.state.pop('replay_blocked', None)
             self.state.update(status='running', summary='', verification=None, reason=None, attention=None,
                               progress=None, worker_test=None, request_exhausted=False,
                               request_size_error=None, provider_error=None)

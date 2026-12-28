@@ -22,7 +22,6 @@ Record shipped changes in the [changelog](../CHANGELOG.md).
 
 - [ ] Reproduce unexpected OpenCode model selection under concurrent startup and resume. The guarded retry limits the impact. The original cause remains unconfirmed.
 - [ ] Benchmark opt-in startup admission on slow Docker storage. Compare default concurrency with automatic and explicit startup limits.
-- [ ] **High priority. Prevent duplicate inference after an interrupted response.** The [Linux interruption checks](#linux-interruption-checks) reproduced a replay with a charge outstanding. Block ambiguous retries at the gateway, including retries initiated by OpenCode. Keep billing uncertainty visible across restart. Preserve safe pre-send retries and cancellation.
 - [ ] Extend crash coverage to simultaneous active verifiers, unexported worker changes and profiles. Confirm preservation after a full host restart. Linux supervisor and disposable Docker crashes are covered below.
 - [ ] Test supervision lease expiry during long reviews and real disconnects. Evaluate group renewal and supervisor lifecycle detection while preserving cancellation and bounded orphan recovery.
 
@@ -95,7 +94,7 @@ of paid routes, unrecognized aliases and unsupported protocols.
 - [ ] **Windows / recovery automation.** Exercise process exit before and after prompt dispatch, startup queue cancellation, verifier marker file locks across processes, toolkit reconnects and clean-stage revalidation on an advanced revision.
 - [ ] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
 - [ ] **Windows / Docker Desktop.** Exercise cold start, guest exit before readiness, cancellation and delayed volume release. Confirm preserved work survives and unrelated containers stay untouched.
-- [ ] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed.
+- [ ] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed. Repeat the [Linux interruption checks](#linux-interruption-checks) before and after a generation ID arrives. Verify the block survives restart and manual follow-up works after reconciliation.
 
 ## Further experiments
 
@@ -191,6 +190,20 @@ fault injections. The host Docker service stayed online.
   the first JSON body exactly, with an unrelated request in between.
   The worker reached `ready_for_review` with one unresolved charge.
   The one-request cap prevented a duplicate live charge in these tests.
+
+#### Replay fix verification
+
+With the guard enabled, both scripted interruptions produced one
+tool-enabled POST and a separate metadata request. Each worker stopped at
+`needs_attention`. Restarting the MCP server preserved the unresolved charge
+and blocked `worker_message`. After the scripted provider returned a cost
+for the known ID, an explicit follow-up succeeded. The case without an ID
+remained blocked. A separate test held a stream open after an error packet
+and confirmed the gateway refused a retry before the stream closed.
+
+A live Muse Ember 1.1 worker completed a five-request edit and test through
+Google Vertex. Independent verification passed and all five costs were
+recorded. Linux discovery ran 523 tests with one Windows-only skip.
 
 ### Historical isolation checks (v1.1.0)
 

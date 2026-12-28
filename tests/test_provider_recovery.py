@@ -1,3 +1,4 @@
+import copy
 import email.message
 import email.utils
 import io
@@ -25,11 +26,13 @@ class FakeResponse(io.BytesIO):
     """A successful (2xx) response only, mirroring real urllib semantics:
     non-2xx responses are raised as HTTPError, never returned."""
 
-    def __init__(self, payload):
-        super().__init__(json.dumps(payload).encode())
+    def __init__(self, payload, content_type='application/json'):
+        raw = payload if isinstance(payload, (bytes, bytearray)) \
+            else json.dumps(payload).encode()
+        super().__init__(bytes(raw))
         self.status = 200
         self.headers = email.message.Message()
-        self.headers['Content-Type'] = 'application/json'
+        self.headers['Content-Type'] = content_type
 
 
 def http_error(code, retry_after=None, message='upstream failed'):
@@ -289,6 +292,17 @@ def valid_body():
             'stream': False}
 
 
+def sse_chunk(generation, content, **extra):
+    packet = {'id': generation, 'provider': 'fixture-provider',
+              'choices': [{'index': 0, 'delta': {'content': content}}]}
+    packet.update(extra)
+    return b'data: ' + json.dumps(packet).encode() + b'\n\n'
+
+
+def stream_response(raw):
+    return FakeResponse(raw, 'text/event-stream')
+
+
 class BrokerPostTests(unittest.TestCase):
     def make_broker(self, directory, outcomes):
         opener = GatewayOpener(outcomes)
@@ -300,20 +314,42 @@ class BrokerPostTests(unittest.TestCase):
             broker = gateway.LiveGateway(evidence, MODEL, ROUTE, 'high')
         return broker, opener
 
-    def post(self, broker):
+    def _post(self, broker, stream=False):
+        """Use raw bytes so an interrupted event stream can be inspected."""
+        payload = valid_body()
+        payload['stream'] = stream
         request = urllib.request.Request(
-            broker.url + '/chat/completions', json.dumps(valid_body()).encode(),
+            broker.url + '/chat/completions', json.dumps(payload).encode(),
             {'Authorization': 'Bearer ' + broker.token,
              'Content-Type': 'application/json'})
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
-                return response.status, dict(response.headers), json.loads(response.read())
+                return response.status, dict(response.headers), response.read()
         except urllib.error.HTTPError as error:
-            raw = error.read().decode()
+            status = error.code
             headers = dict(error.headers) if error.headers else {}
-            code = error.code
+            raw = error.read()
             error.close()
-            return code, headers, json.loads(raw)
+            return status, headers, raw
+
+    def post(self, broker):
+        status, headers, raw = self._post(broker)
+        return status, headers, json.loads(raw)
+
+    def post_raw(self, broker, stream=False):
+        status, _, raw = self._post(broker, stream=stream)
+        return status, raw
+
+    def assert_replay_blocked(self, broker, opener):
+        snapshot = (broker.requests, len(opener.chat_calls),
+                    copy.deepcopy(broker.records))
+        for _ in range(2):
+            status, _, body = self.post(broker)
+            self.assertEqual(status, 400)
+            self.assertNotIn(SECRET, json.dumps(body))
+        self.assertTrue(broker.replay_blocked)
+        self.assertEqual(snapshot, (broker.requests, len(opener.chat_calls),
+                                     broker.records))
 
     def test_429_forwards_retry_after_cooldown_and_no_charge_on_refusal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -425,6 +461,85 @@ class BrokerPostTests(unittest.TestCase):
 
                 status, _, _ = self.post(broker)
                 self.assertEqual(status, 200)
+                self.assertEqual(broker.requests, 2)
+
+    def test_ambiguous_outcomes_block_any_replay(self):
+        # One admission, at most one ledger row, and no fabricated cost.
+        usage = {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5}
+        cases = [
+            # name, upstream outcome, stream, expected {generation: usage}
+            ('sse_empty', stream_response(b''), True, {}),
+            ('sse_partial_no_done',
+             stream_response(sse_chunk('gen-ambig-partial', 'Hel')),
+             True, {'gen-ambig-partial': {}}),
+            ('sse_usage_no_done',
+             stream_response(sse_chunk('gen-ambig-usage', 'Hel', usage=usage)),
+             True, {'gen-ambig-usage': usage}),
+            ('sse_invalid_json', stream_response(b'data: {broken\n\n'),
+             True, {}),
+            ('sse_error_packet_done',
+             stream_response(sse_chunk('gen-ambig-error', 'Hel',
+                                       error={'message': 'upstream failed'})
+                             + b'data: [DONE]\n\n'),
+             True, {'gen-ambig-error': {}}),
+            ('sse_changed_id_done',
+             stream_response(sse_chunk('gen-ambig-first', 'Hel')
+                             + sse_chunk('gen-ambig-second', 'lo')
+                             + b'data: [DONE]\n\n'),
+             True, {'gen-ambig-first': {}}),
+            ('json_truncated',
+             FakeResponse(b'{"id": "gen-ambig-trunc", "usage": {"prompt_tokens": 3,'),
+             False, {}),
+            ('json_invalid', FakeResponse(b'not json ' + SECRET.encode()),
+             False, {}),
+            ('http_502', http_error(502, message='bad gateway ' + SECRET),
+             False, {}),
+            ('http_504', http_error(504, message='gateway timeout ' + SECRET),
+             False, {}),
+            ('reset_before_headers',
+             urllib.error.URLError(ConnectionResetError('reset ' + SECRET)),
+             False, {}),
+            ('timeout_before_headers',
+             urllib.error.URLError(TimeoutError('timed out ' + SECRET)),
+             False, {}),
+        ]
+        for name, outcome, stream, expected in cases:
+            with self.subTest(name=name), \
+                    tempfile.TemporaryDirectory() as directory:
+                broker, opener = self.make_broker(directory,
+                                                  [outcome, chat_success()])
+                with broker:
+                    _, raw = self.post_raw(broker, stream=stream)
+                    self.assertNotIn(b'[DONE]', raw)
+                    self.assertNotIn(b'upstream failed', raw)
+                    self.assertNotIn(SECRET.encode(), raw)
+                    self.assertEqual(len(opener.chat_calls), 1)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(
+                        {gen: row['usage'] for gen, row in broker.records.items()},
+                        expected)
+                    self.assert_replay_blocked(broker, opener)
+
+    def test_complete_sse_done_allows_next_call(self):
+        raw = (sse_chunk('gen-sse-ok', 'Hel')
+               + sse_chunk('gen-sse-ok', 'lo', usage={
+                   'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5})
+               + b'data: [DONE]\n\n')
+        with tempfile.TemporaryDirectory() as directory:
+            broker, opener = self.make_broker(
+                directory, [stream_response(raw), chat_success()])
+            with broker:
+                status, body = self.post_raw(broker, stream=True)
+                self.assertEqual(status, 200)
+                self.assertIn(b'lo', body)
+                self.assertIn(b'[DONE]', body)
+                self.assertFalse(getattr(broker, 'replay_blocked', False))
+                self.assertEqual(
+                    broker.records['gen-sse-ok']['usage']['total_tokens'], 5)
+
+                status, _, _ = self.post(broker)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(opener.chat_calls), 2)
                 self.assertEqual(broker.requests, 2)
 
 
