@@ -38,14 +38,16 @@ class ToolCacheEnvTests(unittest.TestCase):
     def test_common_tool_paths_live_under_the_cache_root(self):
         root = self.base / 'cache'
         env = tool_cache_env(root, self.candidate)
+        resolved_root = root.resolve()
+        resolved_candidate = self.candidate.resolve()
         for name in ('PIP_CACHE_DIR', 'UV_CACHE_DIR', 'RUFF_CACHE_DIR', 'MYPY_CACHE_DIR',
                      'HATCH_CACHE_DIR', 'POETRY_CACHE_DIR', 'PYTHONPYCACHEPREFIX',
                      'XDG_CACHE_HOME', 'COVERAGE_FILE', 'TEMP', 'TMP', 'TMPDIR',
                      'WORKER_BRIDGE_CACHE_DIR'):
             self.assertIn(name, env)
-            value = Path(env[name])
-            self.assertTrue(value.is_relative_to(root.resolve()), (name, value))
-            self.assertFalse(value.is_relative_to(self.candidate.resolve()), (name, value))
+            value = Path(env[name]).resolve()
+            self.assertTrue(value.is_relative_to(resolved_root), (name, value))
+            self.assertFalse(value.is_relative_to(resolved_candidate), (name, value))
         self.assertEqual(env['WORKER_BRIDGE_CACHE_DIR'], str(root))
         self.assertEqual(env['XDG_CACHE_HOME'], str(root))
         self.assertEqual(env['PYTHONDONTWRITEBYTECODE'], '1')
@@ -64,6 +66,8 @@ class ToolCacheEnvTests(unittest.TestCase):
             tool_cache_env(self.candidate / 'cache', self.candidate)
         with self.assertRaisesRegex(ValueError, 'outside the candidate'):
             tool_cache_env(self.candidate, self.candidate)
+        with self.assertRaisesRegex(ValueError, 'outside the candidate'):
+            tool_cache_env(self.base / 'outside' / '..' / 'candidate' / 'cache', self.candidate)
         with self.assertRaisesRegex(ValueError, 'outside the candidate'):
             child_env(self.candidate / 'cache', self.candidate)
 
@@ -153,7 +157,7 @@ class NativeVerifierCacheTests(ProjectCase):
                 roots.append(Path(lines[0]))
         self.assertNotEqual(roots[0], roots[1])
         for root in roots:
-            self.assertFalse(root.is_relative_to(self.root.resolve()))
+            self.assertFalse(root.resolve().is_relative_to(self.root.resolve()))
             self.assertFalse(root.exists())
 
     async def test_unittest_verifier_leaves_no_bytecode_in_candidate(self):
@@ -171,7 +175,7 @@ class NativeVerifierCacheTests(ProjectCase):
                    'def test_cache_env_is_outside_candidate():\n'
                    '    root = Path(os.environ["WORKER_BRIDGE_CACHE_DIR"])\n'
                    '    assert root.is_absolute()\n'
-                   '    assert not root.is_relative_to(Path.cwd())\n')
+                   '    assert not root.resolve().is_relative_to(Path.cwd().resolve())\n')
         result = await verify_command(self.root, [PY, '-m', 'pytest', '-q', 'tests'], timeout=60)
         self.assertTrue(result['passed'], result)
         self.assertEqual(result['check']['counts']['passed'], 2)
@@ -218,7 +222,7 @@ class NativeWorkerCacheTests(ProjectCase):
                 env = FakeJob.captured['env']
                 root = Path(env['WORKER_BRIDGE_CACHE_DIR'])
                 self.assertTrue(root.is_dir())
-                self.assertFalse(root.is_relative_to(self.root.resolve()))
+                self.assertFalse(root.resolve().is_relative_to(self.root.resolve()))
                 self.assertEqual(env['XDG_CACHE_HOME'], str(root))
                 self.assertEqual(env['OPENCODE_DISABLE_FREE_MODELS'], '1')
                 self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')

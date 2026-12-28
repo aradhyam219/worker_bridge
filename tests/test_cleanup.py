@@ -186,9 +186,11 @@ class CleanupTest(unittest.TestCase):
         worker_id, checkout = self.worker()
         plan = self.plan()
         real_git = cleanup.git
+        supervisor_checkout = Path(self.supervisor['checkout'])
 
         def fake(cwd, *args, **kwargs):
-            if args == ('rev-parse', 'HEAD') and Path(cwd) == checkout:
+            if (args == ('rev-parse', 'HEAD') and Path(cwd).resolve() == checkout.resolve()
+                    and not supervisor_checkout.exists()):
                 raise subprocess.CalledProcessError(1, args)
             return real_git(cwd, *args, **kwargs)
 
@@ -198,6 +200,7 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(caught.exception.removed, [self.supervisor_id])
         self.assertFalse(Path(self.supervisor['checkout']).exists())
         self.assertTrue(checkout.is_dir())
+        self.assertTrue((checkout / 'app.txt').is_file())
 
     def test_active_lock_symlink_refused(self):
         worker_id, checkout = self.worker()
