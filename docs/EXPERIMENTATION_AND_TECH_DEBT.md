@@ -44,6 +44,53 @@ Track each target independently. Add an unchecked item when a change leaves a
 platform or runtime unverified. Before checking it off, record the OS build,
 runtime version, commit, command and result for that target.
 
+### Phase 0 Windows CI investigation (2026-12-28)
+
+The first four pushes to `codex/linux-support` each had one attempt. The
+[initial run](https://github.com/aradhyam219/worker_bridge/actions/runs/52074047700)
+at `4b03ae1` passed on both platforms with only 69 tests discovered.
+Ubuntu stayed green through [run 4](https://github.com/aradhyam219/worker_bridge/actions/runs/52296699471).
+Windows failed the unit step in [run 2](https://github.com/aradhyam219/worker_bridge/actions/runs/52202569106)
+at `5c823a5` (517 tests), [run 3](https://github.com/aradhyam219/worker_bridge/actions/runs/52206847297)
+at `ba32985` and run 4 at `4e1e519` (523 each). All three logs show the same
+two failures and one error. Later Windows steps did not run.
+
+On Windows 10.0.26300 with Python 3.11.9, the following command reproduced
+all three at `4e1e519` with an 8.3 TEMP path. Only promotion failed under a
+long-form TEMP path.
+
+```powershell
+python -m unittest -v tests.test_policy.PromoteApprovalTests.test_ordinary_local_promotion_unchanged tests.test_cache_paths.ToolCacheEnvTests.test_common_tool_paths_live_under_the_cache_root tests.test_cleanup.CleanupTest.test_partial_failure_reports_removed_and_preserves_rest
+```
+
+- `864d63e` cleared the promotion fixture's entire environment. Windows
+  lost Git discovery. Linux could still find Git via the default search
+  path. Clear just the approval key settings and retain real Git calls.
+- `d0d5653` compared unexpanded cache paths with resolved roots. Resolve
+  both sides and reject a cache path aliased into the candidate.
+- `4c6d4e5` matched a checkout by spelling, so a resolved worker path
+  bypassed fault injection. Compare resolved paths after supervisor removal
+  and check the worker file survives. Both path errors also matter on Linux
+  when temporary paths have aliases.
+- Both CI images lacked pytest. Five checks silently skipped on each,
+  including the empty and all-skipped pytest cases. Install and import
+  pytest in CI without changing runtime dependencies. This accounts for
+  five of Ubuntu's six skips at `4e1e519`. The sixth requires NTFS.
+
+Local reproduction exposed a separate runtime failure after the unit step.
+With OpenCode 2.4.5, five of five scripted ACP sessions at `4e1e519`
+completed their prompts but Windows still held a Bun module in the new
+per-worker cache (`d0d5653`). Retrying cleanup succeeded 31–47 ms after
+shutdown began. Retry only Windows access or sharing locks for a bounded
+interval and drain the cleanup before propagating cancellation. Persistent
+errors must remain visible. Never replay inference to recover a failed
+cleanup.
+
+- [ ] Record the corrective push SHA, both Actions jobs and remaining
+  platform skips before proceeding to Windows release checks. Local
+  symlink creation was unavailable in three cleanup checks. Verify those
+  cases on a capable Windows runner.
+
 ### Anonymous Zen validation
 
 The offline CI test uses real OpenCode with a local upstream fixture. Live

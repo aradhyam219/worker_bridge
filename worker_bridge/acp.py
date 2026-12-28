@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import tempfile
+import time
 
+from worker_bridge.async_work import drain_to_thread
 from worker_bridge.host import ManagedProcess
 from worker_bridge.installation import ROOT, RUNTIME, EXE
 
@@ -11,6 +13,32 @@ from worker_bridge.installation import ROOT, RUNTIME, EXE
 # The broker owns model selection. Keep OpenCode's built-in defaults
 # and background catalog refresh out of both native and isolated sessions.
 BROKER_ENV = {'OPENCODE_DISABLE_FREE_MODELS': '1', 'OPENCODE_DISABLE_MODELS_FETCH': '1'}
+
+# Removing the ephemeral cache can race asynchronous job-close
+# termination: the main process has exited, but a child/helper may still
+# map a Bun-extracted module (.bun-*.node / .dll in cache/tmp), and a
+# loaded module cannot be unlinked (WinError 5/32/33), so retry
+# cleanup() directly for at most ~1s, only for those locks; anything
+# else surfaces immediately.
+CACHE_CLEANUP_TIMEOUT = 1.0
+CACHE_CLEANUP_RETRY_DELAY = 0.05
+_TRANSIENT_CACHE_WINERRORS = frozenset((5, 32, 33))
+
+
+def _cleanup_cache_directory(temporary):
+    """Sync retry loop for ``temporary.cleanup()`` on transient locks."""
+    deadline = time.monotonic() + max(0.0, CACHE_CLEANUP_TIMEOUT)
+    while True:
+        try:
+            temporary.cleanup()
+            return
+        except OSError as error:
+            if getattr(error, 'winerror', None) not in _TRANSIENT_CACHE_WINERRORS:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(CACHE_CLEANUP_RETRY_DELAY, remaining))
 
 
 class ACPProcessExited(RuntimeError):
@@ -70,6 +98,23 @@ class OpenCode:
         self.session = None
         self._cache_directory = None
 
+    async def _discard_cache_directory(self, primary=None):
+        """Clear and remove the cache directory, draining on cancellation.
+
+        An OSError from cleanup is noted onto ``primary`` when one is
+        provided, and propagated when there is none.  Cancellation is
+        not caught here.
+        """
+        temporary, self._cache_directory = self._cache_directory, None
+        if temporary is None:
+            return
+        try:
+            await drain_to_thread(_cleanup_cache_directory, temporary)
+        except OSError as cleanup_error:
+            if primary is None:
+                raise
+            primary.add_note(f'cache cleanup also failed: {cleanup_error!r}')
+
     async def __aenter__(self):
         temporary = tempfile.TemporaryDirectory(prefix='worker-bridge-cache-')
         self._cache_directory = temporary
@@ -80,9 +125,8 @@ class OpenCode:
             env.update({f'XDG_{name.upper()}_HOME': str(self.profile / name)
                         for name in ('config', 'data', 'state')})
             env.update(BROKER_ENV, OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_CLAUDE_CODE='1')
-        except BaseException:
-            temporary.cleanup()
-            self._cache_directory = None
+        except BaseException as error:
+            await self._discard_cache_directory(error)
             raise
         self.job = ManagedProcess()
         try:
@@ -92,23 +136,24 @@ class OpenCode:
                 stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
                 creationflags=0x08000000 if os.name == 'nt' else 0,  # CREATE_NO_WINDOW
             )
-        except BaseException:
+        except BaseException as error:
             self.job.close()
-            temporary.cleanup()
-            self._cache_directory = None
+            await self._discard_cache_directory(error)
             raise
         self.reader = asyncio.create_task(self.read())
         return self
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, exc_type=None, exc=None, tb=None):
+        primary = exc
         try:
             self.job.close()
             await asyncio.wait_for(self.process.wait(), 10)
             await self.reader
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            if self._cache_directory is not None:
-                self._cache_directory.cleanup()
-                self._cache_directory = None
+            await self._discard_cache_directory(primary)
 
     async def send(self, message):
         # process may be absent/None before __aenter__ (IsolatedAgent also
