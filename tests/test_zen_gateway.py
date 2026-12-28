@@ -1,5 +1,6 @@
 import contextlib
 import email.message
+import http.client
 import inspect
 import io
 import json
@@ -46,6 +47,13 @@ class FakeResponse(io.BytesIO):
         self.status = 200
         self.headers = email.message.Message()
         self.headers['Content-Type'] = content_type
+
+
+class InterruptedSSEResponse(FakeResponse):
+    """SSE response whose transport fails mid-read (IncompleteRead)."""
+
+    def readline(self, size=-1):
+        raise http.client.IncompleteRead(b'')
 
 
 class FakeOpener:
@@ -195,7 +203,9 @@ class ZenGatewayTests(unittest.TestCase):
             sent = opener.requests[0]
             self.assertEqual(sent['url'], 'https://opencode.ai/inference/openai/v1/chat/completions')
             self.assertEqual(sent['url'], ENDPOINT)
-            self.assertEqual(sent['headers'], {'content-type': 'application/json'})
+            self.assertEqual(sent['headers'], {
+                'content-type': 'application/json',
+                'user-agent': 'WorkerBridge (+https://github.com/aradhyam219/worker_bridge)'})
             self.assertNotIn(SECRET, json.dumps(sent))
             # Real zen.open_completion sends the bare ID, stripped extensions.
             self.assertEqual(sent['body']['model'], 'big-pickle')
@@ -283,6 +293,85 @@ class ZenGatewayTests(unittest.TestCase):
             self.assertEqual(result['error']['message'], 'OpenCode Zen connection failed')
             self.assertEqual(len(opener.requests), 1)
             self.assertEqual(broker.records, {})
+
+    def test_ambiguous_zen_outcomes_block_replay(self):
+        valid_packet = {'id': 'gen-zen-interrupted', 'model': MODEL,
+                        'choices': [{'delta': {'content': 'x'}}]}
+        cases = [
+            ('wrong_model',
+             FakeResponse(completion(model='opencode/deepseek-v4.1-flash-free')),
+             False, 'OpenCode Zen returned a malformed response'),
+            ('interrupted_sse_eof',
+             FakeResponse(b'data: ' + json.dumps(valid_packet).encode() + b'\n\n',
+                          'text/event-stream'),
+             True, 'OpenCode Zen returned a malformed response'),
+            ('interrupted_sse_read',
+             InterruptedSSEResponse(b'', 'text/event-stream'),
+             True, 'OpenCode Zen returned a malformed response'),
+            ('ambiguous_transport',
+             urllib.error.URLError(ConnectionResetError(104, 'reset')),
+             False, 'OpenCode Zen connection failed'),
+            ('ambiguous_http_502',
+             urllib.error.HTTPError(ENDPOINT, 502, 'bad gateway',
+                                    email.message.Message(), io.BytesIO(b'{}')),
+             False, 'OpenCode Zen rejected the worker request (HTTP 502)'),
+        ]
+        for name, outcome, stream, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(
+                    directory, [outcome, FakeResponse(completion())])
+                with broker:
+                    status, result = self.post(broker, valid_body(stream=stream))
+                    self.assertEqual(status, 502)
+                    self.assertEqual(result['error']['message'], expected)
+                    self.assertTrue(broker.replay_blocked)
+                    self.assertEqual(broker.provider_error, expected)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(len(opener.requests), 1)
+                    self.assertEqual(broker.records, {})
+                    for _ in range(2):
+                        status, result = self.post(broker)
+                        self.assertEqual(status, 400)
+                        self.assertEqual(result['error']['message'],
+                                         'OpenCode Zen response interrupted; replay blocked')
+                        self.assertNotIn('OpenRouter', result['error']['message'])
+                        self.assertEqual(broker.requests, 1)
+                        self.assertEqual(len(opener.requests), 1)
+                        self.assertEqual(broker.records, {})
+                        self.assertEqual(broker.provider_error, expected)
+                pilot.assert_not_called()
+
+    def test_proven_pre_send_and_explicit_zen_rejections_do_not_block(self):
+        cases = [
+            ('proven_pre_send',
+             urllib.error.URLError(ConnectionRefusedError(111, 'refused')),
+             502, 'OpenCode Zen connection failed'),
+            ('explicit_400',
+             urllib.error.HTTPError(ENDPOINT, 400, 'bad request',
+                                    email.message.Message(), io.BytesIO(b'{}')),
+             400, 'OpenCode Zen rejected the worker request (HTTP 400)'),
+            ('explicit_503',
+             urllib.error.HTTPError(ENDPOINT, 503, 'busy',
+                                    email.message.Message(), io.BytesIO(b'{}')),
+             503, 'OpenCode Zen rejected the worker request (HTTP 503)'),
+        ]
+        for name, outcome, first_status, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(
+                    directory, [outcome, FakeResponse(completion())])
+                with broker:
+                    status, result = self.post(broker)
+                    self.assertEqual(status, first_status)
+                    self.assertEqual(result['error']['message'], expected)
+                    self.assertFalse(broker.replay_blocked)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(len(opener.requests), 1)
+                    status, _result = self.post(broker)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(broker.requests, 2)
+                    self.assertEqual(len(opener.requests), 2)
+                    self.assertIn('gen-zen-1', broker.records)
+                pilot.assert_not_called()
 
     def test_request_and_pilot_caps(self):
         with tempfile.TemporaryDirectory() as directory:

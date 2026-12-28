@@ -576,7 +576,8 @@ class LiveGateway:
         # and do not increment the request counter.
         self.retry_after_until = 0.0
         self.retry_after_status = 429
-        # OpenRouter only: once set, no later paid completion is sent.
+        # Once set, no later completion is sent: an ambiguous outcome
+        # cannot be proven not to have reached the upstream provider.
         self.replay_blocked = False
         self.closed = False
         self.exhausted = False
@@ -657,7 +658,8 @@ class LiveGateway:
                 except ValueError:
                     length = 0
                 limits = parent.limits
-                blocked_message = 'OpenRouter response interrupted; replay blocked'
+                blocked_message = ('OpenCode Zen response interrupted; replay blocked' if is_zen
+                                   else 'OpenRouter response interrupted; replay blocked')
                 if not 0 < length <= limits['request_bytes']:
                     parent.size_error = f'{REQUEST_TOO_LARGE} ({length} > {limits["request_bytes"]} bytes)'
                     self.reply(413, {'error': {'message': parent.size_error}})
@@ -695,8 +697,10 @@ class LiveGateway:
                     if parent.closed:
                         self.reply(503, {'error': {'message': 'The local broker is shutting down'}})
                         return
-                    if not is_zen and parent.replay_blocked:
-                        parent.provider_error = blocked_message
+                    if parent.replay_blocked:
+                        if not is_zen:
+                            # Zen keeps the precise first failure in provider_error.
+                            parent.provider_error = blocked_message
                         self.reply(400, {'error': {'message': blocked_message}})
                         return
                     cooldown_remaining = parent.retry_after_until - time.monotonic()
@@ -747,10 +751,13 @@ class LiveGateway:
 
                 def failure(message, status=None, *, ambiguous=False):
                     # Concurrent replies cannot clear an earlier interruption.
+                    # Zen keeps its precise first error; OpenRouter keeps the
+                    # generic blocked reason, as before.
                     with parent.lock:
                         if not parent.replay_blocked:
-                            parent.replay_blocked = ambiguous and not is_zen
-                            parent.provider_error = blocked_message if parent.replay_blocked else message
+                            parent.replay_blocked = ambiguous
+                            parent.provider_error = (message if is_zen or not parent.replay_blocked
+                                                     else blocked_message)
                             parent.provider_http_status = status
                         return parent.provider_error
 
@@ -795,9 +802,10 @@ class LiveGateway:
                     if is_zen:
                         try:
                             generation, usage, payload = _zen_response(response, content_type, model)
-                        except (OSError, ValueError, RecursionError):
-                            parent.provider_error = 'OpenCode Zen returned a malformed response'
-                            self.reply(502, {'error': {'message': parent.provider_error}})
+                        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+                            message = failure('OpenCode Zen returned a malformed response',
+                                              ambiguous=True)
+                            self.reply(502, {'error': {'message': message}})
                             return
                         record(generation, usage, ZEN_ROUTE, length, output_tokens, diagnostics)
                         self.send_response(response.status)
