@@ -86,6 +86,23 @@ interval and drain the cleanup before propagating cancellation. Persistent
 errors must remain visible. Never replay inference to recover a failed
 cleanup.
 
+At `a55b2fb` all five scripted OpenCode sessions exited cleanly. The
+privacy, project bridge, scripted Zen, MCP stop and parallel recovery
+suites passed on the same Windows host. Full discovery found five further
+fixture errors that the hosted runs did not show.
+
+- Four Git initializations in the isolation and promotion tests failed
+  after a Python environment patch restored an empty Git configuration
+  value. Windows dropped it from the inherited environment while Python
+  retained it. A minimal subprocess check reproduced exit 128 with an
+  inherited environment and exit 0 with an explicit copy. Use the existing
+  Git fixture helper for both suites (`d5f0f47`, `864d63e`).
+- The preflight test from `bf9c2d2` required symlink privileges (WinError
+  1314). Commit and assert mode 120000 through the Git index. Keep a real
+  link on capable hosts and put a secret-bearing file at that worktree
+  path on restricted hosts. The same commit selection and no-follow
+  assertions run on both.
+
 - [ ] Record the corrective push SHA, both Actions jobs and remaining
   platform skips before proceeding to Windows release checks. Local
   symlink creation was unavailable in three cleanup checks. Verify those

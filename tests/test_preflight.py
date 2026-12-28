@@ -1,4 +1,5 @@
 """Focused synthetic tests for opt-in repository preflight scanning."""
+import errno
 import io
 import json
 import os
@@ -33,12 +34,13 @@ class RepositoryPreflightTests(unittest.TestCase):
         self.git('config', 'user.email', 'synthetic@example.invalid')
         self.git('config', 'commit.gpgsign', 'false')
 
-    def git(self, *args):
+    def git(self, *args, input_text=None):
         env = dict(os.environ)
         env.pop('OPENROUTER_API_KEY', None)
+        stream = {'input': input_text} if input_text is not None else {'stdin': subprocess.DEVNULL}
         result = subprocess.run(
             ['git', '-C', str(self.repo), *args], env=env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=30)
+            capture_output=True, text=True, check=True, timeout=30, **stream)
         return result.stdout.strip()
 
     def write(self, relative, contents):
@@ -121,8 +123,26 @@ class RepositoryPreflightTests(unittest.TestCase):
         outside = self.base / 'outside-secret.txt'
         outside.write_text(FAKE_OPENROUTER + '\n', encoding='utf-8')
         link = self.repo / 'link_out'
-        link.symlink_to(outside)
-        dirty_head = self.commit()
+        target = '../outside-secret.txt'
+        real_symlink = False
+        try:
+            link.symlink_to(target)
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 1314 and error.errno not in (
+                    errno.EACCES, errno.EPERM):
+                raise
+        else:
+            real_symlink = True
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(link.samefile(outside))
+        blob = self.git('hash-object', '-w', '--stdin', input_text=target)
+        self.git('update-index', '--add', '--cacheinfo', f'120000,{blob},link_out')
+        self.git('commit', '-qm', 'Synthetic fixture')
+        dirty_head = self.git('rev-parse', 'HEAD')
+        self.assertEqual(
+            self.git('ls-tree', 'HEAD', 'link_out'), f'120000 blob {blob}\tlink_out')
+        if not real_symlink:
+            link.write_text(FAKE_OPENROUTER + '\n', encoding='utf-8')
         report = scan_repository(self.repo)
         self.assertEqual(report['commit'], dirty_head)
         self.assertEqual(report['findings'], [])
