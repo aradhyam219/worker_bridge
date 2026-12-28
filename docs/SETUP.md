@@ -126,14 +126,14 @@ Corrupt primary records raise path-specific errors on normal load and stay prese
 
 #### Post-port follow-up phases 4 to 7
 
-This branch work is separate from the port. Windows runtime validation remains outstanding.
+See the [cross-platform validation record](EXPERIMENTATION_AND_TECH_DEBT.md#cross-platform-validation-debt) for Windows and Linux results and remaining tests.
 
 - **Isolation example.** Follow [ISOLATION](ISOLATION.md) to build a hash-pinned dependency image offline. Pin the resolved ID through the local policy CLI. Guests stay nonroot with networking disabled.
 - **Preflight.** Run `python3.11 "$bridge_home/launch.py" preflight /absolute/project` or add `--commit COMMIT`. It scans tracked blobs only. Findings report path, kind, and line, never secret values. Limits are 10,000 files, 1 MiB per file, 32 MiB total, and 1,000 findings. Clean is heuristic only. Exit 0 is clean. Exit 1 is findings. Exit 2 is incomplete or failed.
 - **Broker.** Payloads must use supported fields, text content, and function tools. Validation checks shape only, so valid text remains untrusted and still reaches the provider. Native mode remains trusted same-user execution.
 - **Responsiveness, caches, and waits.** Blocking dispatch work runs off the event loop behind a per-process gate, and cancellation waits for thread work to finish. Tool caches sit outside candidates, on tmpfs in isolated guests. Routine waits are compact by default, 20 seconds up to 120, with per-chat cost deltas and `detailed=true` on demand. A cancelled wait does not advance the baseline.
 - **Cleanup.** Preview with `python3.11 "$bridge_home/launch.py" cleanup /absolute/project`. Apply with `--apply --preview-digest DIGEST` after a locked recheck. Only closed, clean, bridge-owned linked worktrees qualify. Unpromoted commits block eligibility, and accounting records stay in place.
-- **Reporting and benchmark.** Progress helpers live in `worker_bridge/reporting.py`. Token accounting lives in `worker_bridge/telemetry.py`. The paired benchmark in [PAIRED_BENCHMARK](PAIRED_BENCHMARK.md) was NOT run. It remains high-priority outstanding work.
+- **Reporting and benchmark.** Progress helpers live in `worker_bridge/reporting.py`. Token accounting lives in `worker_bridge/telemetry.py`. The [paired benchmark](PAIRED_BENCHMARK.md) is deferred to optimization work.
 
 ### Develop from source
 
@@ -156,7 +156,7 @@ For Docker integration coverage, run `worker-bridge build-isolation`, then `pyth
 
 ## 1. Check the Windows computer and permissions
 
-The first release supports Windows x64 with Python 3.11, Git, Node.js/npm and a local Codex desktop or CLI environment. Check these from a PowerShell terminal:
+This candidate supports Windows x64 with Python 3.11, Git, Node.js/npm and a local Codex desktop or CLI environment. Check these from a PowerShell terminal:
 
 ```powershell
 python --version
@@ -170,10 +170,10 @@ If the Python launcher is installed, `py -3.11 --version` is also suitable. Inst
 
 ## 2. Install the plugin and engine
 
-Use the GitHub repository or release location supplied by the user. For this repository, pin the desired published release tag. For example:
+For the 1.2.5 candidate, start PowerShell at the root of a trusted checkout pinned to the revision under review. Keep that directory available. For a published release, use a checkout of the corresponding tag.
 
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.1.0
+codex plugin marketplace add (Get-Location).Path
 codex plugin add worker-bridge@worker-bridge
 ```
 
@@ -183,7 +183,7 @@ The second command can also be performed from the desktop Plugins page by select
 python scripts/setup.py
 ```
 
-The default installation is `$env:LOCALAPPDATA\WorkerBridge`. Setup creates a versioned virtual environment, installs the pinned Python dependencies and OpenCode runtime, verifies the installed engine, and records the active version. Existing installations retain their data directory. Setup can be rerun if an installation fails. It requires network access to Python and npm package registries. A local repository installation also supports `codex plugin marketplace add <absolute-repository-path>` followed by the same plugin install command. If the marketplace is unavailable, use the source setup command and install the two skills via Codex's skill installer or keep the checkout open and read this manual directly.
+The default installation is `$env:LOCALAPPDATA\WorkerBridge`. Setup creates a versioned virtual environment, installs the pinned Python dependencies and OpenCode runtime, verifies the installed engine, and records the active version. Existing installations retain their data directory. Setup can be rerun if an installation fails. It requires network access to Python and npm package registries. If the marketplace is unavailable, use the source setup command and install the two skills via Codex's skill installer or keep the checkout open and read this manual directly.
 
 Check the installation using the stable launcher (an alternative installation directory can be selected with `--home` during setup):
 
@@ -206,7 +206,7 @@ Choose either secure entry path:
 
 Then run `python $bridge credentials check`. A successful result contains key spending metadata and no secret. Clear the clipboard if appropriate. The local inference broker reads the credential and authenticates outbound requests. OpenCode receives a separate temporary loopback access token.
 
-To migrate the dedicated credential from the original Worker Bridge installation on the same Windows user account, run `python $bridge credentials migrate`. It reads `codex-muse-ember-pilot`, validates it, and writes the new name without printing or removing the old entry. It refuses to overwrite an existing new credential. On a different PC, create a fresh key instead. To rotate, complete or stop workers, reconcile their costs using `worker_costs`, then use `credentials set`. Revoke the previous key through OpenRouter when no longer needed. `credentials remove` removes the new local entry. If unresolved charges still exist, retain the old key until reconciliation or review the remaining uncertainty and explicitly use `--allow-unresolved` with the set/remove command. A $5 lifetime key cap is an option for a capped test, not a requirement for normal use. The supervisor reports spend at each $5 milestone.
+To migrate the dedicated credential from the original Worker Bridge installation on the same Windows user account, run `python $bridge credentials migrate`. It reads `codex-muse-ember-pilot`, validates it, and writes the new name without printing or removing the old entry. It refuses to overwrite an existing new credential. On a different PC, create a fresh key instead. To rotate, complete or stop workers, reconcile their costs using `worker_costs`, then use `credentials set`. Revoke the previous key through OpenRouter when no longer needed. `credentials remove` removes the new local entry. The credential guard checks recorded generation costs in the project and standalone live ledgers. Separately review requests without generation IDs in `worker_costs`. A damaged ledger requires investigation before changing keys. If unresolved charges still exist, retain the old key until reconciliation or review the remaining uncertainty and explicitly use `--allow-unresolved` with the set/remove command. A $5 lifetime key cap is an option for a capped test, not a requirement for normal use. The supervisor reports spend at each $5 milestone.
 
 ## 4. Connect a project and verify activation
 
@@ -253,9 +253,13 @@ This reports local-log metadata only. Keep its counts separate from OpenRouter w
 
 ## 6. Update and roll back
 
-The GitHub release and its protocol are versioned together. Use the marketplace commands supported by your installed Codex, or download/check out the desired release and execute its `scripts/setup.py`. Choose a new release explicitly and finish or cancel active work before switching. Close old chats that have loaded the old MCP server. Setup holds an installation lock and checks for active project locks when selecting a version. It preserves the previous installed release and the persistent data directory. Run the doctor check again, refresh each affected project's registration with `--replace`, and open a new chat to load the new version. Verify `project_status`. The current release retains compatible saved state; a future incompatible schema change must have a documented migration before the release is approved.
+The GitHub release and its protocol are versioned together. Use the marketplace commands supported by your installed Codex, or download/check out the desired release and execute its `scripts/setup.py`. Choose a new release explicitly and finish or cancel active work before switching. Close old chats that have loaded the old MCP server. Setup holds an installation lock and checks for active project locks when selecting a version. It preserves the previous installed release and the persistent data directory. Run the doctor check again, refresh each affected project's registration with `--replace`, and open a new chat to load the new version. Verify `project_status`. The 1.2.5 candidate reads existing v1.1.0 privacy policies. Back up the installation configuration and data directory with all servers stopped before upgrading.
 
-To roll back using an available installed release, run `python scripts/setup.py --rollback` from the release package and then run the same diagnostic, registration refresh and client reload steps. The command selects the previous ready release. If only one version is installed, obtain and install a known working release. Keep release artifacts and backups until the new installation has been verified. Marketplace versions and engine versions should correspond; reinstall the plugin from the matching Git ref when rolling back behavior and instructions.
+### Rollback compatibility
+
+Rollback switches the active engine and keeps the current data directory. It does not undo writes made after the upgrade. Version 1.1.0 refuses policies containing `zen_models` or `blocked_models`. Keep a compatible engine for those projects. Deleting model restrictions to make an older engine start could broaden access. If you need to inspect an older backup, use a separate copy and retain the latest policies, sessions and charge records for reconciliation.
+
+To roll back using an available compatible installed release, run `python scripts/setup.py --rollback` from the release package and then run the same diagnostic, registration refresh and client reload steps. The command selects the previous ready release. If only one version is installed, obtain and install a known working release. Keep release artifacts and backups until the new installation has been verified. Marketplace versions and engine versions should correspond; reinstall the plugin from the matching Git ref when rolling back behavior and instructions.
 
 ## 7. Migrate from the original PC or an earlier installation
 
@@ -293,7 +297,7 @@ Set `WORKER_BRIDGE_STARTUP_SLOTS` before registering the project and launching C
 
 ## Optional Zen free tier
 
-**Free · Third-party availability · Data retention may apply.** Read the [disclaimer](../README.md#free-inference-through-opencode-zen) before enabling this experimental route. Use a build from this branch. The v1.1.0 plugin predates this feature. Strict ZDR excludes Zen.
+**Free · Third-party availability · Data retention may apply.** Read the [disclaimer](../README.md#free-inference-through-opencode-zen) before enabling this experimental route. Use the matching 1.2.5 candidate plugin and engine. The v1.1.0 plugin predates this feature. Strict ZDR excludes Zen.
 
 With the project idle, run the following locally after installation. This replaces the project route list with Zen only and authorizes one model. Substitute your launcher and project paths.
 

@@ -228,6 +228,47 @@ The isolated verifier ran both tests from `/workspace` with no network.
 - [ ] Restart a disposable Docker daemon during verification. The local
   Docker Desktop daemon is shared and was left running.
 
+#### Recovery checks after the Windows upgrade
+
+[Run 9](https://github.com/aradhyam219/worker_bridge/actions/runs/52408337670)
+at `6ab231f` passed Windows (559 passed, 7 skipped) and Ubuntu (557
+passed, 9 skipped). Both logs showed one upstream task in the interrupted
+Zen regression. The local native and Docker matrix also passed at that
+revision. A cancelled client can close its socket before receiving an
+error response. A Windows connection reset during that reply produced
+no additional task request.
+
+Subsequent Windows checks used a development environment with an editable
+installation pointing to an older checkout. The worker and combined
+supervisor verification records each located the imported package and CLI
+under their respective candidates. The following checks used disposable
+fixtures and did not change the user's credential or restart Docker Desktop.
+
+- `tests.test_cache_paths` and `tests.test_cleanup` refused a real junction
+  into a candidate cache and a junction added after cleanup preview.
+  The external file and the candidate survived.
+- `tests.test_broker_payload` covered all six text roles and verified
+  rejection before forwarding. `tests.test_scope_overlap` also checked
+  case-folded duplicates, directory ancestry and sibling prefixes.
+- `tests.test_verify` held a marker from a child Python process. No Docker
+  calls ran before release. Only the marked volume was reclaimed afterward.
+  The four `tests.test_marker_recovery` regressions failed before `c32948b`
+  and passed afterward. The creator now locks before publishing fields.
+  Bounded cleanup rotates past busy entries while the process lives.
+  Restarting the host resets the scan position.
+- The standalone live ledger was missing from the credential change guard.
+  Three mocked cases failed before `85aa117`. All 11 passed on the fix.
+  A request without a generation ID still requires separate billing review.
+- When a simulated daemon outage prevented container removal, export
+  timeout and cancellation each left the local CLI child running. Both
+  disposable child probes exited cleanly after `5c30209`. All 28 Docker
+  recovery and marker tests passed, including delayed release and guest
+  startup failure. A daemon-side container still attached to a volume
+  prevents automatic removal. Check its state after restoring service.
+- A v1.1.0 policy reader round-tripped standard and strict policies.
+  It rejected the two new model-list fields without modifying the files.
+  See [rollback compatibility](SETUP.md#rollback-compatibility).
+
 ### Anonymous Zen validation
 
 The offline CI test uses real OpenCode with a local upstream fixture. Live
@@ -240,7 +281,12 @@ Cloudflare [error 1010](https://developers.cloudflare.com/support/troubleshootin
 A descriptive Worker Bridge User-Agent reached the endpoint's model validator.
 A fresh native arithmetic assignment at `21ba0a4` was cancelled after more than
 three minutes with no completed response. Both of its requests remain unpriced.
-No paid route was available in either fixture. Consent was revoked afterward.
+A fresh read-only Docker Desktop task at `6ab231f` stopped on a Zen retry
+delay. Its two anonymous requests also had no IDs or usage. The exported
+diff was empty. The environment was released. None of these three fixtures
+allowed a paid route. Consent was revoked after each trial. All seven
+anonymous requests remain unresolved. A zero reported total does not prove
+the actual charge or the returned model.
 
 Real OpenCode with a local Zen endpoint sent duplicate task prompts after an
 interrupted stream or a wrong model, on both Windows native and Docker Desktop.
@@ -264,15 +310,15 @@ of paid routes, unrecognized aliases and unsupported protocols.
 
 ### Windows
 
-#### Outstanding implementation
+#### Windows implementation
 
 - [x] Resolve Git and Docker to trusted absolute paths. Exclude the project tree, current directory and relative PATH entries. Windows checks at 1c1bf16 used python -m unittest tests.test_host_tools, including real junctions and nested project paths.
 
-#### Pending validation for phases 1–3
+#### Validation for phases 1–3
 
 - [x] Complete a clean install and run the installed smoke test. See Windows follow-up above.
 - [x] Refresh existing MCP registrations and confirm the server starts in the trusted installation directory.
-- [ ] With an editable install pointing elsewhere, confirm both worker and supervisor test the candidate checkout. Reject empty and all-skipped suites.
+- [x] With an editable install pointing elsewhere, confirm both worker and supervisor test the candidate checkout. Reject empty and all-skipped suites.
 - [x] Confirm partial policy updates preserve omitted fields. In protected mode, reject unsigned relaxations and approvals for a different change.
 - [ ] With Docker Desktop, restart the supervisor and confirm the session retains its pinned image and rejects native fallback.
 - [x] Confirm cancellation and disconnect both stop the worker process tree.
@@ -281,20 +327,20 @@ of paid routes, unrecognized aliases and unsupported protocols.
 - [x] Exercise NTFS file locking and interrupted writes. Confirm competing writers cannot overwrite state and the last valid backup survives.
 - [x] In a disposable project, corrupt a state record. Confirm recovery reports the damage and preserves billing history.
 
-#### Pending validation for phases 4–7
+#### Validation for phases 4–7
 
 - [x] **Windows / Python 3.11 launcher paths.** Run `preflight` from the installed launcher on a disposable repository. Confirm exit codes 0, 1, and 2. Confirm findings contain locations only. Confirm `--commit` scans the selected snapshot without opening worktree files.
-- [ ] **Windows / new paths.** Confirm cache roots stay outside candidate checkouts on NTFS. Confirm cleanup paths resolve without following links. Confirm a reparse point inside a checkout blocks cleanup. Confirm bridge-owned parent and leaf naming matches bridge records.
-- [ ] **Windows / roles.** Exercise broker messages for system, user, assistant, tool, developer, and function roles. Confirm only supported text parts pass. Confirm unsupported content types and unsupported nested fields fail without forwarding. Confirm function tool definitions and function tool calls pass shape validation.
+- [x] **Windows / new paths.** Confirm cache roots stay outside candidate checkouts on NTFS. Confirm cleanup paths resolve without following links. Confirm a reparse point inside a checkout blocks cleanup. Confirm bridge-owned parent and leaf naming matches bridge records.
+- [x] **Windows / roles.** Exercise broker messages for system, user, assistant, tool, developer, and function roles. Confirm only supported text parts pass. Confirm unsupported content types and unsupported nested fields fail without forwarding. Confirm function tool definitions and function tool calls pass shape validation.
 - [x] **Windows / dependencies.** Stage the pinned example wheel on Windows. Build the derived image through Docker Desktop. Run the baked dependency test with no container network. Pin the derived image through the local policy CLI. Confirm the nonroot guest contract still holds.
 - [x] **Windows / locks.** Run cleanup preview and apply in a disposable project. Confirm setup and active locks serialize the work. Confirm a stale digest refuses removal. Confirm exact preview ids are required for id-based apply. Confirm damaged records and an interrupted journal block the plan. Confirm accounting records remain after worktree removal.
-- [ ] **Windows / waits.** Confirm the default wait returns compact progress within a typical client timeout. Confirm per-chat deltas advance only after a successful wait. Confirm a cancelled wait leaves the baseline unchanged. Confirm unresolved charges remain visible in the next delta. Confirm `detailed=true` returns full detail on demand.
+- [x] **Windows / waits.** Confirm the default wait returns compact progress within a typical client timeout. Confirm per-chat deltas advance only after a successful wait. Confirm a cancelled wait leaves the baseline unchanged. Confirm unresolved charges remain visible in the next delta. Confirm `detailed=true` returns full detail on demand.
 - [ ] **Windows / cancellation.** Start dispatch beside a healthy worker. Interrupt the dispatch call. Confirm failed dispatch cleanup finishes without abandoning a started mutation. Confirm cancellation of a group wait interrupts owned work. Confirm guest watchdog cleanup after a real disconnect.
 
 #### Operational reliability
 
-- [ ] **Windows / recovery automation.** Exercise process exit before and after prompt dispatch, startup queue cancellation, verifier marker file locks across processes, toolkit reconnects and clean-stage revalidation on an advanced revision.
-- [ ] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
+- [x] **Windows / recovery automation.** Exercise process exit before and after prompt dispatch, startup queue cancellation, verifier marker file locks across processes, toolkit reconnects and clean-stage revalidation on an advanced revision.
+- [x] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
 - [ ] **Windows / Docker Desktop.** Exercise cold start, guest exit before readiness, cancellation and delayed volume release. Confirm preserved work survives and unrelated containers stay untouched.
 - [ ] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed. Repeat the [Linux interruption checks](#linux-interruption-checks) before and after a generation ID arrives. Verify the block survives restart and manual follow-up works after reconciliation.
 

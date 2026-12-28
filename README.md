@@ -67,7 +67,7 @@ Each worker has its own workspace, either a native Git worktree or an isolated D
 | Isolated execution | Opt into Linux Docker workers with independent clones, no host mounts, restricted networking and configurable resources. |
 | Efficient supervision | Compact group updates, review windows and lifecycle timestamps help Codex manage workers with fewer interruptions. |
 
-> **New in v1.1.0:** Opt-in Docker isolation, privacy policies, skill snapshots and more efficient supervision. See the [release notes](CHANGELOG.md#110).
+> **1.2.5 release candidate** adds Linux x64 support, interrupted-request recovery, tracked-secret preflight and optional anonymous Zen models. See the [changelog](CHANGELOG.md#125-unreleased) and [validation record](docs/EXPERIMENTATION_AND_TECH_DEBT.md#cross-platform-validation-debt).
 
 ### Models and providers
 
@@ -81,6 +81,8 @@ Privacy is set explicitly with `worker_privacy(policy)`. For OpenRouter, `standa
 
 Free inference is provided independently by OpenCode Zen and its providers. Model availability, pricing, rate limits and usage policies can change without notice. Continued free access is not guaranteed.
 
+Windows live checks reached the Zen service but did not establish a completed zero-cost response. A free catalog listing alone cannot confirm the cost or model of an interrupted request.
+
 Some free models may retain your data or use it to improve their services. Avoid sending sensitive or proprietary information unless you accept the provider’s privacy terms.
 
 [Enable free-only mode](docs/SETUP.md#optional-zen-free-tier) to restrict project workers to approved anonymous Zen models. If Worker Bridge cannot confirm a free listing or the service refuses access, it stops. It never automatically switches to paid inference or another model. Codex usage and your computing costs are separate.
@@ -91,16 +93,18 @@ Some free models may retain your data or use it to improve their services. Avoid
 
 Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. OpenRouter workers need an API key. The experimental [Zen free tier](#free-inference-through-opencode-zen) uses anonymous access.
 
-**Linux** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout. The tagged Windows plugin below predates Linux support.
+**Linux** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout.
 
 ### 1. Install the Windows plugin
 
+For this candidate, run these commands in PowerShell from the root of a trusted checkout of the exact revision you want to test. Keep that checkout available. The published v1.1.0 plugin predates these features.
+
 ```powershell
-codex plugin marketplace add aradhyam219/worker_bridge --ref v1.1.0
+codex plugin marketplace add (Get-Location).Path
 codex plugin add worker-bridge@worker-bridge
 ```
 
-Invoke `$worker-bridge:setup` in Codex to guide the rest of the installation. The engine uses a versioned local environment with persistent data and rollback support.
+Invoke `$worker-bridge:setup` in Codex to guide the rest of the installation. The engine keeps data across upgrades. Read the [rollback limits](docs/SETUP.md#rollback-compatibility) before enabling new policy fields.
 
 Prefer to have Codex handle everything? Copy the [new-PC setup prompt](NEW_PC_SETUP_PROMPT.txt) into a chat. For existing installations, use the [update prompt](UPDATE_PROMPT.txt).
 
@@ -145,6 +149,8 @@ Native mode is trusted execution. Use trusted repositories, commands and provide
 For OpenRouter, the supervisor reads its credential from Windows Credential Manager or from the Linux environment. The local broker makes authenticated requests to OpenRouter. Upstream cancellation and billing depend on the provider route.
 
 ## Tested through real delegation
+
+See the [Windows and Ubuntu checks](docs/EXPERIMENTATION_AND_TECH_DEBT.md#cross-platform-validation-debt) for the current candidate. The following results are historical.
 
 Version 1.1.0 passed 62 of 63 discovered unit tests (one conditional skip), seven additional privacy and skill tests, native and isolated worker lifecycle checks, crash recovery and portable installation.
 

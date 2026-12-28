@@ -1,31 +1,35 @@
 # Changelog
 
-## Unreleased
+## 1.2.5 (unreleased)
+
+### Platform and upgrade support
+
+- Add Linux x64 installation, process-tree cleanup, local locking and environment-based OpenRouter credentials. See [Linux requirements](docs/SETUP.md#linux-x64).
+- Resolve trusted Windows Git and Docker executables outside project and working directories. Keep Docker BuildKit state writable during builds.
+- Refresh recognized MCP registrations without losing the enabled flag when startup slot forwarding changes.
+- Preserve existing v1.1.0 project policy fields. Review [rollback compatibility](docs/SETUP.md#rollback-compatibility) before saving model consent or blocks.
+- Check standalone pilot charges as well as project ledgers before replacing or removing a Windows credential.
 
 ### Optional OpenCode Zen free tier
 
 - Enable individual free models through [local project policy](docs/SETUP.md#optional-zen-free-tier). The default denies Zen. Strict ZDR and explicit model blocks take precedence over consent.
-- Check anonymous chat eligibility and listed prices before inference. Preserve the broker’s request limits and independent verification. See [availability and data retention](README.md#free-inference-through-opencode-zen). Live Zen access remains unverified.
+- Check anonymous chat eligibility and listed prices before inference. Preserve the broker’s request limits and independent verification. See [availability and data retention](README.md#free-inference-through-opencode-zen). Windows trials did not confirm a live completion.
 
 ### Recovery automation
 
-- Block further OpenRouter requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the worker.
+- Block further OpenRouter or Zen requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the worker.
 - Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.
-- Retry transient Docker verifier setup failures before check execution. Reclaim abandoned verification volumes on subsequent checks in the same project when host locks, labels and Docker usage agree. Keep persistent workspaces and profiles.
+- Retry transient Docker verifier setup failures before check execution. Reclaim abandoned verification volumes on subsequent checks in the same project when host locks, labels and Docker usage agree. Protect active markers across processes and rotate bounded scans past busy volumes. Stop a stranded Docker CLI child after a failed container cleanup. Keep persistent workspaces and profiles.
 - Add opt-in startup scheduling and automatic verification for clean integrations on advanced revisions. Reviewed commits remain explicit.
 
 ### Operational reliability and supervision
-
-This work is separate from the Linux port.
 
 - Check overlapping edit scopes with `worker_check_scope`. Dispatch also warns about overlaps. The supervisor still resolves conflicting changes.
 - Retry OpenCode setup once if it selects the unexpected `opencode/big-pickle` default before a project prompt and the charge ledger stays settled. Preserve the requested session and model. Never replay a prompt on that basis.
 - Wait for Docker guest readiness and retry transient volume release failures within bounded deadlines. Respect provider cooldowns and retry eligible catalog reads.
 - Return compact recovery guidance. Supervisors own documentation and review simplification after verifying behavior. CI exercises the dependency image and tests cover broker tool continuations.
 
-### Earlier post-port work
-
-Post-port follow-up phases 4 to 7 are separate from the port. Release 1.1.0 history below is unchanged.
+### Verification, isolation and maintenance
 
 - Add a reproducible dependency image example. See the [isolation dependency image example](docs/ISOLATION.md).
 - Add an opt-in tracked-secret preflight. Findings report locations only.
@@ -35,7 +39,7 @@ Post-port follow-up phases 4 to 7 are separate from the port. Release 1.1.0 hist
 - Place tool caches outside candidate checkouts. Isolated caches use per-container tmpfs.
 - Add preview-first cleanup for closed clean bridge-owned worktrees. Apply requires an exact preview digest or exact preview ids.
 - Extract progress reporting helpers into `worker_bridge/reporting.py`. Token accounting remains in `worker_bridge/telemetry.py`.
-- Define a paired benchmark pilot. See the [paired benchmark pilot](docs/PAIRED_BENCHMARK.md). The paired benchmark was NOT run. It remains high priority outstanding work.
+- Define a paired benchmark pilot. See the [paired benchmark pilot](docs/PAIRED_BENCHMARK.md). The pilot is deferred to optimization work.
 
 ## 1.1.0
 
