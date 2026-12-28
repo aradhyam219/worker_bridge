@@ -22,8 +22,8 @@ Record shipped changes in the [changelog](../CHANGELOG.md).
 
 - [ ] Reproduce unexpected OpenCode model selection under concurrent startup and resume. The guarded retry limits the impact. The original cause remains unconfirmed.
 - [ ] Benchmark opt-in startup admission on slow Docker storage. Compare default concurrency with automatic and explicit startup limits.
-- [ ] After a real crash, verify ownership checks and cleanup of abandoned verifier volumes. Confirm active volumes, unexported changes, worker profiles and unrelated resources survive.
-- [ ] Test interrupted provider and verifier sessions. Reuse the exact candidate for verification. Confirm ambiguous requests are never replayed and unresolved charges remain visible.
+- [ ] **High priority. Prevent duplicate inference after an interrupted response.** The [Linux interruption checks](#linux-interruption-checks) reproduced a replay with a charge outstanding. Block ambiguous retries at the gateway, including retries initiated by OpenCode. Keep billing uncertainty visible across restart. Preserve safe pre-send retries and cancellation.
+- [ ] Extend crash coverage to simultaneous active verifiers, unexported worker changes and profiles. Confirm preservation after a full host restart. Linux supervisor and disposable Docker crashes are covered below.
 - [ ] Test supervision lease expiry during long reviews and real disconnects. Evaluate group renewal and supervisor lifecycle detection while preserving cancellation and bounded orphan recovery.
 
 ### Isolation and security
@@ -159,6 +159,38 @@ The supervisor still reviews ambiguous work and charges.
 At `dd9af7d`, 516 tests passed and one was skipped. The installed smoke test,
 live OpenRouter check and offline Zen workflow passed. The cloud network
 blocked live Zen inference.
+
+### Linux interruption checks
+
+Tested revision `5c823a5` with disposable repositories. These were manual
+fault injections. The host Docker service stayed online.
+
+- **Supervisor death.** Sent SIGKILL to the MCP server during a running
+  Docker check. The verifier exited and left a volume and marker. Both
+  survived supervisor startup. The next verification reclaimed them and
+  passed with the same candidate SHA-256. The source stayed unchanged.
+  A separate verifier process kill also preserved an unrelated file and volume.
+- **Docker loss.** Killed the disposable Docker environment during one check
+  and its daemon alone during another. Both interrupted verifications failed
+  during snapshot export. After the daemon-only crash, containerd startup
+  timed out and the disposable environment needed a restart. The old volume
+  and marker survived that restart. The next verification reclaimed both.
+  Fresh checks passed against the unchanged candidate in both cases.
+- **Live inference.** Limited each Muse Ember 1.1 run through Google Vertex
+  to one request. Closed the upstream connection after receiving content
+  in one run and before forwarding the first generation ID in the other.
+  Both stopped for attention with unchanged candidate files. With the ID,
+  the persisted ledger reconciled to OpenRouter's $0.00028616. Without it,
+  the bridge retained one unresolved request. The test harness independently
+  looked up that generation and found a $0 charge.
+- **Replay reproduced offline.** Run native OpenCode against a scripted
+  provider with a five-request limit. On the first tool-enabled request,
+  return HTTP 200 and close the event stream either before any data or
+  after one content delta, omitting final usage and the completion marker.
+  Answer subsequent requests normally. In both cases the third POST repeated
+  the first JSON body exactly, with an unrelated request in between.
+  The worker reached `ready_for_review` with one unresolved charge.
+  The one-request cap prevented a duplicate live charge in these tests.
 
 ### Historical isolation checks (v1.1.0)
 
