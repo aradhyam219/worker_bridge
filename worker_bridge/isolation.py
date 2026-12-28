@@ -79,6 +79,12 @@ VERIFY_CLEANUP_LIMIT = 4
 VERIFY_CLEANUP_SCAN_LIMIT = 16
 VERIFY_CLEANUP_TIMEOUT = 5  # per docker call cap
 VERIFY_CLEANUP_TOTAL_TIMEOUT = 10  # whole reclaim pass, before any check
+# In-memory-only rotation cursor for cleanup passes: (marker_dir, owner) ->
+# (mtime, name) sort key of the last candidate examined.  It is a scheduling
+# hint only (every safety proof is still rechecked per candidate), never
+# written to any marker/file, and resets when the host process restarts.
+_VERIFY_CLEANUP_CURSORS = {}
+_VERIFY_CLEANUP_CURSOR_LOCK = threading.Lock()
 VERIFY_RETRY_DELAY = 0.25
 _VERIFY_TRANSIENT_MARKERS = (b'cannot connect to the docker daemon',
                              b'failed to connect to the docker daemon',
@@ -587,10 +593,16 @@ class _VerifyMarker:
         path = marker_dir / volume
         handle = path.open('x+')  # exclusive: a link/existing file fails closed
         try:
-            handle.write(f'owner={owner}\nvolume={volume}\ncontainer={volume}-run\n')
-            handle.flush()
+            # Lock before publishing any fields.  Otherwise a concurrent
+            # cleanup could acquire the still-free lock, see complete fields,
+            # find the not-yet-created volume missing, and unlink this live
+            # marker.  An empty marker fails cleanup's exact-field check, so
+            # it is skipped while the creator holds the lock (flock on POSIX
+            # and a byte lock at offset 0 on Windows both work pre-write).
             handle.seek(0)
             _file_lock(handle)
+            handle.write(f'owner={owner}\nvolume={volume}\ncontainer={volume}-run\n')
+            handle.flush()
         except BaseException:
             with suppress(Exception):
                 handle.close()
@@ -682,7 +694,11 @@ def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
     docker error, or busy volume leaves the marker for a later start.
     Persistent workspace/profile and foreign volumes have no such marker
     here (and are also excluded by name) so they are never touched.  With
-    no markers no docker call is made at all.
+    no markers no docker call is made at all.  Successive passes in this
+    process rotate their scan window past the last candidate examined, so
+    a blocked oldest window cannot starve later abandoned volumes; the
+    scan, removal, and total-time bounds are unchanged, and rotation is
+    in-memory only (no marker is written or touched to rotate it).
     """
     # One total bound for the whole pass: every docker call gets only the
     # time left, and the pass stops when it is spent (markers stay for a
@@ -709,11 +725,25 @@ def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
         candidates.sort(key=lambda item: (item[0], item[1]))
     except Exception:
         return 0
+    # Rotate past the last candidate examined by an earlier pass in this
+    # process (wrapping to the oldest still in range).  Keying the cursor
+    # by sort key, not identity, means a just-removed candidate correctly
+    # resumes at its successor.  This only reorders examination; it never
+    # relaxes any proof below and writes nothing to disk.
+    cursor_key = (str(marker_dir), str(owner))
+    with _VERIFY_CLEANUP_CURSOR_LOCK:
+        cursor = _VERIFY_CLEANUP_CURSORS.get(cursor_key)
+    if cursor is not None:
+        start = next((index for index, (mtime, name, _path) in enumerate(candidates)
+                      if (mtime, name) > cursor), 0)
+        candidates = candidates[start:] + candidates[:start]
     flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)  # never follow a swapped-in link
     removed = 0
-    for _mtime, _name, path in candidates[:VERIFY_CLEANUP_SCAN_LIMIT]:
+    last_examined = None
+    for mtime, name, path in candidates[:VERIFY_CLEANUP_SCAN_LIMIT]:
         if removed >= VERIFY_CLEANUP_LIMIT or time.monotonic() >= deadline:
             break
+        last_examined = (mtime, name)
         try:
             handle = os.fdopen(os.open(path, flags), 'r+')
         except Exception:
@@ -771,6 +801,9 @@ def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
             if marker_gone:
                 with suppress(OSError):
                     path.unlink(missing_ok=True)
+    if last_examined is not None:
+        with _VERIFY_CLEANUP_CURSOR_LOCK:
+            _VERIFY_CLEANUP_CURSORS[cursor_key] = last_examined
     return removed
 
 
