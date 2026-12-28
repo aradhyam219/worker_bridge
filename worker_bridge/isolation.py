@@ -63,6 +63,7 @@ EXPORT_TRANSFER_TIMEOUT = 125  # from the first streamed byte; guest alarm is 12
 EXPORT_TEARDOWN_TIMEOUT = 10
 VERIFY_TEARDOWN_TIMEOUT = 10  # guest alarm is timeout+5 once the guest starts
 CONTAINER_REMOVE_TIMEOUT = 15
+PROCESS_REAP_TIMEOUT = 1  # fixed bound on waiting for our killed CLI process
 VOLUME_REMOVE_TIMEOUT = 15
 VOLUME_BUSY_TIMEOUT = 10.0
 VOLUME_BUSY_RETRY_DELAY = 0.25
@@ -186,6 +187,24 @@ async def _cleanup_await(awaitable):
     except asyncio.CancelledError:
         await _track(task)
         return None
+
+
+async def _reap_process(process):
+    """Kill only this still-running CLI process and wait a bounded time.
+
+    ``command`` returns an ``asyncio.subprocess.Process``; lifecycle teardown
+    calls this after its ``remove_container`` attempt, so a failed removal
+    (for example a daemon outage) cannot leave that one client behind.
+    Callers run it via ``_cleanup_await`` under ``suppress(Exception)``, so
+    errors here never mask the lifecycle's original error or cancellation.
+    """
+    if process is None or process.returncode is not None:
+        return
+    process.kill()
+    try:
+        await asyncio.wait_for(process.wait(), PROCESS_REAP_TIMEOUT)
+    except TimeoutError:
+        pass
 
 
 def docker(*args, timeout=60):
@@ -922,6 +941,7 @@ class IsolatedWorkspace:
             await remove_volume(self.volume)
             await remove_volume(self.profile_volume)
             name = 'worker-bridge-seed-' + uuid.uuid4().hex
+            process = None
             try:
                 with bundle.open('rb') as stream:
                     process = await self.command(name, self.volume, 'seed', revision, stdin=stream,
@@ -936,6 +956,8 @@ class IsolatedWorkspace:
             finally:
                 with suppress(Exception):
                     await _cleanup_await(remove_container(name))
+                with suppress(Exception):
+                    await _cleanup_await(_reap_process(process))
         finally:
             if not handed_off:
                 # _run_sync already discarded temp on error/cancellation-after-thread.
@@ -957,6 +979,7 @@ class IsolatedWorkspace:
         archive = temp / 'snapshot.tar'
         extract_started = False
         extract_settled = False
+        process = None
         if startup_timeout is None:
             startup_timeout = CONTAINER_STARTUP_TIMEOUT
         if transfer_timeout is None:
@@ -1004,6 +1027,8 @@ class IsolatedWorkspace:
             finally:
                 with suppress(Exception):
                     await _cleanup_await(remove_container(name))
+                with suppress(Exception):
+                    await _cleanup_await(_reap_process(process))
             extract_started = True
             result = await _run_sync(extract_snapshot, archive, Path(destination),
                                      on_abandon=lambda: shutil.rmtree(temp, ignore_errors=True))
@@ -1045,6 +1070,7 @@ class IsolatedWorkspace:
         prepared = False
         marker = None
         created = False
+        process = None
         try:
             # Immutable inputs are prepared once into this archive; retries
             # above only re-run prepare/volume creation, never snapshot reads.
@@ -1100,6 +1126,8 @@ class IsolatedWorkspace:
         finally:
             with suppress(Exception):
                 await _cleanup_await(remove_container(name))
+            with suppress(Exception):
+                await _cleanup_await(_reap_process(process))
             if marker is not None:
                 # Keep the lock until cleanup finishes, even after cancellation.
                 await _cleanup_await(_remove_verify_volume(volume, marker, created))
@@ -1260,6 +1288,8 @@ class IsolatedAgent(OpenCode):
         finally:
             with suppress(Exception):
                 await _cleanup_await(remove_container(self.name))
+            with suppress(Exception):
+                await _cleanup_await(_reap_process(transport))
             self.workspace.active = None
 
     async def frame(self, data):

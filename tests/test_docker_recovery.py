@@ -3,6 +3,7 @@ import asyncio
 import io
 import json
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -59,6 +60,44 @@ class FakeTransport:
         if self.hang_wait:
             await asyncio.sleep(10)
         return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+        self.hang_wait = False
+
+
+class HungProcess:
+    """Asyncio-process double that exits only when this lifecycle signals it.
+
+    Mirrors the object returned by ``IsolatedWorkspace.command``: ``wait`` and
+    ``communicate`` stay pending while the (fake) Docker CLI is hung, e.g. on a
+    dead daemon, and only ``kill()`` on this exact object releases them.
+    No real Docker or OS process is involved.
+    """
+
+    def __init__(self):
+        self.stdout = asyncio.StreamReader(limit=iso.FRAME_LIMIT)
+        self.stdin = FakeStdin()
+        self.returncode = None
+        self.killed = False
+        self._exited = asyncio.Event()
+
+    def _exit(self, code):
+        if self.returncode is None:
+            self.returncode = code
+            self._exited.set()
+
+    async def wait(self):
+        await self._exited.wait()
+        return self.returncode
+
+    async def communicate(self):
+        await self._exited.wait()
+        return (b'', b'')
+
+    def kill(self):
+        self.killed = True
+        self._exit(-9)
 
 
 async def assert_settled(test):
@@ -320,6 +359,7 @@ class AgentStartupTests(unittest.IsolatedAsyncioTestCase):
                 agent.shutdown_timeout = 0.15
                 agent.teardown_timeout = 0.15
                 transport.hang_wait = True
+                transport.returncode = None
                 started = time.monotonic()
                 await asyncio.wait_for(agent.__aexit__(), 3)
                 self.assertLess(time.monotonic() - started, 2)
@@ -328,13 +368,32 @@ class AgentStartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(remove.await_count, 2)
             await assert_settled(self)
 
+    async def test_teardown_reaps_cli_when_remove_fails_during_outage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            transport = HungProcess()
+            transport.stdout.feed_data(b'{"kind":"ready"}\n')
+            workspace, agent = self.make_agent(temp, transport)
+            failing_remove = mock.AsyncMock(
+                side_effect=RuntimeError('cannot connect to the docker daemon'))
+            with mock.patch.object(iso, 'remove_container', new=failing_remove):
+                await agent.__aenter__()
+                agent.shutdown_timeout = 0.15
+                agent.teardown_timeout = 0.15
+                started = time.monotonic()
+                await asyncio.wait_for(agent.__aexit__(), 3)
+                self.assertLess(time.monotonic() - started, 2)
+            self.assertIsNone(workspace.active)
+            self.assertTrue(transport.killed)
+            self.assertIsNotNone(transport.returncode)
+            await assert_settled(self)
+
 
 class ExportPhaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_export_startup_timeout_before_first_byte(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = iso.IsolatedWorkspace(temp)
             stdout = asyncio.StreamReader(limit=iso.FRAME_LIMIT)
-            process = SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=0))
+            process = SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=0), returncode=0)
             workspace.command = mock.AsyncMock(return_value=process)
             with mock.patch.object(iso, 'remove_container', new=mock.AsyncMock()):
                 with self.assertRaisesRegex(TimeoutError, 'during startup'):
@@ -348,7 +407,7 @@ class ExportPhaseTests(unittest.IsolatedAsyncioTestCase):
             workspace = iso.IsolatedWorkspace(temp)
             data = tar_bytes({'a.txt': b'hello'})
             stdout = asyncio.StreamReader(limit=iso.FRAME_LIMIT)
-            process = SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=0))
+            process = SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=0), returncode=0)
             workspace.command = mock.AsyncMock(return_value=process)
 
             async def feed():
@@ -372,7 +431,7 @@ class ExportPhaseTests(unittest.IsolatedAsyncioTestCase):
             workspace = iso.IsolatedWorkspace(temp)
             stdout = asyncio.StreamReader(limit=iso.FRAME_LIMIT)
             stdout.feed_eof()
-            process = SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=1))
+            process = SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=1), returncode=1)
             workspace.command = mock.AsyncMock(return_value=process)
             failing_remove = mock.AsyncMock(side_effect=RuntimeError('container rm failed'))
             with mock.patch.object(iso, 'remove_container', new=failing_remove):
@@ -380,6 +439,51 @@ class ExportPhaseTests(unittest.IsolatedAsyncioTestCase):
                     await workspace._export(workspace.volume, Path(temp) / 'out',
                                             startup_timeout=2, transfer_timeout=2,
                                             teardown_timeout=0.5)
+            await assert_settled(self)
+
+    async def test_export_reaps_cli_when_remove_fails_during_outage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = iso.IsolatedWorkspace(temp)
+            process = HungProcess()
+            workspace.command = mock.AsyncMock(return_value=process)
+            failing_remove = mock.AsyncMock(
+                side_effect=RuntimeError('cannot connect to the docker daemon'))
+            started = time.monotonic()
+            with mock.patch.object(iso, 'remove_container', new=failing_remove):
+                with self.assertRaisesRegex(TimeoutError, 'during startup'):
+                    await workspace._export(workspace.volume, Path(temp) / 'out',
+                                            startup_timeout=0.15, transfer_timeout=0.5,
+                                            teardown_timeout=0.5)
+            self.assertLess(time.monotonic() - started, 3)
+            # Only our own hung CLI subprocess is signalled/reaped; the
+            # original export timeout above is not masked by the failed rm.
+            self.assertTrue(process.killed)
+            self.assertIsNotNone(process.returncode)
+            await assert_settled(self)
+
+    async def test_export_reaps_real_child_when_remove_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = iso.IsolatedWorkspace(temp)
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, '-c', 'import time; time.sleep(60)',
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+            workspace.command = mock.AsyncMock(return_value=process)
+            failing_remove = mock.AsyncMock(
+                side_effect=RuntimeError('cannot connect to the docker daemon'))
+            started = time.monotonic()
+            try:
+                with mock.patch.object(iso, 'remove_container', new=failing_remove):
+                    with self.assertRaisesRegex(TimeoutError, 'during startup'):
+                        await workspace._export(workspace.volume, Path(temp) / 'out',
+                                                startup_timeout=0.2, transfer_timeout=0.5,
+                                                teardown_timeout=0.5)
+                self.assertLess(time.monotonic() - started, 3)
+                self.assertIsNotNone(process.returncode)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
             await assert_settled(self)
 
 
@@ -394,7 +498,7 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
         stdout = asyncio.StreamReader(limit=iso.FRAME_LIMIT)
         stdout.feed_data(data)
         stdout.feed_eof()
-        return SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=0))
+        return SimpleNamespace(stdout=stdout, wait=mock.AsyncMock(return_value=0), returncode=0)
 
     async def test_verify_temporary_volume_busy_retry_preserves_result(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -444,11 +548,7 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
             workspace = self.make_workspace(temp)
             started = asyncio.Event()
 
-            async def hang():
-                await asyncio.Event().wait()
-                return 0
-
-            verify_process = SimpleNamespace(wait=hang, returncode=0)
+            verify_process = HungProcess()
 
             async def fake_command(name, volume, mode, *args, **kwargs):
                 started.set()
@@ -479,6 +579,82 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(volume_calls), 1)
             self.assertEqual({path.name for path in root.iterdir()}, {'snapshot', 'verify.log', iso.VERIFY_MARKER_DIRNAME})
             self.assertFalse(list((root / iso.VERIFY_MARKER_DIRNAME).iterdir()))
+            await assert_settled(self)
+
+    async def test_verify_cancellation_reaps_cli_when_remove_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshot = root / 'snapshot'
+            snapshot.mkdir()
+            (snapshot / 'a.txt').write_text('hello', encoding='utf-8')
+            workspace = self.make_workspace(temp)
+            started = asyncio.Event()
+            process = HungProcess()
+
+            async def fake_command(name, volume, mode, *args, **kwargs):
+                started.set()
+                return process
+
+            workspace.command = fake_command
+            volume_calls = []
+
+            def fake_docker(*args, **kwargs):
+                if args[:2] == ('volume', 'create'):
+                    return args[-1]
+                self.assertEqual(args[:2], ('volume', 'rm'))
+                volume_calls.append(args)
+                return ''
+
+            from worker_bridge.python_checks import RUNNER_VERSION
+            failing_remove = mock.AsyncMock(
+                side_effect=RuntimeError('cannot connect to the docker daemon'))
+            with mock.patch.object(iso, 'remove_container', new=failing_remove), \
+                    mock.patch.object(iso, 'docker', fake_docker), \
+                    mock.patch.object(iso, 'image_verifier_version', return_value=RUNNER_VERSION):
+                task = asyncio.create_task(
+                    workspace.verify(snapshot, ['custom-check'], 5, root / 'verify.log'))
+                await asyncio.wait_for(started.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+            self.assertTrue(process.killed)
+            self.assertIsNotNone(process.returncode)
+            self.assertEqual(len(volume_calls), 1)
+            self.assertFalse(list((root / iso.VERIFY_MARKER_DIRNAME).iterdir()))
+            await assert_settled(self)
+
+
+class SeedReapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_seed_cancellation_reaps_cli_when_remove_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = iso.IsolatedWorkspace(temp)
+            workspace.prepare = mock.AsyncMock()
+            workspace.require_stopped = mock.AsyncMock()
+            process = HungProcess()
+            started = asyncio.Event()
+
+            async def fake_command(name, volume, mode, *args, **kwargs):
+                started.set()
+                return process
+
+            workspace.command = fake_command
+
+            def fake_seed_bundle(trusted_base, bundle):
+                Path(bundle).write_bytes(b'bundle')
+                return 'rev123'
+
+            failing_remove = mock.AsyncMock(
+                side_effect=RuntimeError('cannot connect to the docker daemon'))
+            with mock.patch.object(iso, '_seed_bundle', fake_seed_bundle), \
+                    mock.patch.object(iso, 'remove_volume', new=mock.AsyncMock()), \
+                    mock.patch.object(iso, 'remove_container', new=failing_remove):
+                task = asyncio.create_task(workspace.initialize(temp))
+                await asyncio.wait_for(started.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+            self.assertTrue(process.killed)
+            self.assertIsNotNone(process.returncode)
             await assert_settled(self)
 
 
