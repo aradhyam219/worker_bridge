@@ -49,6 +49,11 @@ def register(path, *, replace=False):
     if os.environ.get('WORKER_BRIDGE_STARTUP_SLOTS'):
         settings.setdefault('env_vars', []).append('WORKER_BRIDGE_STARTUP_SLOTS')
     configured = tomllib.loads(existing).get('mcp_servers', {}).get(NAME)
+    if isinstance(configured, dict) and 'enabled' in configured:
+        # Codex may add enabled; preserve a boolean value exactly.
+        if not isinstance(configured['enabled'], bool):
+            raise ValueError('Existing registration is not a recognized Worker Bridge table')
+        settings['enabled'] = configured['enabled']
     if configured == settings:
         return destination
     if configured is not None and not replace:
