@@ -22,7 +22,13 @@ Before dispatch, define the observable outcome, a plausible way a passing test c
 
 Give the worker the desired behavior, relevant facts, edit boundaries, invariants, allowed checks and a clear stop condition. Ask for a concise handoff covering changed behavior, evidence, remaining uncertainty and any decision needed. Leave implementation choices to the worker within scope. For a risky change, give a separate reviewer the requirement and a failure to probe without presupposing the implementer's explanation.
 
-Before dispatch or resume, announce each worker's name or short ID, model, provider route, reasoning effort and assignment. Group simultaneous events. Report dispatch failures, outcomes, session availability and any stops with known reasons, including those discovered after reconnecting.
+### Keep the user oriented
+
+Give each worker a short, distinct name describing its job, such as `replay_guard` or `windows_install`. Keep that name tied to its worker ID across updates, corrections and handoffs. Name replacements distinctly and explain what they inherit. These are chat labels. Use real IDs for bridge calls.
+
+- Before launch or resume, announce the name, model, provider route, reasoning effort and expected result. Distinguish a planned dispatch from a confirmed start.
+- Report meaningful changes from normal waits. Show who is running, what changed and who is blocked or waiting for review. Group events in one update with one line per affected worker. Avoid extra polls for narration.
+- Report failures and stops with known reasons, including those discovered on reconnect. At completion, give the outcome, what verification established and whether the session can resume. Distinguish a worker finishing from the supervisor accepting the result.
 
 While workers run, advance independent checks or resolve decisions they need. Avoid shadowing their searches, duplicating their implementation or repeatedly reading unfinished diffs. When nothing independent remains, wait for events. Keep a short record of the current revision, owners, evidence, costs and open questions across long tasks. Update it when decisions change.
 

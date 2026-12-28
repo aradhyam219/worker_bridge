@@ -62,7 +62,7 @@ app = FastMCP('OpenRouter workers', instructions=(
     'Pass explicitly selected portable SKILL.md files via skill_files or adapted rules via skill_guidance. '
     'Verify the staged integration independently and commit it in the supervisor worktree. '
     'Promote an exact local commit only after user approval. Remote push requires separate user instructions. '
-    'Before launch or resume, tell the user the worker name, model, provider route, effort and assignment. '
+    'Give each worker a stable task-based name. Use it in updates through completion. Before launch or resume, announce the name, model, provider route, effort and assignment. '
     'Report its result, whether it can resume, and cancellation or termination reasons when known. '
     'Use worker_list after reconnecting.'))
 RUNS = RUNTIME / 'runs'
