@@ -103,10 +103,20 @@ fixture errors that the hosted runs did not show.
   path on restricted hosts. The same commit selection and no-follow
   assertions run on both.
 
-- [ ] Record the corrective push SHA, both Actions jobs and remaining
-  platform skips before proceeding to Windows release checks. Local
-  symlink creation was unavailable in three cleanup checks. Verify those
-  cases on a capable Windows runner.
+At `6f67562`, local Windows discovery passed 506 tests with 24 skips.
+All five scripted suites passed. In [run 5](https://github.com/aradhyam219/worker_bridge/actions/runs/52305443105),
+[Ubuntu](https://github.com/aradhyam219/worker_bridge/actions/runs/52305443105/job/161762504107)
+passed 529 tests with one NTFS skip and completed all integration steps.
+[Windows](https://github.com/aradhyam219/worker_bridge/actions/runs/52305443105/job/161762504563)
+passed the original three failures and ran the five symlink tests that
+local privileges prevented. It reported 510 passes, 19 skips and one
+new error. The preflight fixture could create the link but following its
+forward-slash relative target raised WinError 123 at `samefile`. Use the
+native outside path for the filesystem link as in the earlier passing
+Windows fixture. Keep the relative Git blob and verify both identities.
+
+- [ ] Confirm the privileged symlink case and subsequent Windows steps on
+  the next hosted run. Recheck Ubuntu against the same SHA.
 
 ### Anonymous Zen validation
 

@@ -126,7 +126,7 @@ class RepositoryPreflightTests(unittest.TestCase):
         target = '../outside-secret.txt'
         real_symlink = False
         try:
-            link.symlink_to(target)
+            link.symlink_to(outside)
         except OSError as error:
             if getattr(error, 'winerror', None) != 1314 and error.errno not in (
                     errno.EACCES, errno.EPERM):
