@@ -341,6 +341,245 @@ class ZenGatewayTests(unittest.TestCase):
                         self.assertEqual(broker.provider_error, expected)
                 pilot.assert_not_called()
 
+    def test_rejects_responses_with_no_valid_choice(self):
+        def packet(choices, **extra):
+            value = {'id': 'gen-no-choice', 'model': MODEL, 'choices': choices}
+            value.update(extra)
+            return value
+
+        def message_choice(**part):
+            return {'index': 0, 'message': part}
+
+        def delta_choice(**part):
+            return {'index': 0, 'delta': part}
+
+        usage = {'prompt_tokens': 1, 'completion_tokens': 0, 'total_tokens': 1, 'cost': 0}
+        json_cases = [
+            packet([]),
+            packet([{}]),
+            packet([{'index': 0, 'finish_reason': 'stop'}]),
+            packet([{'index': 0, 'message': {'role': 'assistant'}}]),
+            packet([{'index': 0, 'message': {}}]),
+            packet([{'index': 0, 'delta': {}}]),
+            packet(['shape-less']),
+            packet([message_choice(content=None)]),
+            packet([message_choice(content='')]),
+            packet([message_choice(content=123)]),
+            packet([message_choice(content=[])]),
+            packet([message_choice(content={})]),
+            packet([message_choice(refusal=None)]),
+            packet([message_choice(refusal='')]),
+            packet([message_choice(refusal=123)]),
+            packet([message_choice(content=None, tool_calls=None)]),
+            packet([message_choice(content=None, tool_calls=[])]),
+            packet([message_choice(content=None, tool_calls='call')]),
+            packet([message_choice(content=None, tool_calls={})]),
+            packet([message_choice(content=None, tool_calls=[{}])]),
+            packet([message_choice(content=None, tool_calls=['call'])]),
+            packet([message_choice(content=None, tool_calls=[{'index': 0}])]),
+            packet([message_choice(content=None,
+                                   tool_calls=[{'index': 0, 'function': {}}])]),
+            packet([message_choice(content=None, tool_calls=[
+                {'index': 0, 'function': {'name': '', 'arguments': ''}}])]),
+            packet([message_choice(content=None, function_call=None)]),
+            packet([message_choice(content=None, function_call={})]),
+            packet([message_choice(content=None, function_call='edit')]),
+            packet([message_choice(content=None,
+                                   function_call={'name': '', 'arguments': ''})]),
+        ]
+        sse_cases = [
+            [packet([], usage=usage)],
+            [packet([{}])],
+            [packet([{'index': 0, 'delta': {'role': 'assistant'}}])],
+            [packet([{}]), packet([], usage=usage)],
+            [packet([delta_choice(content=None)])],
+            [packet([delta_choice(content='')])],
+            [packet([delta_choice(content=123)])],
+            [packet([delta_choice(refusal='')])],
+            [packet([delta_choice(tool_calls=[])])],
+            [packet([delta_choice(tool_calls='call')])],
+            [packet([delta_choice(tool_calls=[{}])])],
+            [packet([delta_choice(tool_calls=[{'index': 0}])])],
+            [packet([delta_choice(content=None, tool_calls=[{}])])],
+            [packet([delta_choice(content='')]), packet([], usage=usage)],
+        ]
+        cases = [(FakeResponse(case), False) for case in json_cases] + \
+                [(sse_response(case), True) for case in sse_cases]
+        for outcome, stream in cases:
+            with self.subTest(choices=outcome.getvalue()[:80], stream=stream), \
+                    tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(
+                    directory, [outcome, FakeResponse(completion())])
+                with broker:
+                    status, result = self.post(broker, valid_body(stream=stream))
+                    self.assertEqual(status, 502)
+                    self.assertEqual(result['error']['message'],
+                                     'OpenCode Zen returned a malformed response')
+                    self.assertTrue(broker.replay_blocked)
+                    self.assertEqual(broker.records, {})
+                    self.assertEqual(len(opener.requests), 1)
+                    status, result = self.post(broker)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(result['error']['message'],
+                                     'OpenCode Zen response interrupted; replay blocked')
+                    self.assertEqual(len(opener.requests), 1)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(broker.records, {})
+                pilot.assert_not_called()
+
+    def test_preserves_valid_deltas_tool_calls_and_usage_trailer(self):
+        tool_call = {'id': 'call_1', 'type': 'function',
+                     'function': {'name': 'edit', 'arguments': '{}'}}
+        json_tool = {**completion(generation='gen-zen-tool'),
+                     'choices': [{'index': 0, 'finish_reason': 'tool_calls',
+                                  'message': {'role': 'assistant', 'content': None,
+                                              'tool_calls': [tool_call]}}]}
+        sse_tool_only = sse_response([
+            {'id': 'gen-sse-tool', 'model': MODEL,
+             'choices': [{'index': 0, 'delta': {'tool_calls': [{**tool_call, 'index': 0}]},
+                          'finish_reason': None}]},
+        ])
+        sse_incremental = sse_response([
+            {'id': 'gen-sse-inc', 'model': MODEL,
+             'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''},
+                          'finish_reason': None}]},
+            {'id': 'gen-sse-inc', 'model': MODEL,
+             'choices': [{'index': 0, 'delta': {'content': 'Do'}, 'finish_reason': None}]},
+            {'id': 'gen-sse-inc', 'model': MODEL,
+             'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+            {'id': 'gen-sse-inc', 'model': MODEL, 'choices': [],
+             'usage': {'prompt_tokens': 4, 'completion_tokens': 2,
+                       'total_tokens': 6, 'cost': 0}},
+        ])
+        sse_null_content_tool = sse_response([
+            {'id': 'gen-sse-null-tool', 'model': MODEL,
+             'choices': [{'index': 0,
+                          'delta': {'content': None,
+                                    'tool_calls': [{'index': 0, 'id': 'call_2',
+                                                    'type': 'function',
+                                                    'function': {'name': 'edit',
+                                                                 'arguments': ''}}]},
+                          'finish_reason': None}]},
+            {'id': 'gen-sse-null-tool', 'model': MODEL,
+             'choices': [{'index': 0,
+                          'delta': {'tool_calls': [
+                              {'index': 0, 'function': {'arguments': '{}'}}]},
+                          'finish_reason': 'tool_calls'}]},
+            {'id': 'gen-sse-null-tool', 'model': MODEL, 'choices': [],
+             'usage': {'prompt_tokens': 2, 'completion_tokens': 1,
+                       'total_tokens': 3, 'cost': 0}},
+        ])
+        json_function_call = {**completion(generation='gen-zen-func'),
+                              'choices': [{'index': 0, 'finish_reason': 'function_call',
+                                           'message': {'role': 'assistant', 'content': None,
+                                                       'function_call': {
+                                                           'name': 'edit',
+                                                           'arguments': '{}'}}}]}
+        json_refusal = {**completion(generation='gen-zen-refusal'),
+                        'choices': [{'index': 0, 'finish_reason': 'stop',
+                                     'message': {'role': 'assistant', 'content': None,
+                                                 'refusal': 'cannot help'}}]}
+        cases = [
+            ('json_tool_calls', FakeResponse(json_tool), False, 'gen-zen-tool'),
+            ('sse_tool_only', sse_tool_only, True, 'gen-sse-tool'),
+            ('sse_incremental_usage_trailer', sse_incremental, True, 'gen-sse-inc'),
+            ('sse_null_content_tool_delta', sse_null_content_tool, True, 'gen-sse-null-tool'),
+            ('json_function_call', FakeResponse(json_function_call), False, 'gen-zen-func'),
+            ('json_refusal', FakeResponse(json_refusal), False, 'gen-zen-refusal'),
+        ]
+        for name, outcome, stream, generation in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(directory, [outcome])
+                with broker:
+                    if stream:
+                        status, raw = self.post(broker, valid_body(stream=True), raw=True)
+                        self.assertEqual(status, 200, raw)
+                        self.assertIn('[DONE]', raw)
+                    else:
+                        status, result = self.post(broker, valid_body(stream=stream))
+                        self.assertEqual(status, 200)
+                        if generation == 'gen-zen-tool':
+                            self.assertEqual(
+                                result['choices'][0]['message']['tool_calls'], [tool_call])
+                        elif generation == 'gen-zen-func':
+                            self.assertEqual(
+                                result['choices'][0]['message']['function_call'],
+                                {'name': 'edit', 'arguments': '{}'})
+                        elif generation == 'gen-zen-refusal':
+                            self.assertEqual(
+                                result['choices'][0]['message']['refusal'], 'cannot help')
+                    self.assertFalse(broker.replay_blocked)
+                    self.assertEqual(len(opener.requests), 1)
+                    self.assertIn(generation, broker.records)
+                    if generation == 'gen-sse-inc':
+                        self.assertEqual(broker.records[generation]['usage']['total_tokens'], 6)
+                        self.assertEqual(broker.records[generation]['usage']['cost'], 0)
+                pilot.assert_not_called()
+
+    def test_usage_persistence_failure_blocks_replay_and_retains_record(self):
+        blocked = 'OpenCode Zen response interrupted; replay blocked'
+        failures = [
+            ('oserror', lambda directory: OSError('evidence disk failed')),
+            ('state_write', lambda directory: gateway.state_store.StateWriteError(
+                Path(directory) / 'usage.json', 'usage', 'evidence disk failed')),
+        ]
+        for name, make_error in failures:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(
+                    directory, [FakeResponse(completion()), FakeResponse(completion())])
+                with broker:
+                    with patch.object(gateway, 'write_usage',
+                                       side_effect=make_error(directory)):
+                        status, result = self.post(broker)
+                    self.assertEqual(status, 502)
+                    self.assertEqual(result['error']['message'], blocked)
+                    self.assertTrue(broker.replay_blocked)
+                    self.assertEqual(broker.provider_error, blocked)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(len(opener.requests), 1)
+                    row = broker.records['gen-zen-1']
+                    self.assertEqual(row['usage'], {'prompt_tokens': 11,
+                                                    'completion_tokens': 7,
+                                                    'total_tokens': 18, 'cost': 0})
+                    self.assertIsNone(row['key_fingerprint'])
+                    status, result = self.post(broker)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(result['error']['message'], blocked)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(len(opener.requests), 1)
+                    self.assertIn('gen-zen-1', broker.records)
+                    self.assertEqual(broker.provider_error, blocked)
+                pilot.assert_not_called()
+
+    def test_downstream_delivery_failure_blocks_replay(self):
+        def broken_end_headers(self):
+            raise BrokenPipeError('downstream closed')
+
+        with tempfile.TemporaryDirectory() as directory:
+            broker, opener, pilot = self.make_broker(
+                directory, [FakeResponse(completion()), FakeResponse(completion())])
+            with broker:
+                # Recording precedes end_headers in the Zen success path, so
+                # this scoped patch fails delivery after the record is kept.
+                with patch.object(broker.server.RequestHandlerClass,
+                                  'end_headers', broken_end_headers):
+                    with self.assertRaises(OSError):
+                        self.post(broker)
+                blocked = 'OpenCode Zen response interrupted; replay blocked'
+                self.assertTrue(broker.replay_blocked)
+                self.assertEqual(broker.provider_error, blocked)
+                self.assertEqual(broker.requests, 1)
+                self.assertEqual(len(opener.requests), 1)
+                self.assertEqual(broker.records['gen-zen-1']['usage']['total_tokens'], 18)
+                self.assertIn('gen-zen-1',
+                              gateway.read_usage(Path(directory) / 'usage.json'))
+                status, result = self.post(broker)
+                self.assertEqual(status, 400)
+                self.assertEqual(result['error']['message'], blocked)
+                self.assertEqual(len(opener.requests), 1)
+                self.assertEqual(broker.requests, 1)
+            pilot.assert_not_called()
+
     def test_proven_pre_send_and_explicit_zen_rejections_do_not_block(self):
         cases = [
             ('proven_pre_send',

@@ -1,6 +1,6 @@
 # Experimentation and technical debt
 
-**High priority: run the [paired benchmark pilot](PAIRED_BENCHMARK.md).** The pilot
+**Deferred to optimization work.** The [paired benchmark pilot](PAIRED_BENCHMARK.md)
 has not run. The historical trials measured worker costs. They cannot establish
 how much Codex usage delegation saves.
 
@@ -154,15 +154,103 @@ Run them from a configured source environment with OpenCode 2.4.5.
   original candidate and unrelated resources survive. This leaves the
   Docker daemon running.
 
-- [ ] Repeat both platforms' CI on the combined candidate. Verify Desktop
-  discovery separately from subprocess MCP discovery. Check upgrade with
-  populated project policies, sessions and billing ledgers.
+[Run 7](https://github.com/aradhyam219/worker_bridge/actions/runs/52352775983)
+at `87762c3` passed on Windows (542 passed, 7 skipped) and Ubuntu
+(540 passed, 9 skipped). The local Windows discovery run passed 537 of
+549 tests. Six Linux-only cases, one case-sensitive filesystem case and
+five privileged symlink cases skipped. Windows CI exercised the symlinks.
+The two manual probes above passed locally.
+
+The populated v1.1.0 upgrade exposed a registration failure. Codex had
+added `enabled = true`, which the bridge rejected during replacement.
+[Run 8](https://github.com/aradhyam219/worker_bridge/actions/runs/52354673392)
+at `29e080d` passed on Windows (550 passed, 7 skipped) and Ubuntu
+(548 passed, 9 skipped). Both ran the installed and native checks. Ubuntu
+also ran the Docker and offline dependency checks. The installed Windows
+launcher passed doctor and unpaid smoke, detected the saved credential
+and refreshed the existing registration. A new MCP process listed 28 tools
+and returned the intended project from the trusted installation directory.
+All 484 sampled status, session and billing files retained their original
+hashes. The registration tests cover enabled and disabled servers.
+
+On the same host, the disposable installed launcher rejected an individually
+blocked Zen model and continued to refuse it after consent revocation.
+The local discovery suite at `87762c3` covered signed policy updates,
+omitted fields, rejection of empty and all-skipped suites and use of
+candidate imports in the presence of an editable installation. The
+cleanup suite also refused damaged records and an interrupted journal.
+
+#### Local Windows exercises at `29e080d`
+
+These one-off checks used disposable repositories on the Windows host
+above. The crash and ownership probes used real OpenCode with a loopback
+provider. They are separate from CI.
+
+- With either setup or active lock held, a competing policy CLI process
+  failed without changing policy. A hard exit before primary replacement
+  preserved the original. An exit during backup refresh left a valid new
+  primary and the previous backup. Diagnose reported stale temporary
+  files. After a successful save, corrupting and explicitly restoring
+  status and usage recovered both synthetic generations byte for byte.
+  A backup can lag the primary after a crash. Reconcile billing before
+  restoring an older copy.
+- Cleanup rejected an NTFS junction, stale digest and partial ID list.
+  After killing the cleanup process following its first worktree removal,
+  a fresh preview selected only the survivor. Applying it retained the
+  ledger and the file outside the tree.
+- Killing OpenCode during session setup sent no task and allowed one
+  successful retry. Killing it after the upstream received a task caused
+  no replay. Injecting a wrong ACP model at initial open and resume
+  stopped the first process before the retry. Only one task per operation
+  reached the upstream with the selected model. The saved session survived.
+- A transfer through the recovery CLI preserved the candidate and ledger.
+  Only the new owner could resume. An external supervisor commit blocked
+  dispatch and the CLI reported both revisions. A separate old-base
+  integration with automatic revalidation imported both edits from the
+  combined checkout. The same check failed without the first edit.
+- Group waits renewed a five-second test lease for 12 seconds. Cancelling
+  one tree left its sibling active. Without renewal the sibling stopped.
+  Both compact and detailed responses were checked.
+- Killing the MCP server during active Docker verification left a marked
+  scratch volume. After restart, verification reclaimed it and passed on
+  the unchanged staged candidate. Unrelated resources survived. A separate
+  guest exited on controller disconnect, another stopped after 30 seconds
+  with stdin open and no heartbeat, and explicit cancellation stopped only
+  its target. All probe-owned volumes were released.
+
+The example dependency image was subsequently pinned by the local
+`policy execution` CLI and loaded in a fresh process at `21ba0a4`.
+The isolated verifier ran both tests from `/workspace` with no network.
+
+- [ ] Repeat Windows and Ubuntu CI on the final candidate. Confirm a fresh
+  Codex Desktop project session discovers the installed server. An MCP
+  subprocess handshake alone cannot establish Desktop discovery.
+- [ ] Restart a disposable Docker daemon during verification. The local
+  Docker Desktop daemon is shared and was left running.
 
 ### Anonymous Zen validation
 
 The offline CI test uses real OpenCode with a local upstream fixture. Live
 validation requires a network that permits Zen and a disposable, non-sensitive
 project with explicit consent for the selected model.
+
+On Windows the first native Big Pickle trial ended in HTTP 403. The three
+anonymous requests had no recorded IDs or usage. An empty request reproduced
+Cloudflare [error 1010](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/).
+A descriptive Worker Bridge User-Agent reached the endpoint's model validator.
+A fresh native arithmetic assignment at `21ba0a4` was cancelled after more than
+three minutes with no completed response. Both of its requests remain unpriced.
+No paid route was available in either fixture. Consent was revoked afterward.
+
+Real OpenCode with a local Zen endpoint sent duplicate task prompts after an
+interrupted stream or a wrong model, on both Windows native and Docker Desktop.
+The gateway now refuses further sends on ambiguous outcomes. At `39a7091`
+the six local interruption, mismatch and cancellation exercises each sent
+exactly one task, counting background traffic separately. The regression in
+`python -m tests.zen_project` also checks that an unresolved interruption
+blocks continuation after MCP restart. The scripted zero cost is fixture
+evidence only. Keep live checks open until the service returns a validated
+completion.
 
 For each target below, check service access, the returned model ID, tool
 continuation, zero cost, cancellation and interrupted streams. Confirm rejection
@@ -172,7 +260,7 @@ of paid routes, unrecognized aliases and unsupported protocols.
 - [ ] Linux Docker
 - [ ] Windows native
 - [ ] Windows Docker Desktop
-- [ ] Verify consent revocation and individual model blocks from an installed Windows launcher.
+- [x] Verify consent revocation and individual model blocks from an installed Windows launcher.
 
 ### Windows
 
@@ -183,23 +271,23 @@ of paid routes, unrecognized aliases and unsupported protocols.
 #### Pending validation for phases 1–3
 
 - [x] Complete a clean install and run the installed smoke test. See Windows follow-up above.
-- [ ] Refresh existing MCP registrations and confirm the server starts in the trusted installation directory.
+- [x] Refresh existing MCP registrations and confirm the server starts in the trusted installation directory.
 - [ ] With an editable install pointing elsewhere, confirm both worker and supervisor test the candidate checkout. Reject empty and all-skipped suites.
-- [ ] Confirm partial policy updates preserve omitted fields. In protected mode, reject unsigned relaxations and approvals for a different change.
+- [x] Confirm partial policy updates preserve omitted fields. In protected mode, reject unsigned relaxations and approvals for a different change.
 - [ ] With Docker Desktop, restart the supervisor and confirm the session retains its pinned image and rejects native fallback.
-- [ ] Confirm cancellation and disconnect both stop the worker process tree.
-- [ ] Transfer ownership and confirm only the new owner can resume work. Preserve pending changes and charges.
-- [ ] Move HEAD externally and confirm the supervisor reports drift before dispatch.
-- [ ] Exercise NTFS file locking and interrupted writes. Confirm competing writers cannot overwrite state and the last valid backup survives.
-- [ ] In a disposable project, corrupt a state record. Confirm recovery reports the damage and preserves billing history.
+- [x] Confirm cancellation and disconnect both stop the worker process tree.
+- [x] Transfer ownership and confirm only the new owner can resume work. Preserve pending changes and charges.
+- [x] Move HEAD externally and confirm the supervisor reports drift before dispatch.
+- [x] Exercise NTFS file locking and interrupted writes. Confirm competing writers cannot overwrite state and the last valid backup survives.
+- [x] In a disposable project, corrupt a state record. Confirm recovery reports the damage and preserves billing history.
 
 #### Pending validation for phases 4–7
 
-- [ ] **Windows / Python 3.11 launcher paths.** Run `preflight` from the installed launcher on a disposable repository. Confirm exit codes 0, 1, and 2. Confirm findings contain locations only. Confirm `--commit` scans the selected snapshot without opening worktree files.
+- [x] **Windows / Python 3.11 launcher paths.** Run `preflight` from the installed launcher on a disposable repository. Confirm exit codes 0, 1, and 2. Confirm findings contain locations only. Confirm `--commit` scans the selected snapshot without opening worktree files.
 - [ ] **Windows / new paths.** Confirm cache roots stay outside candidate checkouts on NTFS. Confirm cleanup paths resolve without following links. Confirm a reparse point inside a checkout blocks cleanup. Confirm bridge-owned parent and leaf naming matches bridge records.
 - [ ] **Windows / roles.** Exercise broker messages for system, user, assistant, tool, developer, and function roles. Confirm only supported text parts pass. Confirm unsupported content types and unsupported nested fields fail without forwarding. Confirm function tool definitions and function tool calls pass shape validation.
-- [ ] **Windows / dependencies.** Stage the pinned example wheel on Windows. Build the derived image through Docker Desktop. Run the baked dependency test with no container network. Pin the derived image through the local policy CLI. Confirm the nonroot guest contract still holds.
-- [ ] **Windows / locks.** Run cleanup preview and apply in a disposable project. Confirm setup and active locks serialize the work. Confirm a stale digest refuses removal. Confirm exact preview ids are required for id-based apply. Confirm damaged records and an interrupted journal block the plan. Confirm accounting records remain after worktree removal.
+- [x] **Windows / dependencies.** Stage the pinned example wheel on Windows. Build the derived image through Docker Desktop. Run the baked dependency test with no container network. Pin the derived image through the local policy CLI. Confirm the nonroot guest contract still holds.
+- [x] **Windows / locks.** Run cleanup preview and apply in a disposable project. Confirm setup and active locks serialize the work. Confirm a stale digest refuses removal. Confirm exact preview ids are required for id-based apply. Confirm damaged records and an interrupted journal block the plan. Confirm accounting records remain after worktree removal.
 - [ ] **Windows / waits.** Confirm the default wait returns compact progress within a typical client timeout. Confirm per-chat deltas advance only after a successful wait. Confirm a cancelled wait leaves the baseline unchanged. Confirm unresolved charges remain visible in the next delta. Confirm `detailed=true` returns full detail on demand.
 - [ ] **Windows / cancellation.** Start dispatch beside a healthy worker. Interrupt the dispatch call. Confirm failed dispatch cleanup finishes without abandoning a started mutation. Confirm cancellation of a group wait interrupts owned work. Confirm guest watchdog cleanup after a real disconnect.
 

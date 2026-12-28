@@ -95,6 +95,36 @@ def _zen_usage(usage):
     return result
 
 
+def _zen_valid_choice(choice):
+    """Shaped only by non-empty text/refusal or a structured call."""
+    if not isinstance(choice, dict):
+        return False
+
+    def structured(payload):
+        return isinstance(payload, dict) and any(
+            isinstance(payload.get(key), str) and payload[key]
+            for key in ('name', 'arguments'))
+
+    for field in ('message', 'delta'):
+        part = choice.get(field)
+        if not isinstance(part, dict):
+            continue
+        for text_field in ('content', 'refusal'):
+            if isinstance(part.get(text_field), str) and part[text_field]:
+                return True
+        calls = part.get('tool_calls')
+        if isinstance(calls, list) and calls and all(
+                isinstance(call, dict) for call in calls):
+            for call in calls:
+                if structured(call.get('function')) \
+                        or structured(call.get('function_call')) \
+                        or (isinstance(call.get('id'), str) and call['id']):
+                    return True
+        if structured(part.get('function_call')):
+            return True
+    return False
+
+
 def _zen_response(response, content_type, model):
     """Validate the entire anonymous reply before forwarding any tool calls."""
     limit = 8 * 1024 * 1024
@@ -102,6 +132,7 @@ def _zen_response(response, content_type, model):
     if not stream and content_type != 'application/json':
         raise _ZenMalformed('unexpected content type')
     generation = None
+    saw_valid_choice = False
     usage = {'cost': 0}
     payload = bytearray()
     while True:
@@ -116,7 +147,7 @@ def _zen_response(response, content_type, model):
                 raise _ZenMalformed('unexpected event')
             line = line[5:].strip()
             if line == b'[DONE]':
-                if generation is None:
+                if generation is None or not saw_valid_choice:
                     raise _ZenMalformed('empty completion')
                 payload.extend(b'\n')
                 break
@@ -132,7 +163,11 @@ def _zen_response(response, content_type, model):
             if field in packet and (type(packet[field]) not in (int, float) or packet[field] != 0):
                 raise _ZenMalformed('nonzero cost')
         usage.update(_zen_usage(packet.get('usage')))
+        if any(_zen_valid_choice(choice) for choice in packet['choices']):
+            saw_valid_choice = True
         if not stream:
+            if not saw_valid_choice:
+                raise _ZenMalformed('no valid choice')
             break
     return generation, usage, payload
 
@@ -807,11 +842,24 @@ class LiveGateway:
                                               ambiguous=True)
                             self.reply(502, {'error': {'message': message}})
                             return
-                        record(generation, usage, ZEN_ROUTE, length, output_tokens, diagnostics)
-                        self.send_response(response.status)
-                        self.send_header('Content-Type', content_type)
-                        self.end_headers()
-                        self.wfile.write(payload)
+                        downstream_started = False
+                        try:
+                            record(generation, usage, ZEN_ROUTE, length,
+                                   output_tokens, diagnostics)
+                            downstream_started = True
+                            self.send_response(response.status)
+                            self.send_header('Content-Type', content_type)
+                            self.end_headers()
+                            self.wfile.write(payload)
+                        except (OSError, ValueError, RecursionError,
+                                http.client.HTTPException):
+                            message = failure(blocked_message, ambiguous=True)
+                            if not downstream_started:
+                                try:
+                                    self.reply(502, {'error': {'message': message}})
+                                except (OSError, ValueError,
+                                        http.client.HTTPException):
+                                    pass
                         return
 
                     stream = content_type == 'text/event-stream'
