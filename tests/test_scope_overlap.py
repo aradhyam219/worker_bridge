@@ -213,6 +213,35 @@ class ScopeOverlapTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(result['warning']), 400)
         self.assertLess(len(json.dumps(result)), 4000)
 
+    async def test_case_differing_duplicates_in_one_scope_are_rejected(self):
+        self.seed_worker()
+        before = self.snapshot_runs()
+        for paths in (['App.py', 'app.py'], ['SRC/', 'src/'],
+                      ['Src/Pkg/Mod.py', 'src/pkg/mod.py']):
+            with self.subTest(paths=paths):
+                with self.assertRaisesRegex(ValueError, 'distinct Windows names'):
+                    await self.check(paths)
+        self.assertEqual(self.snapshot_runs(), before)
+
+    async def test_case_insensitive_directory_overlap_and_siblings(self):
+        directory_worker = self.seed_worker(edit_paths=('src/Pkg/',))
+        file_worker = self.seed_worker(edit_paths=('src/App.py',))
+        # Directory-to-directory same/parent differing only by case.
+        result = await self.check(['SRC/PKG/'])
+        self.assertEqual(
+            {(row['worker_id'], row['existing_path'], row['relation'])
+             for row in result['overlaps']},
+            {(directory_worker, 'src/Pkg/', 'same')})
+        result = await self.check(['SRC/'])
+        self.assertEqual(
+            {(row['worker_id'], row['existing_path'], row['relation'])
+             for row in result['overlaps']},
+            {(directory_worker, 'src/Pkg/', 'parent'),
+             (file_worker, 'src/App.py', 'parent')})
+        # Case-variant siblings/string prefixes are not overlaps.
+        self.assertFalse((await self.check(['SRC/PKG2/App.py']))['overlap'])
+        self.assertFalse((await self.check(['SRC/APP.PY.BAK']))['overlap'])
+
     async def test_check_scope_validates_without_mutation(self):
         self.seed_worker()
         before = self.snapshot_runs()
@@ -278,6 +307,9 @@ class PureRelationTests(unittest.TestCase):
         self.assertIsNone(git_project.scope_relation('src/', 'src2/app.py'))
         self.assertIsNone(git_project.scope_relation('src/a.py', 'src/b.py'))
         self.assertEqual(git_project.scope_relation('SRC/', 'src/a.py'), 'parent')
+        self.assertIsNone(git_project.scope_relation('SRC2/', 'src/'))
+        self.assertIsNone(git_project.scope_relation('SRC/PKG2/mod.py', 'src/pkg/mod.py'))
+        self.assertIsNone(git_project.scope_relation('SRC/APP.PY', 'src/app.py.bak'))
 
 
 if __name__ == '__main__':
