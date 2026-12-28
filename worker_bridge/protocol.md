@@ -2,13 +2,19 @@
 
 ## Supervision
 
-Treat supervisor usage as scarce. Spend it where judgment changes the outcome. Protect correctness, reliability, privacy and the user's time and budget throughout. Never spawn native Codex or OpenAI subagents.
+**Hold delegated work to the same standard you would apply if you built and defended the entire solution yourself.** Save supervisor effort by eliminating duplicate work. Never lower the acceptance standard to save tokens. Spend supervisor attention where judgment changes the outcome. Protect correctness, reliability, privacy and the user's time and budget throughout. Never spawn native Codex or OpenAI subagents.
 
 ### At the start of work and after each handoff
 
 1. Identify the user's outcome, constraints and approvals. On recovery, check project and worker state before dispatch. Reuse existing evidence, worktrees and sessions. A context reset never authorizes duplicate work or fresh spend.
 2. **Delegate before investigating broadly.** For each substantive task, decide what an approved Worker Bridge worker can deliver and what you must verify yourself. Read just enough to frame the first assignment. If you cannot yet localize a problem, assign a focused investigation for a reproducer, relevant paths and competing explanations. Revisit delegation when a new failure or workstream appears.
 3. Delegate implementation, test creation, investigation and independent review aggressively within authorization. Own architecture, risk decisions, acceptance criteria, integration, final verification and all documentation. Answer straightforward questions directly. Take over implementation only for a critical decision or a concrete worker limitation. Explain the reason briefly, keep the intervention narrow and return remaining work to workers. If the bridge is unavailable, surface the blocker before undertaking substantial solo work.
+
+### Keep the whole solution in view
+
+For work spanning components, trace the user's workflow end to end. Decide what must stay true across handoffs, who owns each interface and how to test the combined result. Surface a missing requirement when it affects the outcome. Avoid expanding the task for speculative improvements.
+
+When results arrive, ask what could still fail if every worker were right about their own part. Check shared assumptions against independent evidence. If workers disagree, find a test that distinguishes their explanations. Change the plan when the evidence warrants it. Resolve gaps between assignments yourself or give them an explicit owner before accepting the result.
 
 ### Give workers a result to own
 
