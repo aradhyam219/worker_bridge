@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,6 +57,54 @@ class ValidatorTests(unittest.TestCase):
     def test_valid_text_and_tool_flow(self):
         body = valid_body()
         self.assertIs(validate_chat_payload(body), body)
+
+    def test_all_six_roles_accept_valid_text(self):
+        for role in ('system', 'user', 'assistant', 'tool', 'developer', 'function'):
+            for content in ('plain text', [{'type': 'text', 'text': 'text part'}]):
+                with self.subTest(role=role, content_type=type(content).__name__):
+                    body = valid_body()
+                    message = {'role': role, 'content': content}
+                    if role == 'function':
+                        message['name'] = 'read'
+                    if role == 'tool':
+                        message['tool_call_id'] = 'call_1'
+                    body['messages'] = [message]
+                    self.assertIs(validate_chat_payload(body), body)
+
+    def test_developer_and_function_reject_nested_and_nontext(self):
+        # General shapes are already covered for other roles in
+        # test_malicious_payloads_refused_without_leaking_values and
+        # test_reasoning_details_refused_without_leaking_values.
+        cases = [
+            ('nested_text_part_field',
+             {'content': [{'type': 'text', 'text': 'ok',
+                           'image_url': {'url': SECRET}}]},
+             'unsupported_content_field', 'messages[0].content[0].image_url'),
+            ('nontext_part_type',
+             {'content': [{'type': 'image_url', 'image_url': {'url': SECRET}}]},
+             'unsupported_content_type', 'messages[0].content[0].type'),
+            ('nontext_content', {'content': 42},
+             'invalid_field', 'messages[0].content'),
+            ('reasoning_details',
+             {'reasoning_details': [{'type': 'reasoning.text', 'text': SECRET}]},
+             'unsupported_message_field', 'messages[0].reasoning_details'),
+        ]
+        for role in ('developer', 'function'):
+            for name, changes, code, field in cases:
+                with self.subTest(role=role, name=name):
+                    body = valid_body()
+                    message = {'role': role, 'content': 'ok'}
+                    if role == 'function':
+                        message['name'] = 'read'
+                    message.update(changes)
+                    body['messages'] = [message]
+                    with self.assertRaises(PayloadRejected) as raised:
+                        validate_chat_payload(body)
+                    error = raised.exception
+                    self.assertEqual(error.code, code)
+                    self.assertEqual(error.field, field)
+                    self.assertNotIn(SECRET, str(error))
+                    self.assertNotIn(SECRET, error.field)
 
     def test_ignored_routing_fields_pass_for_gateway_stripping(self):
         body = valid_body()
@@ -242,89 +291,96 @@ class GatewayForwardingTests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=5) as response:
             return json.loads(response.read())
 
+    def live_broker(self, answer):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        evidence = Path(stack.enter_context(tempfile.TemporaryDirectory())) / 'usage.json'
+        fake = stack.enter_context(ScriptedProvider(answer, cost=.001))
+        original = fake.server.RequestHandlerClass
+
+        class Handler(original):
+            def do_GET(self):
+                if self.path == '/key':
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'data': {
+                        'limit': None, 'limit_reset': None, 'limit_remaining': None,
+                        'usage': 0}}).encode())
+                else:
+                    super().do_GET()
+
+        fake.server.RequestHandlerClass = Handler
+        stack.enter_context(patch.object(gateway, 'ORIGIN', fake.url.removesuffix('/v1')))
+        stack.enter_context(patch.object(gateway, 'pilot_key', return_value='fixture-key'))
+        broker = stack.enter_context(gateway.LiveGateway(evidence, MODEL, ROUTE, 'high'))
+        return broker, fake
+
     def test_refused_before_forwarding_and_valid_payload_forwarded(self):
-        with tempfile.TemporaryDirectory() as directory:
-            evidence = Path(directory) / 'usage.json'
-            with ScriptedProvider(lambda _: {'role': 'assistant', 'content': 'Done'}, cost=.001) as fake:
-                original = fake.server.RequestHandlerClass
+        broker, fake = self.live_broker(
+            lambda _: {'role': 'assistant', 'content': 'Done'})
 
-                class Handler(original):
-                    def do_GET(self):
-                        if self.path == '/key':
-                            self.send_response(200)
-                            self.end_headers()
-                            self.wfile.write(json.dumps({'data': {
-                                'limit': None, 'limit_reset': None, 'limit_remaining': None,
-                                'usage': 0}}).encode())
-                        else:
-                            super().do_GET()
+        blocked = valid_body()
+        blocked['messages'] = [{'role': 'user', 'content': [
+            {'type': 'image_url',
+             'image_url': {'url': 'https://evil.invalid/' + SECRET}}]}]
+        del blocked['tools']
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.post(broker, blocked)
+        detail = raised.exception.read().decode()
+        raised.exception.close()
+        self.assertEqual(raised.exception.code, 400)
+        self.assertEqual(json.loads(detail)['error']['code'],
+                         'unsupported_content_type')
+        self.assertEqual(json.loads(detail)['error']['field'],
+                         'messages[0].content[0].type')
+        self.assertNotIn(SECRET, detail)
+        self.assertNotIn('evil.invalid', detail)
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(broker.requests, 0)
 
-                fake.server.RequestHandlerClass = Handler
-                with patch.object(gateway, 'ORIGIN', fake.url.removesuffix('/v1')), \
-                        patch.object(gateway, 'pilot_key', return_value='fixture-key'):
-                    with gateway.LiveGateway(evidence, MODEL, ROUTE, 'high') as broker:
-                        blocked = valid_body()
-                        blocked['messages'] = [{'role': 'user', 'content': [
-                            {'type': 'image_url',
-                             'image_url': {'url': 'https://evil.invalid/' + SECRET}}]}]
-                        del blocked['tools']
-                        with self.assertRaises(urllib.error.HTTPError) as raised:
-                            self.post(broker, blocked)
-                        detail = raised.exception.read().decode()
-                        raised.exception.close()
-                        self.assertEqual(raised.exception.code, 400)
-                        self.assertEqual(json.loads(detail)['error']['code'],
-                                         'unsupported_content_type')
-                        self.assertEqual(json.loads(detail)['error']['field'],
-                                         'messages[0].content[0].type')
-                        self.assertNotIn(SECRET, detail)
-                        self.assertNotIn('evil.invalid', detail)
-                        self.assertEqual(fake.requests, [])
-                        self.assertEqual(broker.requests, 0)
+        payload = valid_body()
+        payload['provider'] = {'only': ['other'], 'data_collection': 'allow'}
+        payload['preset'] = SECRET
+        payload['web_search_options'] = {'search_context_size': 'high'}
+        payload['plugins'] = [{'id': 'web-search'}]
+        payload.pop('tool_choice')
+        payload['stream'] = False
+        result = self.post(broker, payload)
+        self.assertEqual(result['choices'][0]['message']['content'], 'Done')
+        self.assertEqual(len(fake.requests), 1)
+        forwarded = fake.requests[0]
+        self.assertEqual(forwarded['provider']['only'], [ROUTE])
+        self.assertEqual(forwarded['provider']['data_collection'], 'deny')
+        self.assertEqual(forwarded['reasoning'], {'effort': 'high'})
+        self.assertEqual(forwarded['usage'], {'include': True})
+        self.assertEqual(forwarded['max_tokens'], 128)
+        self.assertNotIn('preset', forwarded)
+        self.assertNotIn('web_search_options', forwarded)
+        self.assertNotIn('plugins', forwarded)
+        self.assertNotIn(SECRET, json.dumps(forwarded['provider']))
+        self.assertIn('https://example.invalid/a?x=' + SECRET,
+                      json.dumps(forwarded['messages']))
+        self.assertEqual(forwarded['messages'][2]['reasoning_details'],
+                         payload['messages'][2]['reasoning_details'])
+        self.assertEqual(forwarded['messages'][2]['reasoning'],
+                         payload['messages'][2]['reasoning'])
+        self.assertEqual(forwarded['messages'][2]['tool_calls'],
+                         payload['messages'][2]['tool_calls'])
+        self.assertEqual(forwarded['messages'][3],
+                         payload['messages'][3])
+        self.assertEqual(broker.requests, 1)
 
-                        payload = valid_body()
-                        payload['provider'] = {'only': ['other'], 'data_collection': 'allow'}
-                        payload['preset'] = SECRET
-                        payload['web_search_options'] = {'search_context_size': 'high'}
-                        payload['plugins'] = [{'id': 'web-search'}]
-                        payload.pop('tool_choice')
-                        payload['stream'] = False
-                        result = self.post(broker, payload)
-                        self.assertEqual(result['choices'][0]['message']['content'], 'Done')
-                        self.assertEqual(len(fake.requests), 1)
-                        forwarded = fake.requests[0]
-                        self.assertEqual(forwarded['provider']['only'], [ROUTE])
-                        self.assertEqual(forwarded['provider']['data_collection'], 'deny')
-                        self.assertEqual(forwarded['reasoning'], {'effort': 'high'})
-                        self.assertEqual(forwarded['usage'], {'include': True})
-                        self.assertEqual(forwarded['max_tokens'], 128)
-                        self.assertNotIn('preset', forwarded)
-                        self.assertNotIn('web_search_options', forwarded)
-                        self.assertNotIn('plugins', forwarded)
-                        self.assertNotIn(SECRET, json.dumps(forwarded['provider']))
-                        self.assertIn('https://example.invalid/a?x=' + SECRET,
-                                      json.dumps(forwarded['messages']))
-                        self.assertEqual(forwarded['messages'][2]['reasoning_details'],
-                                         payload['messages'][2]['reasoning_details'])
-                        self.assertEqual(forwarded['messages'][2]['reasoning'],
-                                         payload['messages'][2]['reasoning'])
-                        self.assertEqual(forwarded['messages'][2]['tool_calls'],
-                                         payload['messages'][2]['tool_calls'])
-                        self.assertEqual(forwarded['messages'][3],
-                                         payload['messages'][3])
-                        self.assertEqual(broker.requests, 1)
-
-                        blocked = valid_body()
-                        blocked['fetch'] = {'url': 'https://evil.invalid/' + SECRET}
-                        with self.assertRaises(urllib.error.HTTPError) as raised:
-                            self.post(broker, blocked)
-                        detail = raised.exception.read().decode()
-                        raised.exception.close()
-                        self.assertEqual(raised.exception.code, 400)
-                        self.assertEqual(json.loads(detail)['error']['code'], 'unsupported_field')
-                        self.assertNotIn(SECRET, detail)
-                        self.assertEqual(len(fake.requests), 1)
-                        self.assertEqual(broker.requests, 1)
+        blocked = valid_body()
+        blocked['fetch'] = {'url': 'https://evil.invalid/' + SECRET}
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.post(broker, blocked)
+        detail = raised.exception.read().decode()
+        raised.exception.close()
+        self.assertEqual(raised.exception.code, 400)
+        self.assertEqual(json.loads(detail)['error']['code'], 'unsupported_field')
+        self.assertNotIn(SECRET, detail)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(broker.requests, 1)
 
     def test_tool_continuation_round_trip_and_mutation_refused_before_upstream(self):
         reasoning_details = copy.deepcopy(valid_body()['messages'][2]['reasoning_details'])
@@ -407,6 +463,43 @@ class GatewayForwardingTests(unittest.TestCase):
                         self.assertEqual(forwarded['messages'][2],
                                          continuation['messages'][2])
                         self.assertEqual(broker.requests, 2)
+
+    def test_developer_and_function_roles_forwarded_and_refused_before_upstream(self):
+        broker, fake = self.live_broker(
+            lambda _: {'role': 'assistant', 'content': 'Done'})
+        refused = [
+            ('developer', {'role': 'developer', 'content': [
+                {'type': 'text', 'text': 'ok', 'image_url': {'url': SECRET}}]},
+             'unsupported_content_field', 'messages[0].content[0].image_url'),
+            ('function', {'role': 'function', 'name': 'read', 'content': 42},
+             'invalid_field', 'messages[0].content'),
+        ]
+        for role, message, code, field in refused:
+            with self.subTest(role=role, field=field):
+                payload = {'model': MODEL, 'messages': [message], 'stream': False}
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self.post(broker, payload)
+                detail = raised.exception.read().decode()
+                raised.exception.close()
+                self.assertEqual(raised.exception.code, 400)
+                error = json.loads(detail)['error']
+                self.assertEqual(error['code'], code)
+                self.assertEqual(error['field'], field)
+                self.assertNotIn(SECRET, detail)
+                self.assertEqual(fake.requests, [])
+                self.assertEqual(broker.requests, 0)
+
+        for role in ('developer', 'function'):
+            with self.subTest(role=role, name='valid_text_forwarded'):
+                message = {'role': role, 'content': 'valid text'}
+                if role == 'function':
+                    message['name'] = 'read'
+                payload = {'model': MODEL, 'messages': [message], 'stream': False}
+                result = self.post(broker, payload)
+                self.assertEqual(result['choices'][0]['message']['content'], 'Done')
+                self.assertEqual(fake.requests[-1]['messages'], [message])
+        self.assertEqual(len(fake.requests), 2)
+        self.assertEqual(broker.requests, 2)
 
 
 if __name__ == '__main__':
