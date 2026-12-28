@@ -46,7 +46,9 @@ from pydantic import BaseModel
 
 app = FastMCP('OpenRouter workers', instructions=(
     'While Worker Bridge is connected or in use, begin every user-facing assistant message with the exact first line Worker Bridge Active. '
-    'Use project_status to discover the opted-in repository. Read worker_protocol before first delegation or integration. Use worker_models to present model and route options. '
+    'Use project_status to discover the opted-in repository. Read worker_protocol before substantive work and after context loss. '
+    'Delegate investigation, implementation, tests and review to approved Worker Bridge workers early. Never spawn native subagents. '
+    'Own decisions, documentation, integration and independent verification. Use worker_models to present model and route options. '
     'Confirm the first model selection with the user. Decide each worker launch yourself within agreed limits. '
     'Use as many workers as distinct assignments justify. Reassess as findings arrive and redirect or cancel when useful. '
     'Watch worker spend during bounded waits. Notify near and at each $5 milestone. '
