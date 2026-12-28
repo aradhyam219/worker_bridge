@@ -44,10 +44,12 @@ def register(path, *, replace=False):
     if not SOURCE:
         settings['args'].insert(0, '-I')
         settings['env'] = {'WORKER_BRIDGE_HOME': HOME.as_posix()}
-    if sys.platform == 'linux':
-        settings['env_vars'] = ['OPENROUTER_API_KEY']
-    if os.environ.get('WORKER_BRIDGE_STARTUP_SLOTS'):
-        settings.setdefault('env_vars', []).append('WORKER_BRIDGE_STARTUP_SLOTS')
+    base_env_vars = ['OPENROUTER_API_KEY'] if sys.platform == 'linux' else []
+    slots_env_vars = [*base_env_vars, 'WORKER_BRIDGE_STARTUP_SLOTS']
+    current_env_vars = (slots_env_vars if os.environ.get('WORKER_BRIDGE_STARTUP_SLOTS')
+                        else base_env_vars)
+    if current_env_vars:
+        settings['env_vars'] = current_env_vars
     configured = tomllib.loads(existing).get('mcp_servers', {}).get(NAME)
     if isinstance(configured, dict) and 'enabled' in configured:
         # Codex may add enabled; preserve a boolean value exactly.
@@ -63,8 +65,13 @@ def register(path, *, replace=False):
         args = configured.get('args', [])
         if isinstance(args, list) and args[:1] == ['-I']:
             args = args[1:]
+        known_env_vars = tuple(value for value in (base_env_vars, slots_env_vars) if value)
+        existing_env_vars = configured.get('env_vars')
+        env_vars_recognized = existing_env_vars in known_env_vars or (
+            existing_env_vars is None and not base_env_vars)
         if (not isinstance(args, list) or args[:3] != ['-m', 'worker_bridge.server', '--project']
-                or len(args) != 4 or set(configured) - set(settings) - {'env'}):
+                or len(args) != 4 or set(configured) - set(settings) - {'env', 'env_vars'}
+                or not env_vars_recognized):
             raise ValueError('Existing registration is not a recognized Worker Bridge table')
         matches = list(re.finditer(r'(?m)^\[mcp_servers\.openrouter_workers\][ \t]*\r?$', existing))
         if len(matches) != 1:

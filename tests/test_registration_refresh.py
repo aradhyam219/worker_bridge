@@ -33,7 +33,7 @@ class RegistrationRefreshTests(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         os.environ.pop('WORKER_BRIDGE_STARTUP_SLOTS', None)
 
-    def _register(self, *, source=False, replace=False):
+    def _register(self, *, source=False, replace=False, platform=None):
         patches = [
             mock.patch.object(register_module, 'require_active_release', lambda: None),
             mock.patch.object(register_module, 'identify', lambda path: (self.project, 'key')),
@@ -43,14 +43,16 @@ class RegistrationRefreshTests(unittest.TestCase):
             mock.patch.object(register_module, 'RUNTIME', self.runtime),
             mock.patch.object(register_module, 'SOURCE', source),
         ]
+        if platform is not None:
+            patches.append(mock.patch.object(sys, 'platform', platform))
         with ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)
             return register_module.register(self.project, replace=replace)
 
-    def _fresh(self, *, source=False):
+    def _fresh(self, *, source=False, platform=None):
         self.destination.unlink(missing_ok=True)
-        self._register(source=source)
+        self._register(source=source, platform=platform)
 
     def _mutate(self, *, enabled=None, stale=False, extra=''):
         text = self.destination.read_text(encoding='utf-8')
@@ -72,6 +74,23 @@ class RegistrationRefreshTests(unittest.TestCase):
     def _entry(self):
         return tomllib.loads(self.destination.read_text(encoding='utf-8'))[
             'mcp_servers']['openrouter_workers']
+
+    def _set_env_vars(self, toml_value):
+        text = self.destination.read_text(encoding='utf-8')
+        line = f'env_vars = {toml_value}\n'
+        if re.search(r'(?m)^env_vars = .*$', text):
+            text = re.sub(r'(?m)^env_vars = .*$', line.rstrip('\n'), text, count=1)
+        else:
+            header = '[mcp_servers.openrouter_workers]\n'
+            text = text.replace(header, header + line, 1)
+        self.destination.write_text(text, encoding='utf-8')
+        return self.destination.read_bytes()
+
+    def _assert_env_vars(self, expected):
+        if expected is None:
+            self.assertNotIn('env_vars', self._entry())
+        else:
+            self.assertEqual(self._entry()['env_vars'], expected)
 
     def test_replace_preserves_enabled_true_and_updates_stale_registration(self):
         self._fresh()
@@ -140,6 +159,65 @@ class RegistrationRefreshTests(unittest.TestCase):
         entry = self._entry()
         self.assertNotIn('enabled', entry)
         self.assertEqual(entry['command'], Path(sys.executable).as_posix())
+
+    def test_replace_refreshes_platform_env_vars(self):
+        # (platform, slots before, env_vars before, slots after, env_vars after, enabled)
+        cases = [
+            ('win32', True, ['WORKER_BRIDGE_STARTUP_SLOTS'], False, None, 'true'),
+            ('win32', False, None, True, ['WORKER_BRIDGE_STARTUP_SLOTS'], 'false'),
+            ('linux', True, ['OPENROUTER_API_KEY', 'WORKER_BRIDGE_STARTUP_SLOTS'],
+             False, ['OPENROUTER_API_KEY'], 'true'),
+            ('linux', False, ['OPENROUTER_API_KEY'], True,
+             ['OPENROUTER_API_KEY', 'WORKER_BRIDGE_STARTUP_SLOTS'], 'true'),
+        ]
+        for platform, slots_before, before, slots_after, after, enabled in cases:
+            with self.subTest(platform=platform, slots_before=slots_before):
+                os.environ.pop('WORKER_BRIDGE_STARTUP_SLOTS', None)
+                if slots_before:
+                    os.environ['WORKER_BRIDGE_STARTUP_SLOTS'] = '4'
+                self._fresh(platform=platform)
+                self._assert_env_vars(before)
+                if slots_after:
+                    os.environ['WORKER_BRIDGE_STARTUP_SLOTS'] = '4'
+                else:
+                    os.environ.pop('WORKER_BRIDGE_STARTUP_SLOTS', None)
+                self._mutate(enabled=enabled, stale=True)
+                self._register(platform=platform, replace=True)
+                entry = self._entry()
+                self._assert_env_vars(after)
+                self.assertIs(entry['enabled'], enabled == 'true')
+                self.assertEqual(entry['command'], Path(sys.executable).as_posix())
+                data = tomllib.loads(self.destination.read_text(encoding='utf-8'))
+                self.assertIs(data['unrelated']['keep'], True)
+
+    def test_replace_rejects_unrecognized_env_vars_without_writing(self):
+        cases = [
+            ('win32', '["CUSTOM_PASSTHROUGH"]'),
+            ('win32', '"WORKER_BRIDGE_STARTUP_SLOTS"'),
+            ('win32', '[]'),
+            ('win32', '[1]'),
+            ('win32', '["OPENROUTER_API_KEY"]'),
+            ('linux', '["OPENROUTER_API_KEY", "CUSTOM_PASSTHROUGH"]'),
+            ('linux', '"OPENROUTER_API_KEY"'),
+            ('linux', '[]'),
+            ('linux', '["WORKER_BRIDGE_STARTUP_SLOTS"]'),
+            ('linux', '["OPENROUTER_API_KEY", "OPENROUTER_API_KEY"]'),
+            ('linux', None),  # missing env_vars is not a Linux bridge shape
+        ]
+        for platform, toml_value in cases:
+            with self.subTest(platform=platform, env_vars=toml_value):
+                self._fresh(platform=platform)
+                self._mutate(enabled='true', stale=True)
+                if toml_value is None:
+                    text = re.sub(r'(?m)^env_vars = .*\n', '',
+                                  self.destination.read_text(encoding='utf-8'))
+                    self.destination.write_text(text, encoding='utf-8')
+                    before = self.destination.read_bytes()
+                else:
+                    before = self._set_env_vars(toml_value)
+                with self.assertRaises(ValueError):
+                    self._register(platform=platform, replace=True)
+                self.assertEqual(self.destination.read_bytes(), before)
 
 
 if __name__ == '__main__':
