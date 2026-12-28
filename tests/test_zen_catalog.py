@@ -195,6 +195,16 @@ class CompletionTests(unittest.TestCase):
         self.assertNotIn('Authorization', request.headers)
         self.assertEqual(original, snapshot)
 
+    def test_completion_user_agent_descriptive_no_secrets(self):
+        opener = FakeOpener(object())
+        zen.open_completion(opener, self.body())
+        request, _ = opener.calls[0]
+        self.assertEqual(request.get_header('User-agent'),
+                         'WorkerBridge (+https://github.com/aradhyam219/worker_bridge)')
+        self.assertEqual({k.lower() for k in request.headers},
+                         {'content-type', 'user-agent'})
+        self.assertNotIn('Authorization', request.headers)
+
     def test_usage_forced_and_invalid_inputs(self):
         opener = FakeOpener(object())
         zen.open_completion(opener, self.body(stream_options={'include_usage': False}))

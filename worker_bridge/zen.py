@@ -11,6 +11,7 @@ ROUTE = 'opencode-zen'
 MODELS = ('opencode/big-pickle', 'opencode/deepseek-v4.1-flash-free',
           'opencode/muse-spark-1.3-contributor-free')
 BASE_URL = 'https://opencode.ai/inference/openai/v1'
+USER_AGENT = 'WorkerBridge (+https://github.com/aradhyam219/worker_bridge)'
 _CATALOG = ('https://raw.githubusercontent.com/anomalyco/models.dev/dev/'
             'providers/opencode/models/%s.toml')
 
@@ -159,5 +160,6 @@ def open_completion(opener, body, *, timeout=45):
     except (TypeError, ValueError) as error:
         raise ValueError('Completion body must be finite JSON data') from error
     request = urllib.request.Request(BASE_URL + '/chat/completions', payload,
-                                     {'Content-Type': 'application/json'}, method='POST')
+                                     {'Content-Type': 'application/json',
+                                      'User-Agent': USER_AGENT}, method='POST')
     return opener.open(request, timeout=timeout)
