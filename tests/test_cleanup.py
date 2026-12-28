@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -74,6 +75,12 @@ class CleanupTest(unittest.TestCase):
             if row['id'] == candidate_id:
                 return row
         return None
+
+    def _junction(self, alias, target):
+        comspec = os.environ.get('COMSPEC', 'cmd.exe')
+        result = subprocess.run([comspec, '/c', 'mklink', '/J', str(alias), str(target)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_preview_then_apply_removes_only_worktrees(self):
         worker_id, checkout = self.worker()
@@ -269,6 +276,31 @@ class CleanupTest(unittest.TestCase):
         row = self.blocked(f'worker-{worker_id}')
         self.assertIsNotNone(row)
         self.assertTrue(any('link' in item or 'dirty' in item for item in row['blockers']))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junctions require Windows')
+    def test_junction_inside_worktree_blocks_cleanup_and_preserves_external(self):
+        worker_id, checkout = self.worker()
+        candidate = f'worker-{worker_id}'
+        stale_plan = self.plan()
+        self.assertIn(candidate, self.eligible_ids(stale_plan))
+        external = self.base / 'external-target'
+        external.mkdir()
+        sentinel = external / 'keep.txt'
+        sentinel.write_text('keep\n', encoding='utf-8')
+        link = checkout / 'external-link'
+        self._junction(link, external)
+        self.addCleanup(link.rmdir)
+        with self.assertRaises(cleanup.CleanupError):
+            self.apply(digest=stale_plan['digest'])
+        self.assertTrue(checkout.is_dir())
+        self.assertTrue(Path(self.supervisor['checkout']).is_dir())
+        self.assertEqual(sentinel.read_text(encoding='utf-8'), 'keep\n')
+        plan = self.plan()
+        self.assertNotIn(candidate, self.eligible_ids(plan))
+        row = self.blocked(candidate, plan)
+        self.assertIsNotNone(row)
+        self.assertTrue(any('link' in item for item in row['blockers']))
+        self.assertEqual(sentinel.read_text(encoding='utf-8'), 'keep\n')
 
     def test_orphan_worktree_blocked(self):
         orphan_id = 'e' * 32

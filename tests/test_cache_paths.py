@@ -3,6 +3,7 @@ import asyncio
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,12 @@ class ToolCacheEnvTests(unittest.TestCase):
         self.base = Path(self.directory.name)
         self.candidate = self.base / 'candidate'
         self.candidate.mkdir()
+
+    def _junction(self, alias, target):
+        comspec = os.environ.get('COMSPEC', 'cmd.exe')
+        result = subprocess.run([comspec, '/c', 'mklink', '/J', str(alias), str(target)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_common_tool_paths_live_under_the_cache_root(self):
         root = self.base / 'cache'
@@ -70,6 +77,18 @@ class ToolCacheEnvTests(unittest.TestCase):
             tool_cache_env(self.base / 'outside' / '..' / 'candidate' / 'cache', self.candidate)
         with self.assertRaisesRegex(ValueError, 'outside the candidate'):
             child_env(self.candidate / 'cache', self.candidate)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junctions require Windows')
+    def test_junction_cache_root_alias_into_candidate_is_refused(self):
+        alias = self.base / 'cache-alias'
+        self._junction(alias, self.candidate)
+        self.addCleanup(alias.rmdir)
+        self.assertTrue(alias.resolve().is_relative_to(self.candidate.resolve()))
+        with self.assertRaisesRegex(ValueError, 'outside the candidate'):
+            tool_cache_env(alias, self.candidate, create=True)
+        with self.assertRaisesRegex(ValueError, 'outside the candidate'):
+            tool_cache_env(alias / 'cache', self.candidate, create=True)
+        self.assertEqual(list(self.candidate.iterdir()), [])
 
     def test_create_makes_the_temp_and_coverage_parents(self):
         root = self.base / 'cache'
