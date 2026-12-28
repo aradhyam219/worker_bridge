@@ -190,6 +190,10 @@ def docker(*args, timeout=60):
                      'https_proxy', 'http_proxy', 'no_proxy'):
             if name in os.environ:
                 env[name] = os.environ[name]
+    elif args[:1] == ('build',) and os.name == 'nt' and 'ProgramFiles' in os.environ:
+        # Windows Docker Desktop finds BuildKit/buildx under ProgramFiles,
+        # which child_env excludes for workers; restore only that for builds.
+        env['ProgramFiles'] = os.environ['ProgramFiles']
     return subprocess.run([docker_executable(environ=env), *args], check=True, capture_output=True,
                           stdin=subprocess.DEVNULL, timeout=timeout, env=env).stdout.decode().strip()
 
