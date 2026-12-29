@@ -32,14 +32,89 @@ import secrets
 import shutil
 import sys
 
-RUNNER_VERSION = '2'
+RUNNER_VERSION = '3'
 TRAILER_PREFIX = 'WORKER_BRIDGE_CHECK_RESULT '
 TRUSTED_RUNNER = Path(__file__).resolve()
 IGNORED_DIRS = {'.git', '__pycache__', '.venv', 'venv', 'node_modules', '.tox', '.mypy_cache', '.pytest_cache'}
 
 
 def _is_python_exe(name):
-    return re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', Path(str(name)).stem.casefold()) is not None
+    return re.fullmatch(r'pythonw?(?:\d+(?:\.\d+)*)?', Path(str(name)).stem.casefold()) is not None
+
+
+def _is_py_launcher(name):
+    return Path(str(name)).stem.casefold() in ('py', 'pyw')
+
+
+# Windows py launcher selectors: -3, -3.11, -3.11-64, -V:3.11, -V:Company/Tag
+_LAUNCHER_VERSION = re.compile(r'-(?:V:\S+|\d+(?:\.\d+)?(?:-(?:32|64))?)', re.IGNORECASE)
+# CPython single-letter options that take no operand and can be clustered
+# before an operand-taking option (-B, -E, -OO, -v, ...).
+_VALUELESS = frozenset('bBdEhIiOPqsSuvVx')
+_TEST_MODULES = {'unittest': 'unittest', 'pytest': 'pytest'}
+
+
+def _parse_command(argv):
+    """(test info or None, py-launcher version tokens) for a command argv.
+
+    Shared classification scan.  CPython accepts clustered and attached
+    single-letter options (``-Bm unittest``, ``-munittest``), so options
+    are walked character by character: the first operand-taking letter
+    (``c``/``m``/``W``/``X``) consumes the rest of its token, or the next
+    argv token when it is last, and script/code operands are never
+    re-read as options.  Anything that is not a recognisable test-module
+    invocation returns None so the caller's argv runs unchanged.
+    """
+    if not argv or not argv[0]:
+        return None, []
+    argv = [str(item) for item in argv]
+    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
+        return {'kind': 'pytest', 'args': argv[1:]}, []
+    launcher = _is_py_launcher(argv[0])
+    if not launcher and not _is_python_exe(argv[0]):
+        return None, []
+    launcher_args = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if launcher and _LAUNCHER_VERSION.fullmatch(token):
+            launcher_args.append(token)
+            index += 1
+            continue
+        if token == '--' or token == '-' or not token.startswith('-'):
+            return None, launcher_args  # script path / stdin script
+        if token == '--check-hash-based-pycs':
+            index += 2  # separate operand (always/never), never a script
+            continue
+        if token.startswith('--'):
+            index += 1  # valueless long option, or --opt=value
+            continue
+        consumed_next = False
+        position = 1
+        while position < len(token):
+            option = token[position]
+            if option == 'c':
+                return None, launcher_args  # rest/next token is code
+            if option == 'm':
+                attached = token[position + 1:]
+                if attached:
+                    module, args = attached, argv[index + 1:]
+                elif index + 1 < len(argv):
+                    module, args = argv[index + 1], argv[index + 2:]
+                else:
+                    return None, launcher_args
+                kind = _TEST_MODULES.get(module)
+                return ({'kind': kind, 'args': args} if kind else None), launcher_args
+            if option in ('W', 'X'):
+                # Attached rest is the operand; at token end the next
+                # argv token is, even if it looks like -m/-3.11/script.
+                consumed_next = position + 1 >= len(token)
+                break
+            if option not in _VALUELESS:
+                return None, launcher_args  # unknown option: CPython rejects it
+            position += 1
+        index += 2 if consumed_next else 1
+    return None, launcher_args
 
 
 def classify(argv):
@@ -48,28 +123,7 @@ def classify(argv):
     None means an ordinary script command: preserve the user's argv
     exactly (flags, ``-c`` code and all) and never reinterpret it.
     """
-    if not argv or not argv[0]:
-        return None
-    argv = [str(item) for item in argv]
-    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
-        return {'kind': 'pytest', 'args': argv[1:]}
-    if not _is_python_exe(argv[0]):
-        return None
-    index = 1
-    while index < len(argv):
-        token = argv[index]
-        if token == '-m':
-            return {'kind': argv[index + 1], 'args': argv[index + 2:]} \
-                if index + 1 < len(argv) and argv[index + 1] in ('unittest', 'pytest') else None
-        if token == '-c':
-            return None  # the next argument is code, not an option
-        if token in ('-W', '-X'):
-            index += 2  # separate option value may itself look like -m
-            continue
-        if token == '--' or token == '-' or not token.startswith('-'):
-            return None  # script path / stdin script
-        index += 1  # valueless flag (-B, -Wignore, --opt=value, ...)
-    return None
+    return _parse_command(argv)[0]
 
 
 def _pytest_interpreter(argv0):
@@ -86,6 +140,24 @@ def _pytest_interpreter(argv0):
             if parts and len(parts) > 1 and parts[0].endswith('env'):
                 return parts[1]
     return sys.executable
+
+
+def interpreter_command(argv):
+    """Executable prefix for a command, preserving py-launcher selection.
+
+    ``py -3.11 -m ...`` becomes ``[located py, '-3.11']`` so a trusted
+    runner spawned through it keeps the requested interpreter version;
+    ordinary interpreters are a one-element prefix.
+    """
+    if not argv or not argv[0]:
+        return []
+    argv = [str(item) for item in argv]
+    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
+        return [_pytest_interpreter(argv[0])]
+    _info, launcher_args = _parse_command(argv)
+    exe = str(argv[0])
+    located = exe if Path(exe).is_absolute() else shutil.which(exe) or exe
+    return [located, *launcher_args]
 
 
 def resolve_interpreter(argv):
@@ -288,7 +360,7 @@ def plan(cwd, argv):
         return None
     roots = detect_import_roots(cwd)
     return {'kind': info['kind'], 'args': info['args'], 'argv': [str(item) for item in argv],
-            'interpreter': resolve_interpreter(argv), 'cwd': str(cwd),
+            'interpreter': interpreter_command(argv), 'cwd': str(cwd),
             'import_roots': [str(root) for root in roots],
             'top_names': sorted(candidate_top_names(roots))}
 

@@ -9,7 +9,7 @@ ENV HOME=/home/worker PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME=/profile/cache XD
 COPY guest.py /opt/worker-bridge/guest.py
 COPY python_checks.py /opt/worker-bridge/python_checks.py
 RUN chmod 755 /opt/worker-bridge && chmod 644 /opt/worker-bridge/guest.py /opt/worker-bridge/python_checks.py
-LABEL worker-bridge-verifier="2"
+LABEL worker-bridge-verifier="3"
 USER 65532:65532
 WORKDIR /workspace
 ENTRYPOINT ["python", "-B", "/opt/worker-bridge/guest.py"]

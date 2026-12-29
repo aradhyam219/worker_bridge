@@ -231,11 +231,46 @@ def _load_python_checks():
 
 
 def _looks_like_test_command(argv):
-    if not argv:
+    """Short conservative hint, used only when no shared runner is present.
+
+    Over-detection only fails closed; it must still spot clustered and
+    attached forms (-Bm, -munittest) and launcher selectors.
+    """
+    if not argv or not argv[0]:
         return False
-    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
+    stem = Path(str(argv[0])).stem.casefold()
+    if stem in ('pytest', 'py.test'):
         return True
-    return '-m' in argv and any(item in ('unittest', 'pytest') for item in argv)
+    launcher = stem in ('py', 'pyw')
+    if not launcher and not stem.startswith('python'):
+        return False
+    index = 1
+    while index < len(argv):
+        token = str(argv[index])
+        if launcher and (token[1:2].isdigit() or token.casefold().startswith('-v:')):
+            index += 1
+            continue
+        if token == '--check-hash-based-pycs':
+            index += 2
+            continue
+        if token in ('--', '-') or not token.startswith('-'):
+            return False
+        if token.startswith('--'):
+            index += 1
+            continue
+        consumed_next = False
+        for position, option in enumerate(token[1:], 1):
+            if option == 'c':
+                return False
+            if option == 'm':
+                name = token[position + 1:] or \
+                    (str(argv[index + 1]) if index + 1 < len(argv) else '')
+                return name in ('unittest', 'pytest')
+            if option in ('W', 'X'):
+                consumed_next = position + 1 >= len(token)
+                break
+        index += 2 if consumed_next else 1
+    return False
 
 
 def _emit_trailer(module, trailer):
@@ -267,7 +302,7 @@ def run_python_check(module, argv, timeout, cwd=None):
         config = {'nonce': nonce, 'result_path': str(result_path), 'kind': planned['kind'],
                   'args': planned['args'], 'cwd': planned['cwd'],
                   'import_roots': planned['import_roots'], 'top_names': planned['top_names']}
-        spawn = [planned['interpreter'], '-I', '-B', str(module.TRUSTED_RUNNER)]
+        spawn = [*planned['interpreter'], '-I', '-B', str(module.TRUSTED_RUNNER)]
         try:
             process = subprocess.Popen(spawn, cwd=cwd, stdin=subprocess.PIPE)
             process.communicate((json.dumps(config) + '\n').encode(), timeout=timeout)

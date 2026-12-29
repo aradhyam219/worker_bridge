@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ class ModuleImportTests(unittest.TestCase):
         import worker_bridge.isolation as isolation
         self.assertEqual(isolation.IMAGE, 'worker-bridge-isolated:2.4.5-verifier1')
         dockerfile = (Path(isolation.ASSETS) / 'Dockerfile').read_text(encoding='utf-8')
-        self.assertIn('LABEL worker-bridge-verifier="2"', dockerfile)
+        self.assertIn('LABEL worker-bridge-verifier="3"', dockerfile)
         self.assertNotIn('pip install', dockerfile)  # no pytest in the default image
 
 
@@ -89,6 +90,69 @@ class ClassifyAndRootsTests(unittest.TestCase):
         self.assertIsNone(python_checks.classify([PY, '-c', '-m unittest']))
         self.assertIsNone(python_checks.classify([PY, '-B', 'verify.py', '-m', 'unittest']))
         self.assertIsNone(python_checks.classify([PY, '-m', 'other_tool']))
+
+    def test_classify_cluster_and_attached_forms(self):
+        cases = [
+            ([PY, '-Bm', 'unittest', '-v'], 'unittest', ['-v']),
+            ([PY, '-munittest', 'discover'], 'unittest', ['discover']),
+            ([PY, '-Bmunittest', 'discover'], 'unittest', ['discover']),
+            ([PY, '-Bmpytest', '-q'], 'pytest', ['-q']),
+            ([PY, '-B', '-m', 'unittest'], 'unittest', []),
+            ([PY, '-W', 'ignore', '-m', 'unittest'], 'unittest', []),
+            ([PY, '-Wignore', '-m', 'unittest'], 'unittest', []),
+            ([PY, '-BW', 'ignore', '-m', 'unittest'], 'unittest', []),
+            ([PY, '-BWignore', '-m', 'unittest'], 'unittest', []),
+            ([PY, '-X', 'dev', '-m', 'unittest'], 'unittest', []),
+            ([PY, '-Xdev', '-Bg', '-m', 'unittest'], None, None),
+            ([PY, '-BXdev', '-munittest'], 'unittest', []),
+            ([PY, '-Xm', '-m', 'unittest'], 'unittest', []),
+            ([PY, '--check-hash-based-pycs', 'always', '-m', 'unittest'], 'unittest', []),
+            ([PY, '--check-hash-based-pycs=always', '-m', 'unittest'], 'unittest', []),
+        ]
+        for argv, kind, args in cases:
+            with self.subTest(argv=argv):
+                info = python_checks.classify(argv)
+                if kind is None:
+                    self.assertIsNone(info, argv)
+                else:
+                    self.assertEqual(info, {'kind': kind, 'args': args}, argv)
+
+    def test_classify_skips_operands_and_preserves_scripts(self):
+        # -W/-X/-c operands and script parameters are never re-read as -m.
+        self.assertIsNone(python_checks.classify([PY, '-W', '-m', 'unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-X', '-m', 'unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-Bc', '-m unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-c-m unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-B', 'verify.py', '-m', 'unittest']))
+        self.assertIsNone(python_checks.classify([PY, '-Bmother_tool']))
+        self.assertIsNone(python_checks.classify([PY, '-Z', '-m', 'unittest']))
+        # unittest.main is a different entry point, not the -m unittest runner.
+        self.assertIsNone(python_checks.classify([PY, '-m', 'unittest.main']))
+        self.assertIsNone(python_checks.classify([PY, '-munittest.main']))
+
+    def test_classify_py_launcher_and_interpreter_command(self):
+        self.assertEqual(python_checks.classify(['py', '-3.11', '-m', 'unittest'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(['py', '-3.11', '-Bm', 'unittest'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(['py.exe', '-V:3.11', '-munittest'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(['py', '-3.11-64', '-m', 'pytest'])['kind'], 'pytest')
+        self.assertEqual(python_checks.classify(['py', '-V:Company/Tag', '-m', 'unittest'])['kind'], 'unittest')
+        self.assertIsNone(python_checks.classify(['py', '-3.11', '-c', '-m unittest']))
+        self.assertIsNone(python_checks.classify(['py', '-3.11', 'verify.py', '-m', 'unittest']))
+        command = python_checks.interpreter_command(['py', '-3.11', '-Bm', 'unittest'])
+        self.assertEqual(command[1:], ['-3.11'])
+        self.assertTrue(Path(command[0]).stem.casefold() in ('py', 'pyw'), command)
+        planned = python_checks.plan(self.root, ['py', '-3.11', '-Bm', 'unittest'])
+        self.assertEqual(planned['kind'], 'unittest')
+        self.assertEqual(planned['interpreter'][1:], ['-3.11'])
+        # resolve_interpreter stays a plain executable path; the selector is
+        # already bound into the fingerprint through the recorded argv.
+        self.assertEqual(Path(python_checks.resolve_interpreter(
+            ['py', '-3.11', '-m', 'unittest'])).stem.casefold(), 'py')
+        self.assertEqual(Path(python_checks.resolve_interpreter([PY, '-m', 'unittest'])), Path(PY))
+        config = python_checks.verifier_config(self.root, [['py', '-V:Company/Tag', '-m', 'unittest']])
+        self.assertEqual(config['commands'][0]['argv'], ['py', '-V:Company/Tag', '-m', 'unittest'])
+        self.assertEqual(python_checks.interpreter_command(
+            ['py', '-V:Company/Tag', '-m', 'unittest'])[1:], ['-V:Company/Tag'])
 
     def test_script_verifier_config_does_not_scan_roots(self):
         self.write('src/dup/__init__.py')
@@ -263,6 +327,54 @@ class NativeRunnerTests(ProjectCase):
         self.assertEqual(result['exit_code'], 3)
         self.assertFalse(result['passed'])
 
+    async def test_cluster_and_attached_unittest_forms_use_trusted_runner(self):
+        self.flat_project()
+        forms = ([PY, '-Bm', 'unittest'], [PY, '-munittest'], [PY, '-Bmunittest'])
+        for form in forms:
+            result = await self.check([*form, 'discover', '-s', 'tests', '-t', '.'])
+            self.assertTrue(result['passed'], (form, result))
+            self.assertEqual(result['check']['kind'], 'unittest')
+            self.assertEqual(result['check']['counts']['run'], 1)
+            empty = await self.check([*form, 'discover', '-s', 'tests', '-t', '.',
+                                      '-p', 'test_nope*.py'])
+            self.assertFalse(empty['passed'], (form, empty))
+            self.assertEqual(empty['check']['counts']['run'], 0)
+        self.write('tests/test_skiponly.py',
+                   'import unittest\nclass T(unittest.TestCase):\n'
+                   '    @unittest.skip("no")\n    def test_v(self): pass\n')
+        for form in forms:
+            result = await self.check([*form, 'discover', '-s', 'tests', '-t', '.',
+                                       '-p', 'test_skiponly.py'])
+            self.assertFalse(result['passed'], (form, result))
+            self.assertEqual(result['check']['counts']['skipped'], 1)
+
+    @unittest.skipUnless(shutil.which('py'), 'Windows py launcher not available')
+    async def test_py_launcher_forms_use_trusted_runner(self):
+        launcher = shutil.which('py') or 'py'
+        selector = f'-{sys.version_info[0]}.{sys.version_info[1]}'
+        self.flat_project()
+        for form in ([launcher, selector, '-m', 'unittest'],
+                     [launcher, selector, '-Bm', 'unittest'],
+                     [launcher, selector, '-munittest']):
+            result = await self.check([*form, 'discover', '-s', 'tests', '-t', '.'])
+            self.assertTrue(result['passed'], (form, result))
+            self.assertEqual(result['check']['counts']['run'], 1)
+        empty = await self.check([launcher, selector, '-Bm', 'unittest', 'discover',
+                                  '-s', 'tests', '-t', '.', '-p', 'test_nope*.py'])
+        self.assertFalse(empty['passed'], empty)
+        self.assertEqual(empty['check']['counts']['run'], 0)
+
+    async def test_script_parameters_and_dash_c_cluster_not_reclassified(self):
+        self.write('verify.py',
+                   'import sys\nassert sys.argv[1:] == ["-m", "unittest"]\n'
+                   'print("Ran 0 tests OK")\n')
+        result = await self.check([PY, '-B', 'verify.py', '-m', 'unittest'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['check']['kind'], 'script')
+        result = await self.check([PY, '-Bc', 'pass'])
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['check']['kind'], 'script')
+
     @unittest.skipUnless(HAVE_PYTEST, 'pytest not installed')
     async def test_pytest_passes_and_counts(self):
         self.flat_project()
@@ -371,6 +483,35 @@ class GuestSharingTests(ProjectCase):
         self.assertEqual(code, 0, trailer)
         self.assertTrue(trailer['passed'], trailer)
         self.assertEqual(trailer['counts']['run'], 1)
+
+    def test_guest_cluster_forms_and_fallback_detection(self):
+        guest = load_module(Path(python_checks.__file__).with_name('isolation_assets') / 'guest.py',
+                            'guest_cluster_under_test')
+        module = guest._load_python_checks()
+        self.assertIsNotNone(module)
+        self.assertTrue(guest._looks_like_test_command([PY, '-Bm', 'unittest']))
+        self.assertTrue(guest._looks_like_test_command(['py', '-3.11', '-munittest']))
+        self.assertTrue(guest._looks_like_test_command(['py', '-V:Company/Tag', '-m', 'unittest']))
+        self.assertTrue(guest._looks_like_test_command(
+            [PY, '--check-hash-based-pycs', 'always', '-m', 'unittest']))
+        self.assertFalse(guest._looks_like_test_command([PY, 'verify.py', '-m', 'unittest']))
+        self.assertFalse(guest._looks_like_test_command([PY, '-Bc', '-m unittest']))
+        self.assertFalse(guest._looks_like_test_command([PY, '-m', 'unittest.main']))
+        self.write('mypkg/__init__.py', 'VALUE = 5\n')
+        self.write('tests/test_g.py',
+                   'import unittest\nfrom mypkg import VALUE\n'
+                   'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 5)\n')
+        code, trailer = guest.run_python_check(
+            module, [PY, '-Bmunittest', 'discover', '-s', 'tests', '-t', '.'], 30, cwd=self.root)
+        self.assertEqual(code, 0, trailer)
+        self.assertTrue(trailer['passed'], trailer)
+        self.assertEqual(trailer['counts']['run'], 1)
+        code, trailer = guest.run_python_check(
+            module, [PY, '-Bm', 'unittest', 'discover', '-s', 'tests', '-t', '.',
+                     '-p', 'test_nope*.py'], 30, cwd=self.root)
+        self.assertEqual(code, 1, trailer)
+        self.assertFalse(trailer['passed'], trailer)
+        self.assertEqual(trailer['counts']['run'], 0)
 
     def test_trailer_takes_last_line_from_bounded_tail(self):
         log = Path(self.directory.name) / 'big.log'

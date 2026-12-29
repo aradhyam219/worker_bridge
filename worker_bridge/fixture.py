@@ -170,7 +170,7 @@ async def verify_command(cwd, argv, timeout=120, log=None):
         config = {'nonce': nonce, 'result_path': str(result_path), 'kind': planned['kind'],
                   'args': planned['args'], 'cwd': planned['cwd'],
                   'import_roots': planned['import_roots'], 'top_names': planned['top_names']}
-        spawn_argv = [planned['interpreter'], '-I', '-B', str(python_checks.TRUSTED_RUNNER)]
+        spawn_argv = [*planned['interpreter'], '-I', '-B', str(python_checks.TRUSTED_RUNNER)]
         stdin_data = (json.dumps(config) + '\n').encode()
         exit_code, output = await _run_verify_process(cwd, spawn_argv, timeout, log,
                                                       stdin_data=stdin_data, env=env)
