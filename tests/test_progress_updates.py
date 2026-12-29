@@ -11,11 +11,12 @@ from worker_bridge import reporting, server
 from worker_bridge.telemetry import token_accounting
 
 
-def make_account(requests, cost, missing=0, no_id=0):
+def make_account(requests, cost, missing=0, no_id=0, zen_unconfirmed=0):
     return {'requests': requests, 'reported_cost_usd': cost,
             'generations_with_usage': requests, 'requests_without_usage': 0,
             'requests_without_generation_id': no_id,
-            'unresolved_charges': missing + no_id, 'missing_cost': missing}
+            'unresolved_charges': missing + no_id, 'missing_cost': missing,
+            'zen_unconfirmed_costs': zen_unconfirmed}
 
 
 class ProgressUpdates(unittest.IsolatedAsyncioTestCase):
@@ -73,7 +74,7 @@ class ProgressUpdates(unittest.IsolatedAsyncioTestCase):
         run.lease_until = time.monotonic() + 0.15
         first = await server.worker_wait_group(self.ctx(self.owners['a']), seconds=0)
         self.assertEqual(first['workers'][0]['delta']['requests'], 0)
-        self.accounts[run.worker_id] = make_account(5, 0.85, missing=1)
+        self.accounts[run.worker_id] = make_account(5, 0.85, missing=1, zen_unconfirmed=2)
 
         async def progress():
             await asyncio.sleep(0.1)
@@ -97,6 +98,10 @@ class ProgressUpdates(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(result['costs']['total']['reported_cost_usd'], 0.85)
         self.assertEqual(result['costs']['delta']['requests'], 3)
         self.assertAlmostEqual(result['costs']['delta']['reported_cost_usd'], 0.55)
+        self.assertEqual(result['costs']['total']['zen_unconfirmed_costs'], 2)
+        self.assertEqual(result['costs']['total']['unresolved_charges'], 1)
+        self.assertNotIn('zen_unconfirmed_costs', row['delta'])
+        self.assertNotIn('zen_unconfirmed_costs', result['costs']['delta'])
 
     async def test_default_wait_is_below_client_timeout_and_bound_is_kept(self):
         self.assertLess(server.DEFAULT_WAIT_SECONDS, 25)
