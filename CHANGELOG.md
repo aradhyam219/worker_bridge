@@ -14,6 +14,7 @@
 
 - Enable individual free models through [local project policy](docs/SETUP.md#optional-zen-free-tier). The default denies Zen. Strict ZDR and explicit model blocks take precedence over consent.
 - Check anonymous chat eligibility and listed prices before inference. Preserve the broker’s request limits and independent verification. See [availability and data retention](README.md#free-inference-through-opencode-zen). Windows trials did not confirm a live completion.
+- Distinguish explicit zero prices from catalog defaults in Zen receipts and worker totals. Record the returned model on validated completions.
 
 ### Recovery automation
 

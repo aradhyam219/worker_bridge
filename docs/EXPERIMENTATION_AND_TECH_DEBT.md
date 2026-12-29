@@ -346,6 +346,32 @@ and verified the unchanged candidate.
   Rebuild isolated images and review the new ID before repinning. Verifier
   label 3 is required for recognized Python test commands.
 
+[Run 12](https://github.com/aradhyam219/worker_bridge/actions/runs/52516773734)
+at `ca91bf8` passed on both platforms. Windows passed 615 of 622 tests and
+Ubuntu passed 610. The seven and twelve skips were platform-specific.
+Both jobs passed seven privacy tests and the hard-stop checks before an ID
+and during streaming. The Ubuntu Docker restart and offline dependency
+checks passed. Docker Desktop rejected the previous image, then verified
+that the rebuilt guest failed both empty and entirely skipped suites and
+passed one real test.
+
+A clean Windows installation and a populated upgrade from `v1.1.0` at
+that revision passed the installed doctor, registration, MCP and unpaid
+smoke checks. Registration replacement preserved an explicit disabled
+flag. Rollback and reactivation kept both fixture projects' policy,
+supervisor, worker, request and billing records byte-identical. The same
+OpenCode session resumed. Three loopback requests at a scripted 0.25 USD
+each accounted for 0.75 USD. An earlier fixture restarted its generation
+numbering and correctly left one of three requests unmatched. The
+successful probe used unique IDs. No paid requests were involved in
+either upgrade probe.
+
+Recovery tests also reproduced an interruption after a completed prompt
+while the isolated export was pending. Reopening the worker now restores
+the recorded outcome and keeps the pending export. Recovered reviewable
+workers retain the ownership and generation checks. The verifier
+recognizes the dotted `py.test` entry point and counts pytest setup skips.
+
 ### Anonymous Zen validation
 
 The offline CI test uses real OpenCode with a local upstream fixture. Live
@@ -374,6 +400,21 @@ exactly one task, counting background traffic separately. The regression in
 blocks continuation after MCP restart. The scripted zero cost is fixture
 evidence only. Keep live checks open until the service returns a validated
 completion.
+
+A later Windows Docker receipt check at `1a1948b` used a new synthetic
+repository and a route list containing only Zen. The catalog accepted
+Big Pickle at zero listed price. The worker stopped on HTTP 429. Neither
+of the two anonymous requests returned a generation ID. The export was
+empty, the environment was released, the individual model block was
+verified and consent was revoked. Across the four live trials, nine
+requests remain unresolved. No live price or model identity was confirmed.
+
+The loopback OpenCode check now exercises both token-only usage and an
+explicit zero. Previously these receipts were indistinguishable because
+the broker always wrote a zero and stored only the requested model.
+The ledger now distinguishes response and catalog prices and stores the
+validated returned model. The worker and both aggregate views count
+unconfirmed prices, including legacy Zen entries.
 
 For each target below, check service access, the returned model ID, tool
 continuation, zero cost, cancellation and interrupted streams. Confirm rejection

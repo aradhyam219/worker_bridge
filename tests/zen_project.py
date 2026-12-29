@@ -170,12 +170,12 @@ async def interrupted_replay():
     print('Interrupted Zen stream blocked replay after exactly one upstream task.')
 
 
-async def main():
+async def success(cost):
     with tempfile.TemporaryDirectory() as temp:
         steps = iter([tool_call('edit', path='app.py', oldString='VALUE = 1', newString='VALUE = 2'),
                       {'role': 'assistant', 'content': 'Done.'}])
         with ScriptedProvider(lambda body: next(steps) if body.get('tools') else
-                              {'role': 'assistant', 'content': 'Fixture'}) as fake:
+                              {'role': 'assistant', 'content': 'Fixture'}, cost=cost) as fake:
             entry = zen_entry(temp, fake, verify=True)
             async with connection(entry) as client:
                 seq = iter(range(2, 100))
@@ -205,9 +205,30 @@ async def main():
                     assert row['accounting']['reported_cost_usd'] == 0
                     assert row['accounting']['requests'] == len(fake.requests) > 0
                     assert all(r['model'] == 'big-pickle' and 'provider' not in r for r in fake.requests)
+                    expected_source = 'zen_catalog' if cost is None else 'zen_response'
+                    expected_unconfirmed = len(fake.requests) if cost is None else 0
+                    ledger_path = row['accounting']['ledger']
+                    assert ledger_path, row['accounting']
+                    ledger_rows = json.loads(Path(ledger_path).read_text(encoding='utf-8'))
+                    assert len(ledger_rows) == len(fake.requests), (ledger_rows, fake.requests)
+                    for ledger_row in ledger_rows:
+                        assert ledger_row['route'] == 'opencode-zen', ledger_row
+                        assert ledger_row['returned_model'] == 'big-pickle', ledger_row
+                        assert ledger_row['cost_source'] == expected_source, ledger_row
+                        assert ledger_row['usage']['cost'] == 0, ledger_row
+                    assert row['accounting']['zen_unconfirmed_costs'] == expected_unconfirmed, row['accounting']
+                    totals = await invoke('worker_costs', worker_ids=[worker])
+                    assert totals['total']['zen_unconfirmed_costs'] == expected_unconfirmed, totals
+                    group = await invoke('worker_wait_group', worker_ids=[worker], seconds=0)
+                    assert group['costs']['total']['zen_unconfirmed_costs'] == expected_unconfirmed, group
                 finally:
                     await invoke('worker_cancel', worker_id=worker)
                     await invoke('supervisor_close', retain_unpromoted=True)
+
+
+async def main():
+    await success(None)
+    await success(0)
     await interrupted_replay()
     print('Anonymous Zen broker, tool continuation, verification and zero cost passed.')
 

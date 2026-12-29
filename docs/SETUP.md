@@ -8,6 +8,17 @@ Use this checkout with Python 3.11 (including venv and pip), Git, Node.js/npm an
 
 ### Install and check
 
+To use the matching Codex plugin and its setup skill, run these commands
+from the root of this trusted checkout. Keep the checkout available.
+
+```bash
+codex plugin marketplace add "$PWD"
+codex plugin add worker-bridge@worker-bridge
+```
+
+Invoke `$worker-bridge:setup` in Codex for guided installation, or install
+the engine directly.
+
 From the repository root, run the following in Bash. Use a private writable directory for the installation and worker data. The smoke test uses real OpenCode 2.4.5 with a scripted local provider and needs no API key.
 
 ```bash
@@ -308,6 +319,16 @@ python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --r
 ```
 
 OpenCode Zen controls access. No account credential is sent. The broker checks the public models.dev TOML on `raw.githubusercontent.com` at selection and launch, then sends requests only to the Zen chat endpoint on `opencode.ai`. Both domains must be reachable. Never add them to the allowed destinations for an OpenRouter secret. An anonymous request can fail even when the listing shows zero cost. Request limits still apply. Zen controls reasoning effort. The bridge uses effort to size its output budget.
+
+For anonymous requests, a zero total alone does not prove that the
+provider confirmed a zero price. Check `unresolved_charges` first for
+requests without an ID or a usable ledger amount. Check
+`zen_unconfirmed_costs` in worker and group totals for recorded Zen
+generations without an explicit price, including older records. These
+generations keep the catalog zero in the numeric total. New ledger rows
+store the first validated `returned_model` and a `cost_source` of
+`zen_response` for an explicit zero or `zen_catalog` for the listed price.
+These fields describe the provider response. Independent billing records may be unavailable.
 
 - To allow more than one model, pass a comma-separated replacement list to `--zen-models`. To keep existing paid routes available, omit `--routes` when first opting in and ensure any existing route list includes `opencode-zen`.
 - Ask the supervisor to use the exact model and route. `opencode/big-pickle` and `opencode/deepseek-v4.1-flash-free` are candidates. The contributor version of Muse Spark is unavailable while deprecated or limited to the Responses API.
