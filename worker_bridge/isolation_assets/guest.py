@@ -230,6 +230,12 @@ def _load_python_checks():
     return None
 
 
+def _program_name(name):
+    """Casefolded basename with only a trailing Windows ``.exe`` removed (never ``Path.stem``: ``py.test``/``py.py`` would collapse to ``py``)."""
+    base = re.split(r'[\\/]', str(name))[-1].casefold()
+    return base[:-4] if base.endswith('.exe') else base
+
+
 def _looks_like_test_command(argv):
     """Short conservative hint, used only when no shared runner is present.
 
@@ -238,11 +244,11 @@ def _looks_like_test_command(argv):
     """
     if not argv or not argv[0]:
         return False
-    stem = Path(str(argv[0])).stem.casefold()
-    if stem in ('pytest', 'py.test'):
+    program = _program_name(argv[0])
+    if program in ('pytest', 'py.test'):
         return True
-    launcher = stem in ('py', 'pyw')
-    if not launcher and not stem.startswith('python'):
+    launcher = program in ('py', 'pyw')
+    if not launcher and not program.startswith('python'):
         return False
     index = 1
     while index < len(argv):

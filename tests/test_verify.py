@@ -154,6 +154,54 @@ class ClassifyAndRootsTests(unittest.TestCase):
         self.assertEqual(python_checks.interpreter_command(
             ['py', '-V:Company/Tag', '-m', 'unittest'])[1:], ['-V:Company/Tag'])
 
+    def test_classify_dotted_pytest_and_program_names(self):
+        # Path.stem('py.test') == 'py': dotted pytest must not become the
+        # py launcher, and only a trailing .exe is stripped.
+        for argv0 in ('py.test', 'py.test.exe', 'pytest', 'pytest.exe', 'Py.Test.Exe',
+                      '/usr/local/bin/py.test', r'C:\venv\Scripts\pytest.exe'):
+            with self.subTest(argv0=argv0):
+                self.assertEqual(python_checks.classify([argv0, '-q', 'tests']),
+                                 {'kind': 'pytest', 'args': ['-q', 'tests']})
+        self.assertEqual(python_checks.classify(
+            ['python3.13t.exe', '-m', 'unittest'])['kind'], 'unittest')
+        self.assertEqual(python_checks.classify(
+            ['python3.13t', '-m', 'pytest'])['kind'], 'pytest')
+        self.assertEqual(python_checks.classify(
+            ['pyw.exe', '-3.11', '-m', 'unittest'])['kind'], 'unittest')
+        # Scripts named by stem alone are neither launchers nor launchers' interpreters.
+        for argv0 in ('py.py', 'python.py', 'pytest.py', 'py.test.py'):
+            with self.subTest(argv0=argv0):
+                self.assertIsNone(python_checks.classify([argv0, '-m', 'unittest']))
+
+    def test_pytest_interpreter_uses_only_verified_venv_sibling(self):
+        venv = self.root / 'venv'
+        scripts = venv / 'Scripts'
+        scripts.mkdir(parents=True)
+        pytest_exe = scripts / 'pytest.exe'
+        python_exe = scripts / 'python.exe'
+        pytest_exe.write_bytes(b'MZnot-a-script')
+        python_exe.write_bytes(b'MZpython')
+        # No venv marker: a merely adjacent python.exe is not trusted.
+        self.assertEqual(python_checks.interpreter_command([str(pytest_exe), '-q']),
+                         [sys.executable])
+        (venv / 'pyvenv.cfg').write_text('home = x\n', encoding='utf-8')
+        self.assertEqual(python_checks.interpreter_command([str(pytest_exe), '-q']),
+                         [str(python_exe)])
+        self.assertEqual(python_checks.resolve_interpreter([str(pytest_exe), '-q']),
+                         str(python_exe))
+        other = self.root / 'other'
+        other.mkdir()
+        other_pytest = other / 'pytest.exe'
+        other_pytest.write_bytes(b'MZ')
+        (other / 'python.exe').write_bytes(b'MZ')
+        self.assertEqual(python_checks.resolve_interpreter([str(other_pytest)]),
+                         sys.executable)
+        # resolve_interpreter agrees with the sole resolver in interpreter_command.
+        for argv in (['py.test', '-q'], ['py', '-3.11', '-m', 'unittest'], [PY, '-m', 'unittest']):
+            with self.subTest(argv=argv):
+                self.assertEqual(python_checks.resolve_interpreter(argv),
+                                 python_checks.interpreter_command(argv)[0])
+
     def test_script_verifier_config_does_not_scan_roots(self):
         self.write('src/dup/__init__.py')
         self.write('dup/__init__.py')  # ambiguous for test roots, irrelevant for scripts
@@ -392,6 +440,24 @@ class NativeRunnerTests(ProjectCase):
                    'import pytest\n@pytest.mark.skip(reason="no")\ndef test_v():\n    pass\n')
         result = await self.check([PY, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'tests/test_skip.py'])
         self.assertFalse(result['passed'], result)
+        self.assertEqual(result['check']['counts']['skipped'], 1)
+        self.assertEqual(result['check']['counts']['run'], 1)
+        self.assertIn('skipped', result['check']['reason'])
+
+    @unittest.skipUnless(HAVE_PYTEST, 'pytest not installed')
+    async def test_dotted_pytest_executable_all_skipped_uses_trusted_runner(self):
+        # The dummy py.test file would exit 0 if executed as a script; only
+        # the trusted pytest runner reports this all-skipped failure.
+        exe = self.write('bin/py.test', 'definitely not a test runner\n')
+        if os.name != 'nt':
+            exe.chmod(0o755)
+        self.write('tests/test_skip.py',
+                   'import pytest\n@pytest.mark.skip(reason="no")\ndef test_v():\n    pass\n')
+        result = await self.check([str(exe), '-q', '-p', 'no:cacheprovider', 'tests/test_skip.py'])
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['check']['kind'], 'pytest')
+        self.assertEqual(result['check']['counts']['skipped'], 1)
+        self.assertIn('skipped', result['check']['reason'])
 
     async def test_standard_discover_pattern_preserved(self):
         self.write('tests/__init__.py', '')
@@ -426,13 +492,13 @@ class NativeRunnerTests(ProjectCase):
 
 
 class FakePytestTests(ProjectCase):
-    def run_with_fake_pytest(self, report_outcome='passed'):
+    def run_with_fake_pytest(self, report_outcome='passed', report_when='call'):
         import types
         root = self.root
         class Item:
             path = root / 'tests' / 'test_fake.py'
         class Report:
-            when = 'call'
+            when = report_when
             passed = report_outcome == 'passed'
             failed = report_outcome == 'failed'
             skipped = report_outcome == 'skipped'
@@ -466,6 +532,15 @@ class FakePytestTests(ProjectCase):
         self.assertFalse(passed)
         self.assertEqual(counts['skipped'], 1)
 
+    def test_pytest_collector_setup_skipped_fails(self):
+        # Real @pytest.mark.skip reports during setup, with no call report.
+        passed, counts, _origins, _violations, reason = self.run_with_fake_pytest(
+            'skipped', report_when='setup')
+        self.assertFalse(passed)
+        self.assertEqual(counts['skipped'], 1)
+        self.assertEqual(counts['run'], 1)
+        self.assertEqual(reason, 'all pytest tests were skipped')
+
 
 class GuestSharingTests(ProjectCase):
     def test_guest_uses_shared_runner(self):
@@ -497,6 +572,11 @@ class GuestSharingTests(ProjectCase):
         self.assertFalse(guest._looks_like_test_command([PY, 'verify.py', '-m', 'unittest']))
         self.assertFalse(guest._looks_like_test_command([PY, '-Bc', '-m unittest']))
         self.assertFalse(guest._looks_like_test_command([PY, '-m', 'unittest.main']))
+        self.assertTrue(guest._looks_like_test_command(['py.test', '-q']))
+        self.assertTrue(guest._looks_like_test_command(['pytest.exe', '-q']))
+        self.assertTrue(guest._looks_like_test_command(['python3.13t.exe', '-m', 'pytest']))
+        self.assertFalse(guest._looks_like_test_command(['py.py', '-m', 'unittest']))
+        self.assertFalse(guest._looks_like_test_command(['pytest.py', '-q']))
         self.write('mypkg/__init__.py', 'VALUE = 5\n')
         self.write('tests/test_g.py',
                    'import unittest\nfrom mypkg import VALUE\n'

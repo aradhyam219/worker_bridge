@@ -38,12 +38,27 @@ TRUSTED_RUNNER = Path(__file__).resolve()
 IGNORED_DIRS = {'.git', '__pycache__', '.venv', 'venv', 'node_modules', '.tox', '.mypy_cache', '.pytest_cache'}
 
 
+def _program_name(name):
+    """Casefolded basename with only a trailing Windows ``.exe`` removed.
+
+    ``Path.stem`` is deliberately not used: it strips any last suffix, so
+    ``py.test`` would collapse to ``py`` (the launcher) and so would the
+    script name ``py.py``.
+    """
+    base = re.split(r'[\\/]', str(name))[-1].casefold()
+    return base[:-4] if base.endswith('.exe') else base
+
+
 def _is_python_exe(name):
-    return re.fullmatch(r'pythonw?(?:\d+(?:\.\d+)*)?', Path(str(name)).stem.casefold()) is not None
+    return re.fullmatch(r'pythonw?(?:\d+(?:\.\d+)*t?)?', _program_name(name)) is not None
 
 
 def _is_py_launcher(name):
-    return Path(str(name)).stem.casefold() in ('py', 'pyw')
+    return _program_name(name) in ('py', 'pyw')
+
+
+def _is_pytest_exe(name):
+    return _program_name(name) in ('pytest', 'py.test')
 
 
 # Windows py launcher selectors: -3, -3.11, -3.11-64, -V:3.11, -V:Company/Tag
@@ -68,7 +83,7 @@ def _parse_command(argv):
     if not argv or not argv[0]:
         return None, []
     argv = [str(item) for item in argv]
-    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
+    if _is_pytest_exe(argv[0]):
         return {'kind': 'pytest', 'args': argv[1:]}, []
     launcher = _is_py_launcher(argv[0])
     if not launcher and not _is_python_exe(argv[0]):
@@ -129,8 +144,9 @@ def classify(argv):
 def _pytest_interpreter(argv0):
     located = argv0 if Path(argv0).is_absolute() else shutil.which(argv0)
     if located:
+        located_path = Path(located)
         try:
-            first = Path(located).read_text(encoding='utf-8', errors='replace').splitlines()[0]
+            first = located_path.read_text(encoding='utf-8', errors='replace').splitlines()[0]
         except (OSError, IndexError):
             first = ''
         if first.startswith('#!'):
@@ -139,6 +155,16 @@ def _pytest_interpreter(argv0):
                 return parts[0]
             if parts and len(parts) > 1 and parts[0].endswith('env'):
                 return parts[1]
+        # Windows venv launchers (pytest.exe) carry no shebang.  Use the
+        # sibling interpreter only for a verified venv layout --
+        # <venv>/Scripts|bin beside python[.exe] with pyvenv.cfg at the
+        # venv root -- never for a merely adjacent python executable.
+        if located_path.parent.name.casefold() in ('scripts', 'bin') \
+                and (located_path.parent.parent / 'pyvenv.cfg').is_file():
+            sibling = located_path.with_name(
+                'python.exe' if located_path.suffix.casefold() == '.exe' else 'python')
+            if sibling.is_file():
+                return str(sibling)
     return sys.executable
 
 
@@ -152,7 +178,7 @@ def interpreter_command(argv):
     if not argv or not argv[0]:
         return []
     argv = [str(item) for item in argv]
-    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
+    if _is_pytest_exe(argv[0]):
         return [_pytest_interpreter(argv[0])]
     _info, launcher_args = _parse_command(argv)
     exe = str(argv[0])
@@ -161,12 +187,9 @@ def interpreter_command(argv):
 
 
 def resolve_interpreter(argv):
-    if Path(argv[0]).stem.casefold() in ('pytest', 'py.test'):
-        return _pytest_interpreter(argv[0])
-    exe = str(argv[0])
-    if Path(exe).is_absolute():
-        return exe
-    return shutil.which(exe) or exe
+    """Single located executable (no launcher selector); ``interpreter_command`` is the sole resolver."""
+    command = interpreter_command(argv)
+    return command[0] if command else ''
 
 
 def _has_python_files(directory, depth=3):
@@ -600,7 +623,11 @@ def _summarise_pytest(config):
                     counts['errors'] += 1
             elif report.when == 'call' and report.passed:
                 counts['passed'] += 1
-            elif report.when == 'call' and report.skipped:
+            elif report.when in ('setup', 'call') and getattr(report, 'skipped', False):
+                # @pytest.mark.skip and fixture skips are raised during
+                # setup (no call report follows); a skip in the test body
+                # arrives as a call report instead.  getattr keeps minimal
+                # fake reports without a skipped attribute compatible.
                 counts['skipped'] += 1
 
         def pytest_sessionfinish(self, session, exitstatus):
