@@ -19,10 +19,13 @@ allowed to finish and persist priced ledger rows before either kill, so
 the only unknown charge is the held task request.
 """
 import asyncio
+from contextlib import contextmanager
+import errno
 from io import BytesIO
 import json
 import tomllib
 from threading import Event, Lock
+import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
 from pathlib import Path
@@ -30,6 +33,7 @@ from pathlib import Path
 from tests.parallel_recovery import call, connection, rejected
 from worker_bridge.acp import RUNTIME
 from worker_bridge.fixture import git
+from worker_bridge.host import lock as host_lock
 from worker_bridge.project import identify
 from worker_bridge.provider import ScriptedProvider
 from worker_bridge.register import NAME, register
@@ -41,9 +45,50 @@ STREAM_COST = 2.75
 DELEGATED_COST = 0.5
 
 
+@contextmanager
+def counter_gate(path):
+    """Yield True holding the gate lock, or False if contended.
+
+    Only EACCES/EAGAIN from host_lock itself is contention; all other
+    failures propagate. The yield is outside the try so exceptions from
+    the gated body (the save, or kill/wait) are never mistaken for it.
+    """
+    with Path(path).open('a+b') as stream:
+        stream.seek(0)
+        try:
+            host_lock(stream)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            acquired = False
+        else:
+            acquired = True
+        yield acquired
+
+
+def gate_save_counter(gateway, gate_path, *, timeout=15):
+    """Gate durable counter writes; the original runs exactly once, under lock."""
+    original = gateway.state_store.save_counter
+
+    def gated_save_counter(*args, **kwargs):
+        deadline = time.monotonic() + timeout
+        while True:
+            with counter_gate(gate_path) as acquired:
+                if acquired:
+                    return original(*args, **kwargs)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'counter gate not acquired within {timeout}s')
+            time.sleep(0.02)
+
+    gateway.state_store.save_counter = gated_save_counter
+    return gated_save_counter
+
+
 async def main():
     source = RUNTIME / 'project-tests' / ('replay-' + uuid.uuid4().hex[:8])
     source.mkdir(parents=True)
+    # Per-probe gate file under runtime, outside the git source.
+    gate_path = source.parent / f'{source.name}-counter-gate.lock'
     (source / 'app.py').write_text('VALUE = 1\n')
     git(source, 'init', '-q')
     git(source, 'config', 'user.name', 'Bridge Test')
@@ -166,7 +211,15 @@ async def main():
                      'gateway.pilot_key = lambda: "fixture-key"; '
                      'sys.argv = ["worker_bridge.server", *sys.argv[1:]]; '
                      'runpy.run_module("worker_bridge.server", run_name="__main__")')
-        entry['args'] = ['-c', bootstrap, *entry['args'][entry['args'].index('--project'):]]
+        # Only the two hard-killed fixture children gate counter writes:
+        # prefix installs the wrapper, then the plain bootstrap runs as-is.
+        kill_prefix = ('import worker_bridge.live_gateway as gateway; '
+                       'import tests.replay_interruption as replay_probe; '
+                       f'replay_probe.gate_save_counter(gateway, {str(gate_path)!r}); ')
+        kill_bootstrap = kill_prefix + bootstrap
+        tail = entry['args'][entry['args'].index('--project'):]
+        entry['args'] = ['-c', bootstrap, *tail]
+        kill_entry = {**entry, 'args': ['-c', kill_bootstrap, *tail]}
 
         index = 1
 
@@ -214,42 +267,46 @@ async def main():
             except (OSError, ValueError):
                 return None
 
-        async def wait_background_priced(worker, baseline, *, streamed):
-            # Bounded condition, not a timing window: every background POST
-            # forwarded so far has a durable priced ledger row. Gateway
-            # counter == upstream POST delta rules out a forwarded-but-not-
-            # yet-appended POST; background = delta minus the one held task
-            # POST; for a stream, the task generation row is durable too.
-            async with asyncio.timeout(15):
-                while True:
-                    delta = post_counts()[0] - baseline[0]
-                    forwarded, snapshot = gateway_requests(worker), ledger_snapshot(worker)
-                    if forwarded == delta and snapshot is not None:
-                        priced = sum(cost is not None and generation != STREAM_ID
-                                     for generation, cost in snapshot)
-                        if priced == delta - 1 and \
-                                (not streamed or STREAM_ID in {g for g, _ in snapshot}):
-                            return
-                    await asyncio.sleep(0.1)
+        def background_priced(worker, baseline, *, streamed):
+            # Why: counter == POST delta rules out a forwarded-but-not-yet-
+            # appended POST; priced == delta-1 means every background POST
+            # (delta minus the one held task POST) has a durable priced row,
+            # plus the streamed task row when streamed.
+            delta = post_counts()[0] - baseline[0]
+            forwarded, snapshot = gateway_requests(worker), ledger_snapshot(worker)
+            if forwarded != delta or snapshot is None:
+                return False
+            priced = sum(cost is not None and generation != STREAM_ID
+                         for generation, cost in snapshot)
+            return priced == delta - 1 and \
+                (not streamed or STREAM_ID in {g for g, _ in snapshot})
 
         async def hard_kill_worker(armed_mode, seen, assignment, *, streamed=False):
             state['armed'] = armed_mode
             kill_release.clear()
-            async with connection(entry) as client:
+            async with connection(kill_entry) as client:
                 process, _, _ = client
                 baseline = post_counts()
                 worker = await start_worker(client, assignment)
                 try:
                     assert await asyncio.to_thread(seen.wait, 20), \
                         f'upstream never took the held {armed_mode} task request'
-                    await wait_background_priced(worker, baseline, streamed=streamed)
-                    # Hard-kill only this probe's disposable bridge child.
-                    # Teardown mirrors tests.parallel_recovery: kill()+wait()
-                    # inside connection(), whose finally closes stdin (bounded
-                    # wait, then kill again) and reaps the dead process.
-                    process.kill()
-                    async with asyncio.timeout(10):
-                        await process.wait()
+                    # Why gate the final snapshot: a background admission after
+                    # an unlocked snapshot but before kill() would increment
+                    # the durable counter (or POST) with no priced row. Under
+                    # the gate a late admission is blocked in its counter
+                    # write, so a matched snapshot + kill is atomic. The 15s
+                    # bound stays below the handler's 20s hold.
+                    async with asyncio.timeout(15):
+                        while True:
+                            with counter_gate(gate_path) as acquired:
+                                if acquired and background_priced(
+                                        worker, baseline, streamed=streamed):
+                                    process.kill()
+                                    async with asyncio.timeout(10):
+                                        await process.wait()
+                                    break
+                            await asyncio.sleep(0.1)
                 finally:
                     kill_release.set()
                 # Freeze the delta: an upstream handler accepted before the
