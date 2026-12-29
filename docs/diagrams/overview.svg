@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="230" viewBox="0 0 1000 230" role="img" aria-labelledby="title desc">
+  <title id="title">One Codex conversation. A team of coding workers. You stay in control.</title>
+  <desc id="desc">One assignment branches into three parallel workspaces, then converges at a verification check.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="0.35">
+      <stop stop-color="#10223d"/><stop offset="1" stop-color="#153f54"/>
+    </linearGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1.2" fill="#a1cede" opacity=".24"/>
+    </pattern>
+    <g id="code">
+      <rect x="-32" y="-25" width="64" height="50" rx="9" fill="#193a56" stroke="#89bcff" stroke-width="2"/>
+      <path d="M-15 -1l-7 6 7 6m30 -12 7 6-7 6M4 -5l-7 20" stroke="#d8eaff" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M-30 -13h60" stroke="#89bcff"/>
+      <circle cx="-21" cy="-19" r="2" fill="#83dfe2"/><circle cx="-14" cy="-19" r="2" fill="#83dfe2"/>
+    </g>
+  </defs>
+  <rect width="1000" height="230" rx="18" fill="url(#sky)"/>
+  <rect x="510" width="490" height="230" rx="18" fill="url(#grid)"/>
+  <g font-family="Segoe UI, Arial, sans-serif" font-weight="700" font-size="36" fill="#f8fbff">
+    <text x="40" y="74">One Codex conversation.</text>
+    <text x="40" y="126">A team of coding workers.</text>
+    <text x="40" y="178" fill="#7ce6cc">You stay in control.</text>
+  </g>
+  <g fill="none" stroke-width="3.5">
+    <path d="M585 115H753M624 115C680 115 641 44 704 44H754M624 115C680 115 641 186 704 186H754" stroke="#89bcff"/>
+    <path d="M754 115H920M754 44H804C867 44 828 115 884 115M754 186H804C867 186 828 115 884 115" stroke="#7ce6cc"/>
+  </g>
+  <g fill="#89bcff">
+    <circle cx="624" cy="115" r="6"/><circle cx="704" cy="44" r="5"/><circle cx="704" cy="186" r="5"/>
+  </g>
+  <g fill="#7ce6cc">
+    <circle cx="884" cy="115" r="6"/><circle cx="804" cy="44" r="5"/><circle cx="804" cy="186" r="5"/>
+  </g>
+  <use href="#code" x="754" y="44"/><use href="#code" x="754" y="115"/><use href="#code" x="754" y="186"/>
+  <path d="M557 86h41q12 0 12 12v29q0 12-12 12h-18l-19 13v-13h-4q-12 0-12-12V98q0-12 12-12" fill="#89bcff"/>
+  <path d="M561 106h33m-33 14h23" stroke="#10223d" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="924" cy="115" r="32" fill="#7ce6cc"/>
+  <path d="M909 115l10 10 20-22" fill="none" stroke="#123951" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

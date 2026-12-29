@@ -1,53 +1,68 @@
 # Worker Bridge
 
-**One Codex conversation. A team of coding workers. You stay in control.**
+![One Codex conversation. A team of coding workers. You stay in control.](docs/diagrams/overview.svg)
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20x64-0078D4)](docs/SETUP.md)
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB)](docs/SETUP.md)
-[![Release](https://img.shields.io/github/v/tag/aradhyam219/worker_bridge?label=release)](https://github.com/aradhyam219/worker_bridge/tags)
+[![Latest tag](https://img.shields.io/github/v/tag/aradhyam219/worker_bridge?label=latest%20tag)](https://github.com/aradhyam219/worker_bridge/tags)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](LICENSE)
 
-Worker Bridge lets you continue working in your usual Codex chat while your supervisor delegates coding tasks to external AI models through OpenCode with OpenRouter.
+**Worker Bridge lets you run a team of coding workers from the Codex conversation you already use.** Describe the change you want, agree on a plan and let Codex coordinate the work.
 
-The idea is simple. Give Codex responsibility for architecture, planning, task allocation, review and integration. Let capable, affordable workers handle appropriate implementation and investigation tasks, working independently or in parallel.
+Codex stays responsible for architecture, task allocation, review and integration. It can give one OpenCode worker a bug to reproduce, another a bounded implementation task and a third an independent review. Each worker gets its own workspace and uses a model you approve through OpenRouter.
 
-You talk to Codex naturally. It manages the workers, requests corrections, monitors spending and reviews their actual code.
+The idea is to reserve more of your Codex usage for decisions that benefit from the full project context. Workers can spend their own inference budget tracing code, trying fixes and responding to review. You can ask what each worker did, inspect the changes and see what the attempts cost, including work Codex rejected.
 
-This lets you reserve more of your Codex usage for the work that benefits from its intelligence, while drawing on a flexible team of external models for implementation.
+For a small change, direct work may be quicker. Delegation is most useful when several parts of a task can move forward independently and you can describe what a correct result should do.
 
-[Getting started](#getting-started) · [How it works](#how-it-works) · [Features](#what-you-get) · [Setup guide](docs/SETUP.md) · [Operating protocol](worker_bridge/protocol.md)
+[Getting started](#getting-started) · [How it works](#how-it-works) · [Features](#what-you-get) · [Test results](#tested-through-real-delegation) · [Setup guide](docs/SETUP.md) · [Operating protocol](worker_bridge/protocol.md)
 
 ## How it works
 
+One conversation can drive several assignments in parallel. Each worker starts from a known commit. Their results come back to the same supervisor for review.
+
 ```mermaid
 flowchart TD
-    U["You · Codex chat"] --> S["Codex supervisor"]
-    S <--> B["Worker Bridge · MCP"]
-    B --> W1["OpenCode worker A"]
-    B --> W2["OpenCode worker B"]
-    B --> W3["OpenCode worker N"]
-    W1 --> R["Local inference broker"]
-    W2 --> R
-    W3 --> R
-    R --> O["OpenRouter · selected models"]
+    U["Your Codex chat"] --> S["Codex<br/>supervisor"]
+    S <-->|MCP| B["Worker Bridge"]
+    B --> W1["OpenCode<br/>worker A"]
+    B --> W2["OpenCode<br/>worker B"]
+    B --> W3["OpenCode<br/>worker N"]
+    B <-->|Inference| R["Local broker"]
+    R <--> O["OpenRouter"]
+    O <--> P["Selected model<br/>and provider"]
     W1 --> A["Workspace A"]
     W2 --> C["Workspace B"]
     W3 --> D["Workspace N"]
-    A --> V["Supervisor review and independent verification"]
+    A --> V["Codex review<br/>and verification"]
     C --> V
     D --> V
-    V -->|"Accepted"| I["Supervisor branch · integration checks"]
-    I -->|"Your approval"| L["Your local branch"]
-    L -->|"Your instruction"| G["Remote repository"]
+    V -->|Accepted| I["Run integration<br/>checks"]
+    I -->|You approve| L["Your local<br/>branch"]
+    L -->|You request it| G["Remote<br/>repository"]
 ```
 
-Each worker has its own workspace, either a native Git worktree or an isolated Docker clone. The bridge manages the worker lifecycle, inference routing and usage, while Codex remains responsible for all review and integration decisions.
+Codex connects to Worker Bridge through the Model Context Protocol (MCP). The bridge manages OpenCode sessions through the Agent Client Protocol (ACP). All workers use the local broker for model requests. The broker sends the relevant prompts, code and tool results through OpenRouter to the provider selected for each worker.
 
 1. **Plan together.** Describe a task in your existing Codex conversation. Codex decides where delegation makes sense.
 2. **Delegate.** Workers receive focused assignments, relevant project and skill instructions, edit boundaries and verification commands.
 3. **Implement.** Workers investigate, edit and test independently. Codex can send follow-ups, extend allowances or stop a worker.
 4. **Review.** Codex inspects the actual changes, requests corrections when necessary and independently verifies the exact candidate. Accepted changes are integrated and checked together in the supervisor worktree.
 5. **Deliver.** Codex commits the reviewed result locally. You approve promotion to your branch and separately decide when to push remotely.
+
+### Example · fixing a CSV reader
+
+Imagine a CSV reader that silently drops the last row when the file ends without a newline. You could ask Codex to handle it in one message.
+
+> Find out why the last row disappears. Keep the existing CSV API. Give me a regression test, the smallest fix that passes it and a review of edge cases. Show me the evidence before updating my branch.
+
+| Assignment | Scope | What Codex should get back |
+| --- | --- | --- |
+| Reproduce the bug | Read the parser and existing tests | The smallest failing input and the code path that drops the row |
+| Design a regression test | Edit the parser tests | A test that fails on the original revision and also covers an empty final field |
+| Review compatibility | Read callers and documented behavior | Whether a trailing blank line or a quoted newline should count as another record |
+
+The investigation and test design can run together. Once the expected behavior is clear, Codex can send the implementation back to the worker that traced the parser. That worker already has the relevant context. Codex can then run the same test against the original and corrected revisions, inspect the diff and check the full suite before asking you to promote the change.
 
 ## What you get
 
@@ -59,7 +74,7 @@ Each worker has its own workspace, either a native Git worktree or an isolated D
 | Persistent sessions | Resume related assignments and corrections with existing worker context. |
 | Independent verification | Acceptance is bound to the exact candidate and passing checks. |
 | Cost visibility | Track tokens and spend by provider generation, including retries and rejected candidates. Codex usage is reported separately. |
-| Context efficiency | Workers reuse relevant context, favor targeted file reads and avoid redundant commands. |
+| Context efficiency | Resume the worker that investigated a problem so a correction can build on its earlier findings. |
 | Skill guidance | Workers inherit selected portable skill instructions, frozen for the assignment and reused across follow-ups. |
 | Cancellation and recovery | Stop worker processes, recover interrupted sessions or pending exports, and reconcile outstanding charges. |
 | Privacy controls | Restrict routes, block individual models and require strict ZDR. |
@@ -70,19 +85,29 @@ Each worker has its own workspace, either a native Git worktree or an isolated D
 
 ### Models and providers
 
-The current preferred worker is **Muse Ember 1.1 via Google Vertex** (`google-vertex/global`), selected after supervised coding trials. DeepSeek V4.1 Flash 1214 and 1017 through Pearl Research FP4 are also established options.
+The [operating protocol](worker_bridge/protocol.md) lists these starting points for model selection.
 
-You can request fresh model choices at any point. The supervisor considers quality, time to acceptance, reasoning effort, token prices and cache performance. Workers retain their selected model, route and reasoning effort across follow-ups.
+| Worker model | Preferred OpenRouter route |
+| --- | --- |
+| Muse Ember 1.1 | Google Vertex Global (`google-vertex/global`) |
+| DeepSeek V4.1 Flash 1214 or 1017 | Pearl Research FP4 (`pearl-research/fp4`) |
 
-Privacy is set explicitly with `worker_privacy(policy)`. For OpenRouter, `standard` uses `data_collection: deny`. `strict_zdr` requires an account with ZDR only — including safety retention off and logging off — with the credential fingerprint locally bound and strict route eligibility verified; it never silently substitutes a non-strict route. The current Vertex Ember route has safety retention and is not strict.
+Ask Codex to check current availability and compare input, cached input and output prices before dispatch. A worker reviewing a large diff may spend most of its tokens reading. A worker implementing a feature may need several rounds of edits and test output. The price of an accepted result depends on both the rate and the number of attempts.
+
+You can choose different models for different assignments. A saved session keeps its model, provider route and reasoning effort across follow-ups. Switching any of those calls for a new worker.
+
+Set privacy with `worker_privacy(policy)` before paid work.
+
+- **Standard** sends `data_collection: deny` to OpenRouter. Providers can still retain data for safety purposes.
+- **Strict zero data retention** (`strict_zdr`) requires a ZDR-only account with safety retention and logging disabled. The bridge binds the policy to the credential fingerprint and verifies route eligibility. If verification fails, the request stops. The Vertex route used in the trials allowed safety retention and was ineligible for strict mode.
 
 ## Getting started
 
 Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. OpenRouter workers need an API key.
 
-**Linux** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout.
+**Linux x64** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout.
 
-### 1. Install the Windows plugin
+### 1. Install the plugin on Windows
 
 For this candidate, run these commands in PowerShell from the root of a trusted checkout of the exact revision you want to test. Keep that checkout available. The published v1.1.0 plugin predates these features.
 
@@ -93,11 +118,19 @@ codex plugin add worker-bridge@worker-bridge
 
 Invoke `$worker-bridge:setup` in Codex to guide the rest of the installation. The engine keeps data across upgrades. Read the [rollback limits](docs/SETUP.md#rollback-compatibility) before enabling new policy fields.
 
-Prefer to have Codex handle everything? Copy the [new-PC setup prompt](NEW_PC_SETUP_PROMPT.txt) into a chat. For existing installations, use the [update prompt](UPDATE_PROMPT.txt).
+**Try it without an API key.** With the default Windows installation, run the following in PowerShell. The smoke test uses real OpenCode with a scripted local provider. It exercises an edit, a correction and independent verification without paid inference.
+
+```powershell
+$bridge = Join-Path $env:LOCALAPPDATA 'WorkerBridge/launch.py'
+python $bridge doctor
+python $bridge smoke
+```
+
+For guided setup of a stable release, use the [new-PC prompt](NEW_PC_SETUP_PROMPT.txt) or the [update prompt](UPDATE_PROMPT.txt).
 
 ### 2. Activate in your project
 
-Open your Git repository in Codex and say:
+Open your Git repository in Codex and send this message.
 
 > Activate Worker Bridge.
 
@@ -105,30 +138,46 @@ The `worker-bridge:worker-bridge` skill helps register the project and verify th
 
 ### 3. Start working
 
-Ask Codex to work on your project as usual. Before paid delegation, confirm that the relevant committed code may be sent to the selected external provider. Codex handles assignments, supervision and review.
+Before paid work, configure your OpenRouter key on [Windows](docs/SETUP.md#3-configure-the-credential-securely) or [Linux](docs/SETUP.md#credentials-and-execution). Keep keys out of chat. Confirm which code may be shared and approve the model and provider route. OpenRouter charges are separate from Codex usage.
+
+For a first assignment, try a read-only investigation in a trusted repository.
+
+> Trace how this project handles a failed request. Have one worker follow the implementation and another check the tests. Bring me the file locations, one missing test case and the total worker spend. Leave the files unchanged.
 
 ## Supervision and execution
 
-One supervising chat owns a project's unfinished work. Workers begin from an exact committed supervisor revision. Independent tasks can share that revision, while dependent tasks can start from a later supervisor commit. Your original checkout retains its local edits and untracked files. The operating protocol directs Codex to delegate to external workers and prohibits native Codex subagents while Worker Bridge is active.
+One supervising chat owns a project’s unfinished work. Independent workers can start from the same commit. A dependent task can start later, once its prerequisite is committed in the supervisor worktree. Local edits and untracked files in your original checkout stay there. While Worker Bridge is active, the protocol directs Codex to use external workers and prohibits native Codex subagents.
 
 - The supervisor can assign read-only investigations or bounded edits to repository-relative paths.
 - Verification commands are explicit argument arrays. Protected paths and unexpected changes are checked at acceptance.
-- Workers start with 20 cumulative inference requests and five minutes per prompt by default. Allowances are dynamic rather than fixed: the supervisor sets and extends request allowances per task and correction as the work justifies, with no fixed worker concurrency or dollar cap imposed by the bridge.
+- Workers start with 20 cumulative inference requests and five minutes per prompt by default. The supervisor can adjust allowances as work progresses. The bridge imposes no fixed worker count or dollar cap.
 - Request size and output limits derive from the chosen endpoint and can be adjusted between prompts.
 - The broker honors any OpenRouter key spending limit. The supervisor tracks costs and reports each $5 milestone.
 - `worker_wait_group` defaults to compact actionable status, waits up to 120 seconds, and returns full detail only when `detailed=true` is requested. `worker_review_window(seconds)` grants an explicit bounded review window (maximum 600 seconds), during which the group is renewed.
 
 The [complete operating protocol](worker_bridge/protocol.md) describes lifecycle notifications, review, integration, escalation and context efficiency. Installed clients can retrieve it through `worker_protocol`.
 
+### When a worker needs help
+
+| What happened | What you can ask Codex to do |
+| --- | --- |
+| The change almost works | Send the failing input and expected behavior back to the same worker, then review the revised patch. |
+| Two workers need the same file | Check their scopes, give one worker ownership and start the dependent task from the reviewed commit. |
+| A test command succeeds without running tests | Inspect discovery and import paths. Supported Python checks reject empty or entirely skipped suites. |
+| A worker stops during a paid request | Recover the session and inspect the charge ledger. If the request may have reached the provider, automatic replay stays blocked. |
+| Your branch moved during the assignment | Review the new commits before promotion. The original approval was tied to a particular destination revision. |
+
+Stopping a local worker can leave an upstream request in flight. The bridge uses available generation IDs to look up missing charges. A request with no ID can remain unresolved, so a reported total can be incomplete.
+
 ### Execution boundaries
 
 Worker Bridge supports two execution modes. You can choose the boundary that fits your project.
 
-| | Native (default) | Isolated (opt-in) |
+| Boundary | Native (default) | Isolated (opt-in) |
 | --- | --- | --- |
 | Workspace | Independent Git worktree | Independent Docker clone |
 | Execution | Host user authority | Nonroot Linux container with resource limits |
-| Network | Host access for permitted code | No direct network; scoped inference relay |
+| Network | Host access for permitted code | Only the scoped inference relay |
 | Verification | Independent candidate checks | Checks in fresh isolated snapshots |
 
 Native mode is trusted execution. Use trusted repositories, commands and providers. Isolated mode requires a prepared, pinned Linux Docker image and uses no host mounts. It never silently falls back to native execution. See the [setup guide](docs/SETUP.md) for supported repository layouts, resource configuration and export recovery.
@@ -137,9 +186,18 @@ For OpenRouter, the supervisor reads its credential from Windows Credential Mana
 
 ## Tested through real delegation
 
-The following results are historical. See the [CI workflow](.github/workflows/bridge.yml) for current Windows and Ubuntu checks.
+The [1.2.5 candidate run](https://github.com/aradhyam219/worker_bridge/actions/runs/52584508194) tested the same [revision](https://github.com/aradhyam219/worker_bridge/commit/fc28b3dd08e8290ace8585ac5e407b59950f36af) on both platforms. Each job also checked installation, project registration and recovery after an interrupted request.
 
-Version 1.1.0 passed 62 of 63 discovered unit tests (one conditional skip), seven additional privacy and skill tests, native and isolated worker lifecycle checks, crash recovery and portable installation.
+| CI platform | Unit tests passed | Platform skips | Privacy and skill checks |
+| --- | ---: | ---: | ---: |
+| Windows | 595 | 7 | 7 / 7 |
+| Ubuntu | 590 | 12 | 7 / 7 |
+
+Ubuntu also exercised isolated workers, offline dependency installation and Docker daemon restart recovery. The [workflow](.github/workflows/bridge.yml) uses scripted providers for repeatable checks.
+
+For comparison, the earlier 1.1.0 release passed 62 of 63 discovered unit tests with one conditional skip, seven privacy and skill tests, native and isolated worker lifecycle checks, crash recovery and portable installation.
+
+### Paid worker trials
 
 Two small paid coding trials on identical fixtures used Muse Ember 1.1 through Google Vertex at High reasoning. Both candidates passed independent verification and were accepted.
 
@@ -148,7 +206,9 @@ Two small paid coding trials on identical fixtures used Muse Ember 1.1 through G
 | Native | 18.22 s | $0.001848 |
 | Isolated | 15.77 s | $0.001351 |
 
-These are small, warm-engine smoke tests.
+These small, warm-engine smoke tests establish that the workflow completed. They cannot tell you which mode is faster on your project or how much Codex usage delegation saves.
+
+**What the supervisor caught during development.** A Windows checkout passed its source tests, yet a wheel built there still shipped a deleted Python module. The file had survived in an old build directory. The [packaging fix](https://github.com/aradhyam219/worker_bridge/commit/47d1ae906c2a79d8fcf5471c510a5657df7bc6e6) gave every build a fresh directory. Both CI jobs now plant a stale module and verify that it stays out of the installation.
 
 ## Documentation
 
@@ -227,6 +287,13 @@ Clone Click 8.2.1 to `.runtime/trial/source` with `git clone --depth 1 --branch 
 The workers use the desktop user's Windows execution context with OpenCode tool rules. Each OpenCode process tree has a Windows Job Object for cleanup. Windows releases the project lock and closes the job handles if the bridge exits. The supervising chat can use `worker_list` after reconnecting to discover interrupted runs. The fresh bridge records them as cancelled and retains their checkouts for review. The pilot has no separate Windows security boundary. The earlier Desktop build passed Stop with one worker. The parallel and crash checks use a fresh local bridge.
 
 </details>
+
+## For curious readers
+
+How do you know a worker tested the right code? When is it safe to retry a request that may already have been billed?
+
+- [How Worker Bridge was built](docs/HOW_IT_WAS_BUILT.md) traces the engineering decisions and trade-offs behind verification, isolation and recovery.
+- [Development roadmap](docs/ROADMAP.md) explains what still needs evidence and how future designs will be evaluated.
 
 ## License
 
