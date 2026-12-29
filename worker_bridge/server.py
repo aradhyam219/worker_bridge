@@ -387,6 +387,14 @@ class Run:
             self.deadline = None
             self.worker = None
             self._apply_replay_blocked()
+            # Active cancellation (normal Stop) of a project prompt: billing
+            # still unresolved and no known refusal was copied from the
+            # gateway means the in-flight outcome is unknown; block replay
+            # until it settles. Settled/no-send billing stays plain cancelled.
+            if (self.project_run and self.state.get('status') == 'cancelled'
+                    and not self.state.get('provider_error')
+                    and worker_accounting(self, include_tokens=False)['unresolved_charges']):
+                self.state['replay_blocked'] = True
             self.state['finished_at'] = time.time()
             self.state['attempts'][-1].update(finished_at=self.state['finished_at'], status=self.state['status'])
             self.save()
@@ -938,8 +946,14 @@ def get(worker_id, owner):
         run = Run(worker_id, directory, state)
         if state['status'] == 'running':
             # Holding the project lock proves the former bridge released its job handles.
+            # A hard kill after dispatch leaves the outcome unknown: persist
+            # replay_blocked while billing is unresolved so launch cannot
+            # re-send. Settled/no-send billing recovers as plain cancelled.
             run.state.update(status='cancelled', progress=None,
                              reason='Previous bridge exited. Partial work was preserved.')
+            if (run.project_run
+                    and worker_accounting(run, include_tokens=False)['unresolved_charges']):
+                run.state['replay_blocked'] = True
             run.save()
         if (state.get('verification') or {}).get('status') == 'running':
             state['verification'].update(status='cancelled', passed=False, reason='Previous bridge exited')

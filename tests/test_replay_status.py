@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -124,6 +125,147 @@ class ReplayBlockedTests(unittest.IsolatedAsyncioTestCase):
                             run.launch('continue', 'owner')
                         self.assertEqual(seen, [])
                         self.assertIs(run.state['replay_blocked'], True)
+
+    def write_accounting(self, directory, kind):
+        directory = Path(directory)
+        (directory / 'usage.json').unlink(missing_ok=True)
+        (directory / 'request-count.txt').unlink(missing_ok=True)
+        if kind == 'none':
+            return
+        (directory / 'request-count.txt').write_text('1\n', encoding='ascii')
+        if kind == 'settled':
+            server.write_usage(directory / 'usage.json',
+                               {'gen-1': {'generation': 'gen-1', 'usage': {'cost': 0.1}}})
+        elif kind == 'missing':
+            server.write_usage(directory / 'usage.json',
+                               {'gen-1': {'generation': 'gen-1', 'usage': {}}})
+        elif kind != 'ahead':
+            raise AssertionError(kind)
+
+    def persisted(self, kind, worker_id='b' * 32, **overrides):
+        """A saved run directory as a hard-killed bridge would leave it."""
+        run = make_run(self.root, **overrides)
+        run.save()
+        runs = self.root / 'runs'
+        destination = runs / worker_id
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.move(str(run.directory), str(destination))
+        self.write_accounting(destination, kind)
+        patcher = mock.patch.object(server, 'RUNS', runs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        original = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(original)))
+        saved = json.loads((destination / 'status.json').read_text(encoding='utf-8'))
+        return destination, saved
+
+    def launch_spy(self, run):
+        seen = []
+
+        async def fake_execute(instruction):
+            seen.append(dict(run.state))
+
+        run.execute = fake_execute
+        return seen
+
+    async def assert_launch(self, run, blocked, seen):
+        with mock.patch.object(server, 'project', mock.Mock()):
+            if blocked:
+                with self.assertRaisesRegex(ValueError, 'unresolved charges'):
+                    run.launch('continue', 'owner')
+                self.assertEqual(seen, [])
+            else:
+                run.launch('continue', 'owner')
+                await run.task
+                self.assertEqual(len(seen), 1)
+
+    async def test_get_hard_kill_unresolved_persists_block_and_never_sends(self):
+        for kind in ('ahead', 'missing'):
+            with self.subTest(kind=kind):
+                destination, saved = self.persisted(kind)
+                self.assertEqual(saved['status'], 'running')
+                self.assertNotIn('replay_blocked', saved)
+                run = server.get('b' * 32, 'owner')
+                self.assertEqual(run.state['status'], 'cancelled')
+                self.assertIs(run.state['replay_blocked'], True)
+                on_disk = json.loads((destination / 'status.json').read_text(encoding='utf-8'))
+                self.assertEqual(on_disk['status'], 'cancelled')
+                self.assertIs(on_disk['replay_blocked'], True)
+                seen = self.launch_spy(run)
+                await self.assert_launch(run, True, seen)
+                self.assertIs(run.state['replay_blocked'], True)
+
+    async def test_get_hard_kill_settled_or_no_send_recovers_and_launches(self):
+        for kind in ('settled', 'none'):
+            with self.subTest(kind=kind):
+                self.persisted(kind, worker_id='c' * 32)
+                run = server.get('c' * 32, 'owner')
+                self.assertEqual(run.state['status'], 'cancelled')
+                self.assertNotIn('replay_blocked', run.state)
+                seen = self.launch_spy(run)
+                await self.assert_launch(run, False, seen)
+                self.assertNotIn('replay_blocked', seen[0])
+
+    async def test_claim_refuses_unresolved_running_and_leaves_record_untouched(self):
+        destination, _ = self.persisted('ahead', worker_id='d' * 32)
+        with self.assertRaisesRegex(ValueError, 'unsettled billing'):
+            server.claim_project_work('owner')
+        on_disk = json.loads((destination / 'status.json').read_text(encoding='utf-8'))
+        self.assertEqual(on_disk['status'], 'running')
+        self.assertNotIn('replay_blocked', on_disk)
+
+    async def test_claim_settled_running_recovers_as_plain_cancelled(self):
+        destination, _ = self.persisted('settled', worker_id='e' * 32)
+        server.claim_project_work('owner')
+        on_disk = json.loads((destination / 'status.json').read_text(encoding='utf-8'))
+        self.assertEqual(on_disk['status'], 'cancelled')
+        self.assertNotIn('replay_blocked', on_disk)
+
+    async def test_active_cancellation_marks_unresolved_and_settled_resumes(self):
+        # execute() re-raises CancelledError after recording the cancelled
+        # outcome; drive() must therefore be wrapped, not awaited bare.
+        async def fake_supervise(profile, instruction, expected):
+            raise asyncio.CancelledError
+
+        for kind in ('ahead', 'missing', 'settled'):
+            with self.subTest(kind=kind):
+                directory = self.root / 'run'
+                directory.mkdir(parents=True, exist_ok=True)
+                self.write_accounting(directory, kind)
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.drive(fake_supervise)
+                run = self.run
+                self.assertEqual(run.state['status'], 'cancelled')
+                seen = self.launch_spy(run)
+                if kind == 'settled':
+                    self.assertNotIn('replay_blocked', run.state)
+                    await self.assert_launch(run, False, seen)
+                else:
+                    self.assertIs(run.state['replay_blocked'], True)
+                    saved = json.loads(
+                        (directory / 'status.json').read_text(encoding='utf-8'))
+                    self.assertIs(saved['replay_blocked'], True)
+                    await self.assert_launch(run, True, seen)
+
+    async def test_active_cancellation_after_known_refusal_does_not_block(self):
+        async def fake_supervise(profile, instruction, expected):
+            self.gateway.provider_error = (
+                'OpenRouter rejected the worker request (HTTP 429)')
+            raise asyncio.CancelledError
+
+        directory = self.root / 'run'
+        directory.mkdir(parents=True, exist_ok=True)
+        self.write_accounting(directory, 'ahead')
+        with self.assertRaises(asyncio.CancelledError):
+            await self.drive(fake_supervise)
+        run = self.run
+        self.assertEqual(run.state['status'], 'cancelled')
+        self.assertNotIn('replay_blocked', run.state)
+        seen = self.launch_spy(run)
+        await self.assert_launch(run, False, seen)
 
 
 if __name__ == '__main__':
