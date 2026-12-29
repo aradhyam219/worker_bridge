@@ -988,9 +988,6 @@ def worker_accounting(run, include_tokens=True):
         requested = state_store.load_counter(run.directory / 'request-count.txt')
         rows = read_usage(ledger).values()
     with_usage = sum(bool(row['usage']) and row.get('cost_source') != 'generation' for row in rows)
-    zen_unconfirmed_costs = sum(
-        row.get('route') == 'opencode-zen' and row.get('cost_source') != 'zen_response'
-        for row in rows)
     charges = {row['generation']: row['usage'].get('cost') for row in rows}
     cost = sum((Decimal(str(value)) for value in charges.values() if value is not None), Decimal(0))
     no_id = max(0, requested - len(charges))
@@ -1000,7 +997,6 @@ def worker_accounting(run, include_tokens=True):
             'requests_without_generation_id': no_id, 'unresolved_charges': no_id + missing_cost,
             'reported_cost_usd': float(cost),
             'missing_cost': missing_cost,
-            'zen_unconfirmed_costs': zen_unconfirmed_costs,
             'ledger': str(ledger) if charges else None}
     if include_tokens:
         result['tokens'] = token_accounting(rows, requested)
@@ -1017,8 +1013,8 @@ def reconcile_worker_costs(owner, runs):
             continue
         ledger = run.directory / 'usage.json'
         for generation, row in read_usage(ledger).items():
-            # Never disclose anonymous Zen request IDs to OpenRouter.
-            if row.get('route') == 'opencode-zen':
+            # Never disclose reserved-prefix foreign request IDs to OpenRouter.
+            if str(row.get('route') or '').startswith('opencode-'):
                 continue
             if row['usage'].get('cost') is None:
                 ledgers[generation] = (run.worker_id, ledger, row.get('key_fingerprint'))
@@ -1193,8 +1189,7 @@ async def worker_costs(ctx: Context, worker_ids: list[str] | None = None) -> dic
             workers.append({'worker_id': run.worker_id, 'status': observed_status(run),
                             'settings': settings, **worker_accounting(run)})
         fields = ('requests', 'generations_with_usage', 'requests_without_usage',
-                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
-                  'zen_unconfirmed_costs')
+                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
         total = {field: sum(row[field] for row in workers) for field in fields}
         cost = sum((Decimal(str(row['reported_cost_usd'])) for row in workers), Decimal(0))
         total['reported_cost_usd'] = float(cost)
@@ -1374,25 +1369,9 @@ async def worker_privacy(ctx: Context, policy: dict | None = None, approval: dic
 
 @app.tool()
 async def worker_models(query: str = '', model: str = '') -> dict:
-    """Search OpenRouter, use query="zen" for free candidates, or inspect an exact model."""
-    if model.startswith('opencode/') or (not model and query.casefold() in ('zen', 'opencode-zen')):
-        from worker_bridge import zen
-        policy = load_project_policy(RUNS / 'privacy.json')
-        notice = 'Free · Third-party availability · Data retention may apply'
-        if not model:
-            # Discovery is offline. Only an exact, permitted selection fetches pricing.
-            return {'route': zen.ROUTE, 'notice': notice, 'availability_checked': False,
-                    'models': [{'id': name, 'consented': name in policy.get('zen_models', []),
-                                'blocked': name in policy.get('blocked_models', [])}
-                               for name in zen.MODELS]}
-        zen.validate_selection(model, zen.ROUTE, policy)
-        limits = await asyncio.to_thread(zen.endpoint_limits, model)
-        return {'model': model, 'notice': notice, 'rates': 'USD per token',
-                'endpoints': [{'tag': zen.ROUTE, 'provider_name': 'OpenCode Zen',
-                               'pricing': {'prompt': '0', 'completion': '0'},
-                               'context_length': limits['context'], 'max_prompt_tokens': limits['prompt'],
-                               'max_completion_tokens': limits['completion'], 'strict_zdr_eligible': False,
-                               'privacy_eligible': True}]}
+    """Search OpenRouter or inspect an exact model."""
+    if model.startswith('opencode/'):
+        raise ValueError('Reserved opencode/ models are not available via OpenRouter')
     if model:
         model_settings(model, 'meta', 'high')
         try:
@@ -1875,8 +1854,7 @@ async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
         changed = [row for row in rows if initial is None or
                    signal[0].get(row['worker_id']) != initial[0].get(row['worker_id'])]
         fields = ('requests', 'generations_with_usage', 'requests_without_usage',
-                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
-                  'zen_unconfirmed_costs')
+                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
         costs = {'total': {'reported_cost_usd': float(cost),
                            **{field: sum(a[field] for a in accounts.values()) for field in fields},
                            'tokens': combine_token_accounting(worker_accounting(run)['tokens']

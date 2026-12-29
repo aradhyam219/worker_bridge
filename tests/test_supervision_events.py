@@ -73,20 +73,23 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
 
     def mixed_rows(self):
         return [
-            {'generation': 'gen-zen-legacy', 'route': 'opencode-zen',
+            {'generation': 'gen-foreign-legacy', 'route': 'opencode-foreign',
              'usage': {'cost': 0}},
-            {'generation': 'gen-zen-catalog', 'route': 'opencode-zen',
-             'cost_source': 'zen_catalog', 'usage': {'cost': 0.01}},
-            {'generation': 'gen-zen-response', 'route': 'opencode-zen',
-             'cost_source': 'zen_response', 'usage': {'cost': 0}},
+            {'generation': 'gen-foreign-catalog', 'route': 'opencode-foreign',
+             'cost_source': 'foreign_catalog', 'usage': {'cost': 0.01}},
+            {'generation': 'gen-foreign-response', 'route': 'opencode-foreign',
+             'cost_source': 'foreign_response', 'usage': {'cost': 0}},
             {'generation': 'gen-paid', 'route': 'meta', 'usage': {'cost': 0.25}},
         ]
 
-    async def test_worker_accounting_counts_unconfirmed_zen_only(self):
+    async def test_worker_accounting_preserves_mixed_totals(self):
         self.write_accounting(self.mixed_rows())
         account = server.worker_accounting(self.run)
-        self.assertIs(type(account['zen_unconfirmed_costs']), int)
-        self.assertEqual(account['zen_unconfirmed_costs'], 2)
+        # Exact key set proves no extra counter field is present.
+        self.assertEqual(set(account), {
+            'requests', 'generations_with_usage', 'requests_without_usage',
+            'requests_without_generation_id', 'unresolved_charges',
+            'reported_cost_usd', 'missing_cost', 'ledger', 'tokens'})
         self.assertAlmostEqual(account['reported_cost_usd'], 0.26)
         self.assertEqual(account['requests'], 4)
         self.assertEqual(account['generations_with_usage'], 4)
@@ -98,40 +101,65 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
             lock=threading.Lock(),
             records={row['generation']: row for row in self.mixed_rows()},
             requests=4)
-        self.assertEqual(server.worker_accounting(self.run)['zen_unconfirmed_costs'], 2)
+        self.assertAlmostEqual(
+            server.worker_accounting(self.run)['reported_cost_usd'], 0.26)
 
-    async def test_worker_accounting_paid_only_has_zero_zen_unconfirmed(self):
+    async def test_worker_accounting_paid_only_totals(self):
         self.write_accounting([
             {'generation': 'gen-paid-1', 'route': 'meta', 'usage': {'cost': 0.1}},
             {'generation': 'gen-paid-2', 'route': 'meta',
              'cost_source': 'generation', 'usage': {'cost': 0.2}},
         ])
         account = server.worker_accounting(self.run)
-        self.assertEqual(account['zen_unconfirmed_costs'], 0)
         self.assertAlmostEqual(account['reported_cost_usd'], 0.3)
         self.assertEqual(account['unresolved_charges'], 0)
 
-    async def test_worker_costs_total_includes_zen_unconfirmed(self):
+    async def test_worker_costs_total_preserves_paid_totals(self):
         self.write_accounting(self.mixed_rows())
         self.run.state.update(target='project', settings={
             'model': 'meta/muse-ember-1.1', 'route': 'meta', 'effort': 'high'})
         with patch.object(server, 'PROJECT_ROOT', Path(self.temp.name)):
             result = await server.worker_costs(self.ctx)
-        self.assertEqual(result['workers'][0]['zen_unconfirmed_costs'], 2)
-        self.assertEqual(result['total']['zen_unconfirmed_costs'], 2)
+        self.assertEqual(set(result['total']), {
+            'requests', 'generations_with_usage', 'requests_without_usage',
+            'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
+            'reported_cost_usd', 'tokens'})
         self.assertAlmostEqual(result['total']['reported_cost_usd'], 0.26)
         self.assertEqual(result['total']['unresolved_charges'], 0)
         self.assertEqual(result['total']['missing_cost'], 0)
 
-    async def test_group_wait_total_includes_zen_unconfirmed(self):
+    async def test_group_wait_total_preserves_paid_totals(self):
         self.write_accounting(self.mixed_rows())
         self.run.state['target'] = 'project'
         with patch.object(server, 'PROJECT_ROOT', Path(self.temp.name)):
             result = await server.worker_wait_group(self.ctx, seconds=0)
-        self.assertEqual(result['costs']['total']['zen_unconfirmed_costs'], 2)
+        self.assertEqual(set(result['costs']['total']), {
+            'requests', 'generations_with_usage', 'requests_without_usage',
+            'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
+            'reported_cost_usd', 'tokens'})
         self.assertAlmostEqual(result['costs']['total']['reported_cost_usd'], 0.26)
         self.assertEqual(result['costs']['total']['unresolved_charges'], 0)
         self.assertEqual(result['costs']['total']['missing_cost'], 0)
+
+    async def test_reconcile_skips_reserved_prefix_foreign_receipts(self):
+        self.write_accounting([
+            {'generation': 'gen-foreign-missing', 'route': 'opencode-foreign',
+             'usage': {'cost': None}},
+        ])
+        run = SimpleNamespace(directory=self.run.directory, worker_id='f' * 32,
+                              running=False)
+        with patch.object(server, 'generation_costs') as lookup:
+            server.reconcile_worker_costs('reconcile-owner', [run])
+        lookup.assert_not_called()
+        self.assertNotIn('reconcile-owner', server.reconciliation_tasks)
+
+    async def test_worker_models_rejects_reserved_model_before_network(self):
+        with patch.object(server, 'catalog') as lookup, \
+                patch.object(server, 'model_settings') as settings:
+            with self.assertRaises(ValueError):
+                await server.worker_models(model='opencode/some-model')
+        lookup.assert_not_called()
+        settings.assert_not_called()
 
     async def test_expired_lease_cannot_be_revived(self):
         self.run.lease_until = time.monotonic() - 1
