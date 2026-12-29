@@ -225,8 +225,9 @@ The isolated verifier ran both tests from `/workspace` with no network.
 - [ ] Repeat Windows and Ubuntu CI on the final candidate. Confirm a fresh
   Codex Desktop project session discovers the installed server. An MCP
   subprocess handshake alone cannot establish Desktop discovery.
-- [ ] Restart a disposable Docker daemon during verification. The local
-  Docker Desktop daemon is shared and was left running.
+- [ ] Confirm the hosted Linux daemon restart check in the final run.
+  The shared Windows Docker Desktop daemon was left running. A separate
+  Windows daemon restart still requires a disposable Windows host.
 
 #### Recovery checks after the Windows upgrade
 
@@ -299,6 +300,20 @@ disposable checks on this revision covered the following cases.
   disposable fixtures referenced it. A separate project refused the
   missing ID without changing its policy. An explicit local policy update
   resolved the new image. See [image retention](SETUP.md#docker-image-refresh-after-upgrade).
+
+[Run 10](https://github.com/aradhyam219/worker_bridge/actions/runs/52413713232)
+at `98a0bff` passed on both systems. Windows passed 587 tests with seven
+skips. Ubuntu passed 583 with eleven skips including two new NTFS cases.
+Both platforms checked installed launcher and MCP versions against the
+package and plugin manifests. A local stale plugin fixture failed that
+check as expected. The Codex Desktop app server read the upgraded project
+configuration. A global tool listing outside a project did not load it.
+
+The final Linux workflow step exercises a Docker service restart on a
+disposable GitHub-hosted VM only. It checks for a local socket, an active
+guest and no other running containers. It requires a new daemon PID,
+a failed interrupted verification and successful independent verification
+of the unchanged candidate. Never run this restart probe on shared Docker.
 
 ### Anonymous Zen validation
 

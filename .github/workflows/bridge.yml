@@ -81,3 +81,9 @@ jobs:
           docker run --rm --network=none --platform linux/amd64 \
             --entrypoint python worker-bridge-six:1.17.0 \
             -B /opt/worker-bridge-example/test_dependency.py
+      - name: Test Docker daemon restart recovery
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        env:
+          WORKER_BRIDGE_DAEMON_RESTART_PROBE: '1'
+          WORKER_BRIDGE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -m tests.docker_daemon_restart
