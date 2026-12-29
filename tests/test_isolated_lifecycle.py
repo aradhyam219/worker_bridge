@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import nullcontext
 import inspect
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -271,6 +272,120 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         result = await server.worker_result(run.worker_id, mock.Mock())
         self.assertEqual(result['status'], 'ready_for_review')
         self.assertIn('+VALUE = 2', result['patch'])
+
+    async def test_hard_kill_in_export_persists_outcome_and_get_publishes_it(self):
+        gate = asyncio.Event()
+        started = asyncio.Event()
+        FakeWorkspace.export_gate = gate
+        FakeWorkspace.export_started = started
+        run = make_run(self.root, name='0' * 32)
+        task = asyncio.create_task(run.supervise(run.directory / 'profile', 'fix it', 'expected/model'))
+        await asyncio.wait_for(started.wait(), 5)
+        # Simulate a hard kill now: only the durable record survives, in both
+        # the primary and its last-known-good backup.
+        for name in ('status.json', 'status.json.bak'):
+            saved = json.loads((run.directory / name).read_text(encoding='utf-8'))
+            self.assertEqual(saved['status'], 'running')
+            self.assertEqual(saved['agent_outcome'], 'ready_for_review')
+            self.assertTrue(saved['export_pending'])
+        original_active = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(original_active)))
+        with mock.patch.object(server, 'RUNS', self.root):
+            reloaded = server.get(run.worker_id, 'owner')
+        self.assertEqual(reloaded.state['status'], 'ready_for_review')
+        self.assertNotIn('agent_outcome', reloaded.state)
+        self.assertTrue(reloaded.state['export_pending'])  # pending export preserved
+        persisted = json.loads((run.directory / 'status.json').read_text(encoding='utf-8'))
+        self.assertEqual(persisted['status'], 'ready_for_review')
+        self.assertTrue(persisted['export_pending'])
+        gate.set()
+        await asyncio.wait_for(task, 5)
+
+    def test_get_publishes_saved_outcomes_and_replay_guard(self):
+        original_active = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(original_active)))
+
+        def accounting(run, kind):
+            (run.directory / 'request-count.txt').write_text('1\n', encoding='ascii')
+            cost = 0.1 if kind == 'settled' else None
+            server.write_usage(run.directory / 'usage.json',
+                               {'gen-1': {'generation': 'gen-1', 'usage': {'cost': cost}}})
+
+        cases = [
+            # label, saved outcome, accounting, overrides, published status
+            ('ready settled', 'ready_for_review', 'settled',
+             {'reason': 'stale reason'}, 'ready_for_review'),
+            ('ready unresolved', 'ready_for_review', 'unresolved',
+             {'reason': None}, 'needs_attention'),
+            ('failed settled', 'failed', 'settled',
+             {'reason': 'boom'}, 'failed'),
+            ('attention settled', 'needs_attention', 'settled',
+             {'reason': 'prompt stopped', 'attention': 'review me'}, 'needs_attention'),
+            ('cancelled unresolved', 'cancelled', 'unresolved',
+             {'reason': 'stop requested'}, 'cancelled'),
+            ('cancelled settled', 'cancelled', 'settled',
+             {'reason': 'stop requested'}, 'cancelled'),
+            ('invalid settled', 'bogus', 'settled',
+             {'reason': None}, 'cancelled'),
+            ('invalid unresolved', 'bogus', 'unresolved',
+             {'reason': None}, 'cancelled'),
+        ]
+        for label, outcome, kind, overrides, expected in cases:
+            with self.subTest(label=label):
+                server.active.clear()
+                run = make_run(self.root, name='0' * 32, agent_outcome=outcome,
+                               export_pending=True, **overrides)
+                run.gateway = None
+                run.save()
+                accounting(run, kind)
+                with mock.patch.object(server, 'RUNS', self.root):
+                    reloaded = server.get(run.worker_id, 'owner')
+                self.assertEqual(reloaded.state['status'], expected)
+                self.assertNotIn('agent_outcome', reloaded.state)
+                self.assertTrue(reloaded.state['export_pending'])
+                persisted = json.loads((run.directory / 'status.json').read_text(encoding='utf-8'))
+                self.assertEqual(persisted['status'], expected)
+                self.assertTrue(persisted['export_pending'])
+                if kind == 'unresolved':
+                    self.assertIs(reloaded.state['replay_blocked'], True)
+                else:
+                    self.assertNotIn('replay_blocked', reloaded.state)
+                if label == 'ready settled':
+                    self.assertIsNone(reloaded.state['reason'])
+                elif label == 'ready unresolved':
+                    self.assertEqual(reloaded.state['reason'], server.REPLAY_BLOCKED_REASON)
+                    self.assertEqual(reloaded.state['attention'], server.REPLAY_BLOCKED_ATTENTION)
+                elif label == 'failed settled':
+                    self.assertEqual(reloaded.state['reason'], 'boom')
+                elif label == 'attention settled':
+                    self.assertEqual(reloaded.state['reason'], 'prompt stopped')
+                    self.assertEqual(reloaded.state['attention'], 'review me')
+                elif outcome == 'cancelled':
+                    self.assertEqual(reloaded.state['reason'], 'stop requested')
+                else:  # an invalid saved outcome is no outcome at all
+                    self.assertIn('Previous bridge exited', reloaded.state['reason'])
+
+    async def test_launch_clears_stale_agent_outcome(self):
+        run = make_run(self.root, status='ready_for_review', agent_outcome='failed',
+                       reason='old failure')
+        run.gateway = None
+        seen = []
+
+        async def fake_execute(instruction):
+            seen.append(dict(run.state))
+
+        run.execute = fake_execute
+        with mock.patch.object(server, 'project', mock.Mock()):
+            run.launch('continue', 'owner')
+            await run.task
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]['status'], 'running')
+        self.assertNotIn('agent_outcome', seen[0])
+        self.assertIsNone(run._agent_status)
+        persisted = json.loads((run.directory / 'status.json').read_text(encoding='utf-8'))
+        self.assertNotIn('agent_outcome', persisted)
 
     async def test_correction_resume_after_rejected_export(self):
         run = make_run(self.root, session='sess-1', status='ready_for_review',

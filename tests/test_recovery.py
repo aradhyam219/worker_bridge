@@ -141,6 +141,88 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn('interrupted_at', moved)
         self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
 
+    def test_transfer_publishes_saved_outcomes_instead_of_cancelling(self):
+        # A persisted 'running' with a valid agent_outcome completed its
+        # prompt and was cut off in export: transfer publishes the outcome
+        # (evidence preserved) instead of cancelling completed work. An
+        # invalid outcome is no outcome and still cancels explicitly.
+        ready = self.worker('running', agent_outcome='ready_for_review',
+                            reason='stale reason', summary='finished evidence')
+        failed = self.worker('running', agent_outcome='failed', reason='boom')
+        invalid = self.worker('running', agent_outcome='bogus', summary='partial evidence')
+        result = recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(set(result['transferred_workers']), {ready, failed, invalid})
+        moved_ready = self.load_worker(ready)
+        self.assertEqual(moved_ready['status'], 'ready_for_review')
+        self.assertIsNone(moved_ready['reason'])
+        self.assertEqual(moved_ready['summary'], 'finished evidence')
+        self.assertEqual((moved_ready['supervisor'], moved_ready['ownership_generation']),
+                         ('new-owner', 1))
+        self.assertFalse(moved_ready.get('replay_blocked'))
+        moved_failed = self.load_worker(failed)
+        self.assertEqual(moved_failed['status'], 'failed')
+        self.assertEqual(moved_failed['reason'], 'boom')
+        self.assertEqual((moved_failed['supervisor'], moved_failed['ownership_generation']),
+                         ('new-owner', 1))
+        moved_invalid = self.load_worker(invalid)
+        self.assertEqual(moved_invalid['status'], 'cancelled')
+        self.assertIn('Previous bridge exited', moved_invalid['reason'])
+        self.assertIs(moved_invalid['replay_blocked'], True)
+        for worker_id in (ready, failed, invalid):
+            self.assertNotIn('agent_outcome', self.load_worker(worker_id))
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    def test_transfer_resume_publishes_outcome_of_already_transferred_worker(self):
+        worker_id = self.worker('running', agent_outcome='ready_for_review')
+        integration.save(self.runs / recovery.JOURNAL_NAME, {
+            'kind': 'transfer', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': 1, 'workers': [worker_id], 'started_at': 1.0})
+        flipped = self.load_worker(worker_id)
+        flipped.update(supervisor='new-owner', ownership_generation=1)
+        integration.save(self.runs / worker_id / 'status.json', flipped)
+        recovery.transfer(self.runs, 'new-owner')
+        moved = self.load_worker(worker_id)
+        self.assertEqual(moved['status'], 'ready_for_review')
+        self.assertNotIn('agent_outcome', moved)
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+
+    def test_transfer_refuses_saved_outcome_until_blockers_clear(self):
+        # Publishing an outcome must not weaken the existing checks: running
+        # verification, a pending export and unsettled billing each still
+        # refuse the transfer and leave the record byte-for-byte untouched.
+        worker_id = self.worker('running', agent_outcome='ready_for_review',
+                                export_pending=True, verification={'status': 'running'})
+        file = self.runs / worker_id / 'status.json'
+        before = file.read_bytes()
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertEqual(file.read_bytes(), before)
+        state = self.load_worker(worker_id)
+        state['verification'] = {'status': 'passed', 'passed': True}
+        integration.save(file, state)
+        before = file.read_bytes()
+        with self.assertRaises(recovery.RecoveryError) as caught:
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertTrue(any('export' in b for b in caught.exception.blockers))
+        self.assertEqual(file.read_bytes(), before)
+        state = self.load_worker(worker_id)
+        state['export_pending'] = False
+        integration.save(file, state)
+        (self.runs / worker_id / 'usage.json').write_text(
+            json.dumps([{'generation': 'gen-1', 'usage': {'cost': None}}]), encoding='utf-8')
+        before = file.read_bytes()
+        with self.assertRaises(recovery.RecoveryError) as caught:
+            recovery.transfer(self.runs, 'new-owner')
+        self.assertTrue(any('billing' in b for b in caught.exception.blockers))
+        self.assertEqual(file.read_bytes(), before)
+        self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
+        (self.runs / worker_id / 'usage.json').write_text(
+            json.dumps([{'generation': 'gen-1', 'usage': {'cost': 0.5}}]), encoding='utf-8')
+        recovery.transfer(self.runs, 'new-owner')
+        moved = self.load_worker(worker_id)
+        self.assertEqual(moved['status'], 'ready_for_review')
+        self.assertNotIn('agent_outcome', moved)
+
     def test_transfer_refuses_interrupted_running_with_unresolved_evidence(self):
         # Interruption alone is safe to cancel; still-running verification,
         # an unexported candidate, or unsettled billing still refuse, and
@@ -397,6 +479,20 @@ class RecoveryTest(unittest.TestCase):
         self.assertIs(moved['replay_blocked'], True)
         self.assertIn('Previous bridge exited', moved['reason'])
 
+    def test_archive_restart_publishes_saved_outcome_instead_of_cancelling(self):
+        worker_id = self.worker('running', agent_outcome='needs_attention',
+                                reason='crash during prompt', attention='Review the partial work',
+                                summary='partial evidence')
+        recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        moved = self.load_worker(worker_id)
+        self.assertEqual(moved['status'], 'needs_attention')
+        self.assertEqual(moved['reason'], 'crash during prompt')
+        self.assertEqual(moved['attention'], 'Review the partial work')
+        self.assertEqual(moved['summary'], 'partial evidence')
+        self.assertEqual((moved['supervisor'], moved['ownership_generation']), ('new-owner', 1))
+        self.assertNotIn('agent_outcome', moved)
+        self.assertFalse(moved.get('replay_blocked'))
+
     def test_archive_restart_crash_after_start_repairs_generation_history_and_workers(self):
         running = self.worker('running', summary='partial evidence')
         ready = self.worker('ready_for_review')
@@ -584,6 +680,64 @@ class RecoveryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'verification'):
                 server.claim_project_work('chat-1')
             self.assertEqual((self.runs / blocked / 'status.json').read_bytes(), before)
+
+    def test_claim_applies_generation_guard_to_recovered_reviewable_outcomes(self):
+        # Publishing a saved outcome must not skip the ownership/generation
+        # guards: a recovered ready/needs_attention record is unfinished
+        # again, while a recovered cancelled record stays terminal.
+        from worker_bridge import server
+        saved_active = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(saved_active)))
+        self.state.update(owner='chat-1', ownership_generation=1)
+        integration.save(self.supervisor_file, self.state)
+        worker_id = self.worker('running', supervisor='chat-1', ownership_generation=1,
+                                agent_outcome='ready_for_review', summary='finished evidence')
+        file = self.runs / worker_id / 'status.json'
+        with patch.object(server, 'RUNS', self.runs):
+            server.claim_project_work('chat-1')
+            moved = self.load_worker(worker_id)
+            self.assertEqual(moved['status'], 'ready_for_review')
+            self.assertEqual(moved['summary'], 'finished evidence')
+            self.assertNotIn('agent_outcome', moved)
+            # A stale-generation prompt recovered to needs_attention is
+            # still rejected for this (previous-generation) claim.
+            state = self.load_worker(worker_id)
+            state.update(status='running', agent_outcome='needs_attention',
+                         attention='review me', ownership_generation=0)
+            integration.save(file, state)
+            with self.assertRaisesRegex(ValueError, 'Stale ownership generation'):
+                server.claim_project_work('chat-1')
+            guarded = self.load_worker(worker_id)
+            self.assertEqual(guarded['status'], 'needs_attention')
+            self.assertEqual(guarded['attention'], 'review me')
+            self.assertNotIn('agent_outcome', guarded)
+            # Cancelled semantics are preserved: a stale-generation record
+            # recovered to cancelled is terminal and does not block claim.
+            state = self.load_worker(worker_id)
+            state.update(status='running', agent_outcome='cancelled',
+                         reason='stop requested')
+            integration.save(file, state)
+            server.claim_project_work('chat-1')
+            settled = self.load_worker(worker_id)
+            self.assertEqual(settled['status'], 'cancelled')
+            self.assertEqual(settled['reason'], 'stop requested')
+            self.assertNotIn('agent_outcome', settled)
+
+    def test_claim_applies_owner_guard_to_recovered_reviewable_outcome(self):
+        from worker_bridge import server
+        saved_active = dict(server.active)
+        server.active.clear()
+        self.addCleanup(lambda: (server.active.clear(), server.active.update(saved_active)))
+        self.supervisor_file.unlink()
+        worker_id = self.worker('running', supervisor='other-owner',
+                                agent_outcome='ready_for_review')
+        with patch.object(server, 'RUNS', self.runs):
+            with self.assertRaisesRegex(ValueError, 'Another supervising chat'):
+                server.claim_project_work('chat-1')
+        moved = self.load_worker(worker_id)
+        self.assertEqual(moved['status'], 'ready_for_review')
+        self.assertNotIn('agent_outcome', moved)
 
     # -- CLI -------------------------------------------------------------------
     def test_cli_status_and_transfer_under_project_key(self):

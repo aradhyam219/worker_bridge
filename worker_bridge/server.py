@@ -29,6 +29,8 @@ from worker_bridge.approvals import require_approval
 from worker_bridge.skills import resolve_skill_guidance
 from worker_bridge.telemetry import token_accounting, combine_token_accounting
 from worker_bridge import integration, isolation_floor, project as git_project, state_store
+from worker_bridge.recovery import (REPLAY_BLOCKED_ATTENTION, REPLAY_BLOCKED_REASON,
+                                    publish_saved_agent_outcome as _publish_saved_agent_outcome)
 from worker_bridge.async_work import AsyncGate, drain_to_thread
 from worker_bridge.startup import admitted_startup, startup_gate
 from worker_bridge.provider import MODEL, ScriptedProvider, config
@@ -87,8 +89,6 @@ WAIT_SECONDS = 120
 DEFAULT_WAIT_SECONDS = 20
 REVIEW_SECONDS = 600
 group_observations = {}
-REPLAY_BLOCKED_REASON = 'Inference interrupted. Check billing before resuming.'
-REPLAY_BLOCKED_ATTENTION = 'Review partial work and billing before resuming.'
 
 
 class SkillGuidance(BaseModel):
@@ -761,7 +761,9 @@ class Run:
         self._agent_status = status
         self._agent_final = final
         self.state['agent_outcome'] = status
-        self.save(durable=False)  # hot progress; the post-export save below is durable
+        # Durable while status stays 'running': a hard kill during export must
+        # reload this completed outcome, not fall back to cancelled.
+        self.save()
         if self.isolated:
             try:
                 await self.export_isolated()
@@ -883,6 +885,9 @@ class Run:
             self.state.pop('model_mismatch', None)
             self.state.pop('crash_recovery', None)
             self.state.pop('replay_blocked', None)
+            # A saved outcome belongs to the previous prompt; never let it
+            # survive into this prompt's persisted 'running' record.
+            self.state.pop('agent_outcome', None)
             self.state.update(status='running', summary='', verification=None, reason=None, attention=None,
                               progress=None, worker_test=None, request_exhausted=False,
                               request_size_error=None, provider_error=None)
@@ -946,14 +951,23 @@ def get(worker_id, owner):
         run = Run(worker_id, directory, state)
         if state['status'] == 'running':
             # Holding the project lock proves the former bridge released its job handles.
-            # A hard kill after dispatch leaves the outcome unknown: persist
+            # A valid saved agent_outcome means the prompt completed and only
+            # the export was cut off: publish that outcome (export_pending is
+            # preserved untouched) instead of cancelling completed work. A
+            # hard kill after dispatch with no saved outcome leaves the
+            # outcome unknown: recover as plain cancelled.
+            if _publish_saved_agent_outcome(run.state) is None:
+                run.state.pop('agent_outcome', None)
+                run.state.update(status='cancelled', progress=None,
+                                 reason='Previous bridge exited. Partial work was preserved.')
+            # The replay guard applies to completed prompts too: persist
             # replay_blocked while billing is unresolved so launch cannot
-            # re-send. Settled/no-send billing recovers as plain cancelled.
-            run.state.update(status='cancelled', progress=None,
-                             reason='Previous bridge exited. Partial work was preserved.')
+            # re-send, converting a non-cancelled outcome to needs_attention
+            # exactly as in-memory completion does; cancelled stays cancelled.
             if (run.project_run
                     and worker_accounting(run, include_tokens=False)['unresolved_charges']):
                 run.state['replay_blocked'] = True
+                run._apply_replay_blocked()
             run.save()
         if (state.get('verification') or {}).get('status') == 'running':
             state['verification'].update(status='cancelled', passed=False, reason='Previous bridge exited')
@@ -1089,11 +1103,13 @@ def claim_project_work(owner, *, scope_states=None):
         live_run = active.get(file.parent.name)
         if state['status'] == 'running' and (live_run is None or not live_run.running):
             # Holding the project lock proves no live bridge owns this record:
-            # a persisted 'running' is interrupted, not active. Cancel it
-            # explicitly (evidence in the record is preserved), unless its
-            # verification is still marked running, its isolated candidate is
-            # unexported, or its billing is unsettled -- those refuse takeover
-            # and leave the record untouched for recovery/diagnosis.
+            # a persisted 'running' is interrupted, not active. Publish a
+            # valid saved agent_outcome (the prompt completed; only export
+            # was cut off) or cancel it explicitly -- evidence in the record
+            # is preserved either way -- unless its verification is still
+            # marked running, its isolated candidate is unexported, or its
+            # billing is unsettled. Those checks run first and still refuse
+            # takeover, leaving the record untouched for recovery/diagnosis.
             verification = state.get('verification') or {}
             if isinstance(verification, dict) and verification.get('status') == 'running':
                 raise ValueError(f"Worker {file.parent.name} has verification still marked running; "
@@ -1101,14 +1117,22 @@ def claim_project_work(owner, *, scope_states=None):
             if state.get('export_pending') and not state.get('discarded_unexported'):
                 raise ValueError(f"Worker {file.parent.name} has an unexported isolated candidate; "
                                  'refusing takeover of an interrupted worker until it is exported')
-            recovery = Run(file.parent.name, file.parent, state)
-            if worker_accounting(recovery, include_tokens=False)['unresolved_charges']:
+            interrupted = Run(file.parent.name, file.parent, state)
+            if worker_accounting(interrupted, include_tokens=False)['unresolved_charges']:
                 raise ValueError(f"Worker {file.parent.name} has unsettled billing; "
                                  'refusing takeover of an interrupted worker until charges settle')
-            recovery.state.update(status='cancelled', progress=None,
-                                  reason='Previous bridge exited. Partial work was preserved.')
-            recovery.save()
-        elif state['supervisor'] != owner and unfinished:
+            if _publish_saved_agent_outcome(interrupted.state) is None:
+                interrupted.state.pop('agent_outcome', None)
+                interrupted.state.update(status='cancelled', progress=None,
+                                         reason='Previous bridge exited. Partial work was preserved.')
+            interrupted.save()
+            # Publishing may have recovered a reviewable record
+            # (ready_for_review/needs_attention) from persisted 'running':
+            # recompute unfinished so the ownership/generation guards below
+            # still apply to it. A recovered cancelled/failed record is
+            # terminal, not unfinished, and keeps the plain semantics above.
+            unfinished = state['status'] in ('running', 'needs_attention', 'ready_for_review')
+        if state['supervisor'] != owner and unfinished:
             raise ValueError('Another supervising chat has unfinished work in this repository')
         elif (unfinished and open_supervisor is not None and state.get('supervisor') == owner
               and current_generation is not None

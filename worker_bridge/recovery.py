@@ -25,6 +25,9 @@ from worker_bridge.installation import HOME, RUNTIME, SOURCE, require_active_rel
 
 JOURNAL_NAME = 'transfer-journal.json'
 UNFINISHED = ('running', 'needs_attention', 'ready_for_review')
+AGENT_OUTCOMES = frozenset(('ready_for_review', 'needs_attention', 'failed', 'cancelled'))
+REPLAY_BLOCKED_REASON = 'Inference interrupted. Check billing before resuming.'
+REPLAY_BLOCKED_ATTENTION = 'Review partial work and billing before resuming.'
 RECOVER_HINT = ('Run: worker-bridge recover <project> status, then archive-restart to preserve '
                 'the drifted branch/checkout and start fresh. The drifted revision is never '
                 'trusted automatically.')
@@ -254,15 +257,45 @@ def _in_current_session(state, supervisor, from_owner):
         return False
 
 
-def _cancel_interrupted(state):
-    """Explicitly cancel a persisted-'running' worker interrupted by a crash.
+def publish_saved_agent_outcome(state):
+    """Publish a persisted completed-prompt outcome left by a hard kill in export.
 
-    Callers hold the project lock, so no live bridge owns the record.  All
-    other evidence (summary, usage, attempts, checkout) is left untouched.
-    Returns True when the record changed.
+    Returns the published status, or None when no valid outcome is saved.
+    Preserves the saved reason/attention (ready_for_review clears reason, as
+    in-memory completion does) and applies a saved replay_blocked flag.
+    Callers that can prove unresolved charges set the flag and re-apply the
+    replay guard themselves.
+    """
+    outcome = state.get('agent_outcome')
+    if not isinstance(outcome, str) or outcome not in AGENT_OUTCOMES:
+        return None
+    state.pop('agent_outcome', None)
+    state.update(status=outcome, progress=None,
+                 reason=None if outcome == 'ready_for_review' else state.get('reason'))
+    if state.get('replay_blocked') is True and outcome != 'cancelled':
+        state.update(status='needs_attention', reason=REPLAY_BLOCKED_REASON,
+                     attention=REPLAY_BLOCKED_ATTENTION)
+    return outcome
+
+
+def _cancel_interrupted(state):
+    """Settle a persisted-'running' worker interrupted by a crash.
+
+    Callers hold the project lock, so no live bridge owns the record, and
+    have already refused takeover while verification is running, an isolated
+    candidate is unexported, or billing is unsettled.  A valid saved
+    agent_outcome means the prompt completed and only the export was cut
+    off: publish that outcome (preserving saved reason/attention, applying
+    a saved replay_blocked flag) instead of cancelling completed work.
+    Without one the outcome is unknown and the worker is explicitly
+    cancelled.  All other evidence (summary, usage, attempts, checkout) is
+    left untouched.  Returns True when the record changed.
     """
     if state.get('status') != 'running':
         return False
+    if publish_saved_agent_outcome(state) is not None:
+        return True
+    state.pop('agent_outcome', None)
     state.update(status='cancelled', progress=None, replay_blocked=True,
                  reason='Previous bridge exited. Partial work was preserved.',
                  interrupted_at=time.time())
@@ -464,7 +497,8 @@ def _apply_transfer(runs, *, from_owner, to_owner, generation, worker_ids, super
         state, error = _safe_load(file)
         if error or not isinstance(state, dict):
             raise RecoveryError(f'worker {wid} record unreadable during transfer: {error}')
-        if state.get('supervisor') == to_owner and state.get('ownership_generation') == generation:
+        if state.get('supervisor') == to_owner and state.get('ownership_generation') == generation \
+                and state.get('status') != 'running':
             continue
         _cancel_interrupted(state)
         state['supervisor'] = to_owner
