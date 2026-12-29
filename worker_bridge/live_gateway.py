@@ -50,6 +50,16 @@ def _reject_reserved_namespace(model, route):
         raise ValueError('Reserved opencode/ model and opencode- route namespaces are not accepted')
 
 
+def _validate_model_route(model, route):
+    _reject_reserved_namespace(model, route)
+    if not isinstance(model, str) or not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', model) \
+            or 'batch' in model.split('-'):
+        raise ValueError('Expected a standard online OpenRouter model ID')
+    if not isinstance(route, str) or not re.fullmatch(r'[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?', route) \
+            or 'batch' in re.split(r'[-/]', route):
+        raise ValueError('Expected a standard online OpenRouter provider route')
+
+
 def _openrouter_packet(packet, generation=None):
     """Keep the first generation ID and any usage, including on error packets."""
     if not isinstance(packet, dict):
@@ -203,11 +213,7 @@ def _catalog_retry_delay(error, *, remaining, now=None):
 
 
 def model_settings(model, route, effort, privacy=None):
-    _reject_reserved_namespace(model, route)
-    if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', model) or 'batch' in model.split('-'):
-        raise ValueError('Expected a standard online OpenRouter model ID')
-    if not re.fullmatch(r'[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?', route) or 'batch' in re.split(r'[-/]', route):
-        raise ValueError('Expected a standard online OpenRouter provider route')
+    _validate_model_route(model, route)
     if effort not in ('low', 'medium', 'high', 'max'):
         raise ValueError('Select low, medium, high or max reasoning')
     normalized = normalize_policy(privacy)
@@ -302,7 +308,7 @@ def route_privacy(model, rows, policy=None):
 
 
 def enforce_route_policy(model, route, privacy=None):
-    _reject_reserved_namespace(model, route)
+    _validate_model_route(model, route)
     normalized = normalize_policy(privacy)
     if model in (normalized.get('blocked_models') or []):
         raise ValueError(f'The selected model is blocked: {model}')
@@ -316,7 +322,6 @@ def enforce_route_policy(model, route, privacy=None):
 
 
 def endpoint_limits(settings):
-    _reject_reserved_namespace(settings['model'], settings['route'])
     enforce_route_policy(settings['model'], settings['route'], settings.get('privacy'))
     data = catalog(f"/models/{settings['model']}/endpoints")
     rows = [row for row in data['endpoints'] if row.get('tag') == settings['route']
@@ -416,7 +421,6 @@ class LiveGateway:
     def __init__(self, evidence: Path, model: str, route: str, effort: str, *,
                  request_limit=REQUEST_LIMIT, request_counter=None, pilot_key_cap=None, limits=None,
                  privacy=None):
-        _reject_reserved_namespace(model, route)
         if effort not in ('low', 'medium', 'high', 'max'):
             raise ValueError('Select low, medium, high or max reasoning')
         record_privacy = normalize_policy(privacy)

@@ -309,6 +309,41 @@ class ReservedNamespaceTests(unittest.TestCase):
                     key_mock.assert_not_called()
                     upstream_mock.assert_not_called()
 
+    def test_invalid_saved_ids_rejected_before_lookups_or_credentials(self):
+        cases = [
+            ('example/worker-batch', ROUTE),
+            ('example/worker:batch', ROUTE),
+            ('example/worker:online', ROUTE),
+            ('example/worker/batch', ROUTE),
+            ('EXAMPLE/worker', ROUTE),
+            ('worker', ROUTE),
+            (None, ROUTE),
+            (MODEL, 'approved/batch'),
+            (MODEL, 'approved/worker-batch'),
+            (MODEL, 'approved/global:batch'),
+            (MODEL, 'approved/global:online'),
+            (MODEL, 'approved/global/extra'),
+            (MODEL, 'APPROVED/global'),
+            (MODEL, ''),
+            (MODEL, None),
+        ]
+        for model, route in cases:
+            with self.subTest(model=model, route=route):
+                with patch.object(gateway, 'catalog') as catalog_mock, \
+                        patch.object(gateway, 'pilot_key') as key_mock, \
+                        patch.object(gateway, 'upstream') as upstream_mock:
+                    with self.assertRaises(ValueError):
+                        gateway.model_settings(model, route, 'high')
+                    with self.assertRaises(ValueError):
+                        gateway.enforce_route_policy(model, route)
+                    with self.assertRaises(ValueError):
+                        gateway.endpoint_limits({'model': model, 'route': route})
+                    with self.assertRaises(ValueError):
+                        gateway.LiveGateway(Path('unused-usage.json'), model, route, 'high')
+                    catalog_mock.assert_not_called()
+                    key_mock.assert_not_called()
+                    upstream_mock.assert_not_called()
+
     def test_openrouter_settings_use_real_policy(self):
         settings = gateway.model_settings(
             'example/worker', 'meta', 'high',
