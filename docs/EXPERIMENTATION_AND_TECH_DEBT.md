@@ -269,6 +269,37 @@ fixtures and did not change the user's credential or restart Docker Desktop.
   It rejected the two new model-list fields without modifying the files.
   See [rollback compatibility](SETUP.md#rollback-compatibility).
 
+#### Windows release candidate at `cd3e568`
+
+A fresh checkout and Python 3.11 environment passed pip check, doctor,
+582 of 594 discovered tests, and all seven privacy and skill checks.
+Six Linux-specific tests, one case-sensitive path test and five symlink
+tests skipped on this host. All five Windows junction cases ran.
+The separate clean installation and the upgrade from the v1.1.0 tag
+both selected 1.2.5. Registration refresh, rollback, reactivation,
+MCP identity and unpaid installed smoke passed. The existing installation
+was left on its earlier build.
+
+The native project, scripted Zen, MCP stop, parallel recovery and
+interrupted billing probes passed. So did the Docker Desktop image build,
+isolated backend, isolated project and abandoned verifier probes. Additional
+disposable checks on this revision covered the following cases.
+
+- Cancelling dispatch during a real Git checkout drained the started
+  operation. It left no worker record or extra checkout. The other worker
+  completed normally.
+- Cancelling an MCP wait with over 11 seconds left on a scripted 12-second
+  HTTP 429 cooldown left a cancelled worker with the refusal recorded.
+  Only one task reached the upstream through expiry. The no-ID request
+  remained visible in accounting.
+- A new MCP process picked up a staged isolated integration with the same
+  image ID and verified the same candidate fingerprint. Native dispatch
+  failed before prompting. The test released its volumes.
+- Rebuilding the Docker Desktop tag made the prior ID unavailable. Only
+  disposable fixtures referenced it. A separate project refused the
+  missing ID without changing its policy. An explicit local policy update
+  resolved the new image. See [image retention](SETUP.md#docker-image-refresh-after-upgrade).
+
 ### Anonymous Zen validation
 
 The offline CI test uses real OpenCode with a local upstream fixture. Live
@@ -320,7 +351,7 @@ of paid routes, unrecognized aliases and unsupported protocols.
 - [x] Refresh existing MCP registrations and confirm the server starts in the trusted installation directory.
 - [x] With an editable install pointing elsewhere, confirm both worker and supervisor test the candidate checkout. Reject empty and all-skipped suites.
 - [x] Confirm partial policy updates preserve omitted fields. In protected mode, reject unsigned relaxations and approvals for a different change.
-- [ ] With Docker Desktop, restart the supervisor and confirm the session retains its pinned image and rejects native fallback.
+- [x] With Docker Desktop, restart the supervisor and confirm the session retains its pinned image and rejects native fallback.
 - [x] Confirm cancellation and disconnect both stop the worker process tree.
 - [x] Transfer ownership and confirm only the new owner can resume work. Preserve pending changes and charges.
 - [x] Move HEAD externally and confirm the supervisor reports drift before dispatch.
@@ -335,14 +366,14 @@ of paid routes, unrecognized aliases and unsupported protocols.
 - [x] **Windows / dependencies.** Stage the pinned example wheel on Windows. Build the derived image through Docker Desktop. Run the baked dependency test with no container network. Pin the derived image through the local policy CLI. Confirm the nonroot guest contract still holds.
 - [x] **Windows / locks.** Run cleanup preview and apply in a disposable project. Confirm setup and active locks serialize the work. Confirm a stale digest refuses removal. Confirm exact preview ids are required for id-based apply. Confirm damaged records and an interrupted journal block the plan. Confirm accounting records remain after worktree removal.
 - [x] **Windows / waits.** Confirm the default wait returns compact progress within a typical client timeout. Confirm per-chat deltas advance only after a successful wait. Confirm a cancelled wait leaves the baseline unchanged. Confirm unresolved charges remain visible in the next delta. Confirm `detailed=true` returns full detail on demand.
-- [ ] **Windows / cancellation.** Start dispatch beside a healthy worker. Interrupt the dispatch call. Confirm failed dispatch cleanup finishes without abandoning a started mutation. Confirm cancellation of a group wait interrupts owned work. Confirm guest watchdog cleanup after a real disconnect.
+- [x] **Windows / cancellation.** Start dispatch beside a healthy worker. Interrupt the dispatch call. Confirm failed dispatch cleanup finishes without abandoning a started mutation. Confirm cancellation of a group wait interrupts owned work. Confirm guest watchdog cleanup after a real disconnect.
 
 #### Operational reliability
 
 - [x] **Windows / recovery automation.** Exercise process exit before and after prompt dispatch, startup queue cancellation, verifier marker file locks across processes, toolkit reconnects and clean-stage revalidation on an advanced revision.
 - [x] **Windows / OpenCode.** Force a startup model mismatch on a new session and on resume. Confirm the original process tree exits, the approved model stays pinned and only one prompt reaches the broker. Check refusal with unsettled charges.
-- [ ] **Windows / Docker Desktop.** Exercise cold start, guest exit before readiness, cancellation and delayed volume release. Confirm preserved work survives and unrelated containers stay untouched.
-- [ ] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed. Repeat the [Linux interruption checks](#linux-interruption-checks) before and after a generation ID arrives. Verify the block survives restart and manual follow-up works after reconciliation.
+- [x] **Windows / Docker Desktop.** Check cold startup, isolated cancellation and preservation of unrelated resources. A real guest started with an invalid operation failed before readiness in under a second. A separate test container held the disposable workspace volume busy through the first removal attempt. The next attempt succeeded after release and left the profile volume intact.
+- [x] **Windows / MCP.** Check case-insensitive file and directory overlap warnings, compact recovery guidance and interruption during a provider cooldown. Confirm an expired or cancelled request is never replayed. Repeat the [Linux interruption checks](#linux-interruption-checks) before and after a generation ID arrives. Verify the block survives restart and manual follow-up works after reconciliation.
 
 ## Further experiments
 

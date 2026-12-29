@@ -70,9 +70,11 @@ python_import_roots = ["src"]
 
 #### Docker image refresh after upgrade
 
+Before rebuilding, finish active work and check the image IDs in any sessions you need to resume. A saved pin records the ID. Docker Desktop can drop the old image when a build replaces its only tag. Give any required image a separate local tag before rebuilding. For example, substitute its exact ID and an unused local tag in `docker image tag sha256:<old-id> worker-bridge-isolated:keep-<old-id>`. Verify the saved ID still resolves with `docker image inspect sha256:<old-id>`. Retain that tag until those sessions are closed.
+
 Rebuild the isolated image after every upgrade with the upgraded launcher. The build copies the current trusted runner from the installed package into the image context and prints the resolved image ID. Recognised isolated test checks require the `worker-bridge-verifier` image label to match the installed runner version. A stale label fails before guest execution starts.
 
-Rebuilding leaves the saved execution pin unchanged. Update the pin through the local policy CLI before relying on the refreshed image.
+Rebuilding leaves the saved execution pin unchanged. An unavailable image blocks isolated work. Update the pin for new sessions through the local policy CLI before relying on the refreshed image. Existing sessions with an isolation requirement still need their original image.
 
 ```bash
 python3.11 "$bridge_home/launch.py" build-isolation

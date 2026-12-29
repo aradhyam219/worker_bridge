@@ -17,6 +17,12 @@ def run(*args):
 
 async def verify(home):
     launcher = home / 'launch.py'
+    checkout = Path(__file__).resolve().parents[1]
+    plugin_version = json.loads((checkout / 'plugin.json').read_text(encoding='utf-8'))['version']
+    project_version = tomllib.loads((checkout / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    assert plugin_version == project_version, (
+        f'Version mismatch: wrong checkout or stale candidate manifest? checkout={checkout} '
+        f'plugin.json={plugin_version!r} pyproject.toml={project_version!r}')
     settings = json.loads((home / 'installation.json').read_text(encoding='utf-8'))
     source = Path(settings['data']) / 'portable-tests' / uuid.uuid4().hex
     source.mkdir(parents=True)
@@ -47,6 +53,10 @@ async def verify(home):
         error, status = await call(client, 'project_status', 2)
         installed_version = run(sys.executable, launcher, 'version').strip()
         assert not error and Path(status['repository']) == source and status['version'] == installed_version, status
+        assert installed_version == plugin_version == project_version, (
+            f'Version mismatch: wrong checkout or stale candidate manifest? checkout={checkout} '
+            f'plugin.json={plugin_version!r} pyproject.toml={project_version!r} '
+            f'launcher={installed_version!r} project_status={status.get("version")!r}')
         _, send, receive = client
         await send('tools/call', {'name': 'worker_protocol', 'arguments': {}}, 3)
         protocol = await receive(3)
