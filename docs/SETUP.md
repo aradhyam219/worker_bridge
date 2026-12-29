@@ -139,8 +139,6 @@ Corrupt primary records raise path-specific errors on normal load and stay prese
 
 #### Post-port follow-up phases 4 to 7
 
-See the [cross-platform validation record](EXPERIMENTATION_AND_TECH_DEBT.md#cross-platform-validation-debt) for Windows and Linux results and remaining tests.
-
 - **Isolation example.** Follow [ISOLATION](ISOLATION.md) to build a hash-pinned dependency image offline. Pin the resolved ID through the local policy CLI. Guests stay nonroot with networking disabled.
 - **Preflight.** Run `python3.11 "$bridge_home/launch.py" preflight /absolute/project` or add `--commit COMMIT`. It scans tracked blobs only. Findings report path, kind, and line, never secret values. Limits are 10,000 files, 1 MiB per file, 32 MiB total, and 1,000 findings. Clean is heuristic only. Exit 0 is clean. Exit 1 is findings. Exit 2 is incomplete or failed.
 - **Broker.** Payloads must use supported fields, text content, and function tools. Validation checks shape only, so valid text remains untrusted and still reaches the provider. Native mode remains trusted same-user execution.
@@ -235,7 +233,9 @@ From the actual coding chat, call `project_status` and verify that the repositor
 
 Before the first paid assignment, confirm the project is authorized for the chosen provider and select a current model with the user. Query `worker_models` for supported online routes. Prefer Muse Ember 1.1 through Google Vertex (`google-vertex/global`), standard online. If DeepSeek V4.1 Flash 1214 or 1017 is selected, prefer Pearl Research FP4. Choose reasoning and allowances to fit the assignment — allowances are dynamic, set and extended per task by the supervisor, with no fixed worker concurrency or dollar cap imposed by the bridge. Call `worker_protocol` through MCP to read the complete operating protocol. The launcher can also display it with `python $bridge protocol`.
 
-Set privacy explicitly with `worker_privacy(policy)` before paid work. For OpenRouter, `standard` sends `data_collection: deny`. Separately approved Zen requests may be retained. `strict_zdr` is stricter: it requires an account with ZDR only, including safety retention off and logging off, binds the credential by a fingerprint stored locally, and verifies strict route eligibility before use. Do not treat a route as strict unless that eligibility is verified. In particular, the current Vertex Ember route has safety retention and is not strict, so it must not be selected as a `strict_zdr` route.
+With workers idle, use the local `policy privacy` command with `--blocked-models` and a comma-separated list of full OpenRouter model IDs to replace the project block list. Use `--clear-blocked-models` to remove the list. Protected projects still require signed approval.
+
+Set privacy explicitly with `worker_privacy(policy)` before paid work. For OpenRouter, `standard` sends `data_collection: deny`. `strict_zdr` is stricter: it requires an account with ZDR only, including safety retention off and logging off, binds the credential by a fingerprint stored locally, and verifies strict route eligibility before use. Do not treat a route as strict unless that eligibility is verified. In particular, the current Vertex Ember route has safety retention and is not strict, so it must not be selected as a `strict_zdr` route.
 
 Choose execution explicitly with `worker_execution(mode, image)`. The default, `native`, is the compatibility path and is trusted execution on the Windows host. `isolated` is opt-in per project: Linux Docker on AMD64 from a prepared, pinned image created with the launcher's `build-isolation` command. There is no silent fallback from isolated to native if the image or preparation is unavailable. Isolated workers use independent clones, no host mounts, no network except a scoped stdio inference broker, and a nonroot user; independent checks run in fresh isolated snapshots, candidates are exported for review, and `worker_release_environment` releases the environment after a candidate is accepted or cancelled. Isolated limitations: Linux-compatible commands only; no Git-sensitive verifier commands; tracked or modified protected config, symlinks/submodules, and new or changed executable modes are unsupported. Confirm a task fits those limits before choosing isolated mode.
 
@@ -270,7 +270,7 @@ The GitHub release and its protocol are versioned together. Use the marketplace 
 
 ### Rollback compatibility
 
-Rollback switches the active engine and keeps the current data directory. It does not undo writes made after the upgrade. Version 1.1.0 refuses policies containing `zen_models` or `blocked_models`. Keep a compatible engine for those projects. Deleting model restrictions to make an older engine start could broaden access. If you need to inspect an older backup, use a separate copy and retain the latest policies, sessions and charge records for reconciliation.
+Rollback switches the active engine and keeps the current data directory. It does not undo writes made after the upgrade. Version 1.1.0 refuses policies containing `blocked_models`. Keep a compatible engine for those projects. Deleting model restrictions to make an older engine start could broaden access. If you need to inspect an older backup, use a separate copy and retain the latest policies, sessions and charge records for reconciliation.
 
 To roll back using an available compatible installed release, run `python scripts/setup.py --rollback` from the release package and then run the same diagnostic, registration refresh and client reload steps. The command selects the previous ready release. If only one version is installed, obtain and install a known working release. Keep release artifacts and backups until the new installation has been verified. Marketplace versions and engine versions should correspond; reinstall the plugin from the matching Git ref when rolling back behavior and instructions.
 
@@ -307,32 +307,3 @@ For more diagnosis, use the actual command failure and local logs. Preserve priv
 ## Concurrent startup
 
 Set `WORKER_BRIDGE_STARTUP_SLOTS` before registering the project and launching Codex. Use `auto` for a per-server limit of one startup per two available CPUs (minimum one) or a positive integer for a specific limit. Re-register existing projects to pass this variable through MCP. Leave it unset for unchanged concurrency. The limit covers initialization through session selection. Waiting counts against the worker deadline. Inference and verification can still run concurrently.
-
-## Optional Zen free tier
-
-**Free · Third-party availability · Data retention may apply.** Read the [disclaimer](../README.md#free-inference-through-opencode-zen) before enabling this experimental route. Use the matching 1.2.5 candidate plugin and engine. The v1.1.0 plugin predates this feature. Strict ZDR excludes Zen.
-
-With the project idle, run the following locally after installation. This replaces the project route list with Zen only and authorizes one model. Substitute your launcher and project paths.
-
-```sh
-python3.11 "$bridge_home/launch.py" policy privacy /absolute/path/to/project --routes opencode-zen --zen-models opencode/big-pickle --accept-zen-retention
-```
-
-OpenCode Zen controls access. No account credential is sent. The broker checks the public models.dev TOML on `raw.githubusercontent.com` at selection and launch, then sends requests only to the Zen chat endpoint on `opencode.ai`. Both domains must be reachable. Never add them to the allowed destinations for an OpenRouter secret. An anonymous request can fail even when the listing shows zero cost. Request limits still apply. Zen controls reasoning effort. The bridge uses effort to size its output budget.
-
-For anonymous requests, a zero total alone does not prove that the
-provider confirmed a zero price. Check `unresolved_charges` first for
-requests without an ID or a usable ledger amount. Check
-`zen_unconfirmed_costs` in worker and group totals for recorded Zen
-generations without an explicit price, including older records. These
-generations keep the catalog zero in the numeric total. New ledger rows
-store the first validated `returned_model` and a `cost_source` of
-`zen_response` for an explicit zero or `zen_catalog` for the listed price.
-These fields describe the provider response. Independent billing records may be unavailable.
-
-- To allow more than one model, pass a comma-separated replacement list to `--zen-models`. To keep existing paid routes available, omit `--routes` when first opting in and ensure any existing route list includes `opencode-zen`.
-- Ask the supervisor to use the exact model and route. `opencode/big-pickle` and `opencode/deepseek-v4.1-flash-free` are candidates. The contributor version of Muse Spark is unavailable while deprecated or limited to the Responses API.
-- Use `--blocked-models opencode/big-pickle` to block Big Pickle even with consent. This replaces the block list. `--clear-blocked-models` removes the list.
-- Use `--disable-zen` to revoke consent. A Zen-only route list will then prevent new inference until you explicitly restore your chosen routes. Stop active workers before changing policy. Protected projects still require signed approvals.
-
-**Worker Bridge is free and open-source software. It receives no financial compensation, commissions, referral fees or other benefits from users accessing OpenCode Zen’s free tier.**

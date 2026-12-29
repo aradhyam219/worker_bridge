@@ -7,20 +7,15 @@
 - Add Linux x64 installation, process-tree cleanup, local locking and environment-based OpenRouter credentials. See [Linux requirements](docs/SETUP.md#linux-x64).
 - Resolve trusted Windows Git and Docker executables outside project and working directories. Keep Docker BuildKit state writable during builds.
 - Refresh recognized MCP registrations without losing the enabled flag when startup slot forwarding changes.
-- Preserve existing v1.1.0 project policy fields. Review [rollback compatibility](docs/SETUP.md#rollback-compatibility) before saving model consent or blocks.
+- Preserve existing v1.1.0 project policy fields. Review [rollback compatibility](docs/SETUP.md#rollback-compatibility) before saving model blocks.
 - Check standalone pilot charges as well as project ledgers before replacing or removing a Windows credential.
-
-### Optional OpenCode Zen free tier
-
-- Enable individual free models through [local project policy](docs/SETUP.md#optional-zen-free-tier). The default denies Zen. Strict ZDR and explicit model blocks take precedence over consent.
-- Check anonymous chat eligibility and listed prices before inference. Preserve the broker’s request limits and independent verification. See [availability and data retention](README.md#free-inference-through-opencode-zen). Windows trials did not confirm a live completion.
-- Distinguish explicit zero prices from catalog defaults in Zen receipts and worker totals. Record the returned model on validated completions.
+- Block individual OpenRouter models through project privacy policy. Workers cannot remove project restrictions.
 
 ### Recovery automation
 
 - Restore replay protection after a bridge crash with unresolved charges. Complete interrupted supervisor ownership changes without duplicating history.
 
-- Block further OpenRouter or Zen requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the worker.
+- Block further OpenRouter requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the worker.
 - Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.
 - Retry transient Docker verifier setup failures before check execution. Reclaim abandoned verification volumes on subsequent checks in the same project when host locks, labels and Docker usage agree. Protect active markers across processes and rotate bounded scans past busy volumes. Stop a stranded Docker CLI child after a failed container cleanup. Keep persistent workspaces and profiles.
 - Add opt-in startup scheduling and automatic verification for clean integrations on advanced revisions. Reviewed commits remain explicit.
@@ -28,7 +23,7 @@
 ### Operational reliability and supervision
 
 - Check overlapping edit scopes with `worker_check_scope`. Dispatch also warns about overlaps. The supervisor still resolves conflicting changes.
-- Retry OpenCode setup once if it selects the unexpected `opencode/big-pickle` default before a project prompt and the charge ledger stays settled. Preserve the requested session and model. Never replay a prompt on that basis.
+- Retry OpenCode setup once if it selects the unexpected built-in default before a project prompt and the charge ledger stays settled. Preserve the requested session and model. Never replay a prompt on that basis.
 - Wait for Docker guest readiness and retry transient volume release failures within bounded deadlines. Respect provider cooldowns and retry eligible catalog reads.
 - Return compact recovery guidance. Supervisors own documentation and review simplification after verifying behavior. CI exercises the dependency image and tests cover broker tool continuations.
 
@@ -48,7 +43,6 @@
 
 ## 1.1.0
 
-- Add a living [experimentation and technical debt backlog](docs/EXPERIMENTATION_AND_TECH_DEBT.md), including the v1.0.5 optimization baseline and open engineering questions.
 - Add compact actionable group waits, bounded review leases, and lifecycle timestamps.
 - Add frozen portable skill-file snapshots, prompt diagnostics, worker token accounting and local Codex usage reporting.
 - Enforce deny-data-collection routing and configurable strict ZDR policy.
@@ -61,7 +55,7 @@
 - Signal failed relay streams explicitly and bound response backpressure.
 - Establish aggressive OpenRouter delegation with native Codex subagents disabled while Worker Bridge is active.
 
-Verification: 63 discovered unit tests (one conditional filesystem skip), seven privacy and skill tests, native MCP and crash recovery, isolated Docker and MCP lifecycle, portable installation, and two final paid Vertex smoke tests. Larger workload comparisons remain in the experimentation backlog.
+Verification: 63 discovered unit tests (one conditional filesystem skip), seven privacy and skill tests, native MCP and crash recovery, isolated Docker and MCP lifecycle, portable installation, and two final paid Vertex smoke tests.
 
 ## 1.0.5
 

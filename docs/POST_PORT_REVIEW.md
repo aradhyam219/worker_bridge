@@ -8,7 +8,7 @@ Phases 1 to 3 are implemented for Linux in follow-up work separate from the port
 
 Windows runtime checks remain deferred. Windows executable resolution and validation remain deferred as a separate code-review item. Existing Windows registration refresh needs runtime testing under that deferred item.
 
-Phases 4 to 6 carry HIGH priority in the technical debt backlog. Phase 7 carries LOW priority there. The table below preserves the reproduced observations at the port revision.
+The table below preserves the reproduced observations at the port revision.
 
 ## Follow-up phases 4 to 7 status
 

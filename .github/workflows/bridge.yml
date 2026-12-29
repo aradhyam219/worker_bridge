@@ -54,7 +54,6 @@ jobs:
       - name: Test native workers with a local scripted provider
         run: |
           python -m tests.project_bridge
-          python -m tests.zen_project
           python -m tests.mcp_stop_probe
           python -m tests.parallel_recovery
           python -m tests.replay_interruption

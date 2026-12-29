@@ -283,6 +283,59 @@ class ValidatorTests(unittest.TestCase):
                 self.assertNotIn('evil.invalid', str(error))
 
 
+class ReservedNamespaceTests(unittest.TestCase):
+    def test_reserved_namespaces_rejected_without_lookup_or_paid_dispatch(self):
+        cases = [
+            ('opencode/example', ROUTE),
+            (MODEL, 'opencode-legacy'),
+            ('opencode/example', 'opencode-legacy'),
+        ]
+        for model, route in cases:
+            with self.subTest(model=model, route=route):
+                with patch.object(gateway, 'catalog') as catalog_mock, \
+                        patch.object(gateway, 'pilot_key') as key_mock, \
+                        patch.object(gateway, 'upstream') as upstream_mock:
+                    with self.assertRaises(ValueError):
+                        gateway.model_settings(model, route, 'high')
+                    with self.assertRaises(ValueError):
+                        gateway.enforce_route_policy(model, route)
+                    with self.assertRaises(ValueError):
+                        gateway.endpoint_limits({'model': model, 'route': route})
+                    with self.assertRaises(ValueError):
+                        gateway.LiveGateway(Path('unused-usage.json'), model, route, 'high')
+                    with self.assertRaises(ValueError):
+                        gateway.route_privacy(model, [{'tag': route}])
+                    catalog_mock.assert_not_called()
+                    key_mock.assert_not_called()
+                    upstream_mock.assert_not_called()
+
+    def test_openrouter_settings_use_real_policy(self):
+        settings = gateway.model_settings(
+            'example/worker', 'meta', 'high',
+            privacy={'blocked_models': ['other/model']})
+        self.assertEqual(settings['model'], 'example/worker')
+        self.assertEqual(settings['privacy']['blocked_models'], ['other/model'])
+
+    def test_blocked_paid_model_cannot_dispatch(self):
+        blocked = {'blocked_models': [MODEL]}
+        with patch.object(gateway, 'catalog') as catalog_mock, \
+                patch.object(gateway, 'pilot_key') as key_mock, \
+                patch.object(gateway, 'upstream') as upstream_mock:
+            with self.assertRaises(ValueError):
+                gateway.model_settings(MODEL, ROUTE, 'high', privacy=blocked)
+            with self.assertRaises(ValueError):
+                gateway.enforce_route_policy(MODEL, ROUTE, blocked)
+            with self.assertRaises(ValueError):
+                gateway.endpoint_limits(
+                    {'model': MODEL, 'route': ROUTE, 'privacy': blocked})
+            with self.assertRaises(ValueError):
+                gateway.LiveGateway(Path('unused-usage.json'), MODEL, ROUTE, 'high',
+                                    privacy=blocked)
+            catalog_mock.assert_not_called()
+            key_mock.assert_not_called()
+            upstream_mock.assert_not_called()
+
+
 class GatewayForwardingTests(unittest.TestCase):
     def post(self, broker, payload):
         request = urllib.request.Request(
