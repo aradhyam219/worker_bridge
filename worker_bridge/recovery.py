@@ -263,7 +263,7 @@ def _cancel_interrupted(state):
     """
     if state.get('status') != 'running':
         return False
-    state.update(status='cancelled', progress=None,
+    state.update(status='cancelled', progress=None, replay_blocked=True,
                  reason='Previous bridge exited. Partial work was preserved.',
                  interrupted_at=time.time())
     return True
@@ -381,6 +381,61 @@ def _check_journal_workers(runs, workers, journal):
             raise RecoveryError(
                 f'journaled worker {wid} now belongs to {row["state"].get("supervisor")!r}, '
                 'outside the journaled transfer; refusing replay')
+
+
+def _check_transferred_journal_workers(workers, journal):
+    """Fresh-start state only exists after journaled workers were saved transferred."""
+    by_id = {row['worker_id']: row for row in workers}
+    for wid in journal['workers']:
+        row = by_id.get(wid)
+        if row is None or row['state'] is None:
+            raise RecoveryError(f'journaled worker {wid} is missing or damaged; refusing replay')
+        if row['state'].get('supervisor') != journal['to'] \
+                or row['state'].get('ownership_generation') != journal['generation']:
+            raise RecoveryError(
+                f'journaled worker {wid} was not saved to owner {journal["to"]!r} generation '
+                f'{journal["generation"]} before fresh start; refusing repair')
+
+
+def _finalize_archive_restart(runs, state, *, from_owner, to_owner, generation, retained):
+    """Stamp generation/history on a fresh supervisor and persist if changed.
+
+    Shared by the normal path (state just returned by integration.start) and
+    journal resume after a crash before that save (the _records snapshot,
+    current under the project lock). Conflicting history fails closed.
+    """
+    current_generation = state.get('ownership_generation')
+    if current_generation is not None and (type(current_generation) is not int
+                                           or current_generation not in (0, generation)):
+        raise RecoveryError(
+            f'archive-restart supervisor generation {current_generation!r} does not match '
+            f'journal generation {generation}; refusing repair')
+    history = state.get('owner_history', [])
+    if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
+        raise RecoveryError('archive-restart supervisor owner_history is damaged; refusing repair')
+    entry = {'owner': from_owner, 'to_owner': to_owner, 'generation': generation,
+             'at': time.time(), 'via': 'archive-restart',
+             'previous_branch': retained.get('retained_branch'),
+             'previous_head': retained.get('retained_head') or retained.get('recorded_head')}
+    fields = ('owner', 'to_owner', 'generation', 'via', 'previous_branch', 'previous_head')
+    found = False
+    for row in history:
+        if row.get('generation') != generation and row.get('via') != 'archive-restart':
+            continue
+        if any(row.get(field) != entry[field] for field in fields):
+            raise RecoveryError(
+                'archive-restart supervisor owner_history conflicts with the journaled '
+                'restart; refusing repair')
+        found = True
+    changed = current_generation != generation
+    state['ownership_generation'] = generation
+    if not found:
+        history.append(entry)
+        changed = True
+    state['owner_history'] = history
+    if changed:
+        integration.save(Path(runs) / 'supervisor.json', state)
+    return state
 
 
 def _slug(branch):
@@ -513,16 +568,27 @@ def archive_restart(runs, project_root=None, *, new_owner=None, expect_owner=Non
         if expect_owner is not None and expect_owner != journal['from']:
             raise RecoveryError(f'stale expected owner {expect_owner!r}')
         if supervisor and not supervisor.get('closed') and supervisor.get('branch') != journal['branch']:
-            (runs / JOURNAL_NAME).unlink(missing_ok=True)
+            # Crash after integration.start: workers were already saved
+            # transferred before the fresh start, so only validate the resumed
+            # snapshot (current under the lock) and finalize it before unlink.
             retained = {'retained_branch': journal.get('retained_branch') or journal['branch'],
                         'retained_checkout': journal.get('retained_checkout'),
                         'retained_head': journal.get('retained_head'),
                         'recorded_head': journal.get('recorded_head')}
+            if supervisor.get('owner') != journal['to']:
+                raise RecoveryError(
+                    f'Journaled archive-restart resumed supervisor belongs to '
+                    f'{supervisor.get("owner")!r}, not journaled owner {journal["to"]!r}; refusing repair')
+            _check_transferred_journal_workers(workers, journal)
+            state = _finalize_archive_restart(
+                runs, supervisor, from_owner=journal['from'], to_owner=journal['to'],
+                generation=journal['generation'], retained=retained)
+            (runs / JOURNAL_NAME).unlink(missing_ok=True)
             return {**retained, 'archived_branch': retained['retained_branch'],
                     'archived_head': retained['retained_head'],
                     'from_owner': journal['from'], 'to_owner': journal['to'],
                     'generation': journal['generation'], 'resumed': True,
-                    'supervisor': _supervisor_view(supervisor)}
+                    'supervisor': _supervisor_view(state)}
         if not supervisor:
             raise RecoveryError('Journaled archive-restart but the supervisor record is unreadable')
         _check_journal_workers(runs, workers, journal)
@@ -578,12 +644,9 @@ def archive_restart(runs, project_root=None, *, new_owner=None, expect_owner=Non
             state['ownership_generation'] = generation
             integration.save(file, state)
     state = integration.start(destination, runs / 'supervisor.json', to_owner)
-    state['ownership_generation'] = generation
-    state.setdefault('owner_history', []).append(
-        {'owner': from_owner, 'to_owner': to_owner, 'generation': generation,
-         'at': time.time(), 'via': 'archive-restart',
-         'previous_branch': retained['retained_branch'], 'previous_head': retained['retained_head']})
-    integration.save(runs / 'supervisor.json', state)
+    state = _finalize_archive_restart(
+        runs, state, from_owner=from_owner, to_owner=to_owner,
+        generation=generation, retained=retained)
     (runs / JOURNAL_NAME).unlink(missing_ok=True)
     return {**retained, 'archived_branch': retained['retained_branch'],
             'archived_head': retained['retained_head'], 'archive_file': str(archive),

@@ -136,6 +136,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(moved['supervisor'], 'new-owner')
         self.assertEqual(moved['ownership_generation'], 1)
         self.assertEqual(moved['summary'], 'partial evidence')
+        self.assertIs(moved['replay_blocked'], True)
         self.assertIn('Previous bridge exited', moved['reason'])
         self.assertIn('interrupted_at', moved)
         self.assertFalse((self.runs / recovery.JOURNAL_NAME).exists())
@@ -393,7 +394,152 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(moved['status'], 'cancelled')
         self.assertEqual(moved['supervisor'], 'new-owner')
         self.assertEqual(moved['summary'], 'partial evidence')
+        self.assertIs(moved['replay_blocked'], True)
         self.assertIn('Previous bridge exited', moved['reason'])
+
+    def test_archive_restart_crash_after_start_repairs_generation_history_and_workers(self):
+        running = self.worker('running', summary='partial evidence')
+        ready = self.worker('ready_for_review')
+        real_save = integration.save
+        crashed = []
+
+        def crashing_save(file, state, *args, **kwargs):
+            if (not crashed and Path(file) == self.supervisor_file
+                    and isinstance(state, dict) and state.get('ownership_generation') == 1
+                    and state.get('branch') != self.state['branch']):
+                crashed.append(True)
+                raise RuntimeError('simulated crash after integration.start')
+            return real_save(file, state, *args, **kwargs)
+
+        with patch.object(integration, 'save', crashing_save):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertTrue(crashed)
+        journal_file = self.runs / recovery.JOURNAL_NAME
+        journal = json.loads(journal_file.read_text(encoding='utf-8'))
+        fresh = integration.load(self.supervisor_file)
+        self.assertNotEqual(fresh['branch'], self.state['branch'])
+        self.assertEqual(fresh['owner'], 'new-owner')
+        self.assertNotIn('ownership_generation', fresh)
+        self.assertNotIn('owner_history', fresh)
+        crashed_running = self.load_worker(running)
+        self.assertEqual(crashed_running['status'], 'cancelled')
+        self.assertIs(crashed_running['replay_blocked'], True)
+        interrupted_at = crashed_running['interrupted_at']
+
+        result = recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertTrue(result['resumed'])
+        self.assertEqual(result['generation'], 1)
+        self.assertEqual(result['retained_branch'], self.state['branch'])
+        self.assertEqual(result['retained_head'], self.state['head'])
+        repaired = integration.load(self.supervisor_file)
+        self.assertEqual(repaired['branch'], fresh['branch'])
+        self.assertEqual(repaired['owner'], 'new-owner')
+        self.assertEqual(repaired['ownership_generation'], 1)
+        self.assertEqual(result['supervisor']['ownership_generation'], 1)
+        self.assertIsNone(repaired['pending'])
+        self.assertEqual(repaired['integrated'], [])
+        self.assertEqual(len(repaired['owner_history']), 1)
+        entry = repaired['owner_history'][0]
+        self.assertEqual(entry['owner'], 'old-owner')
+        self.assertEqual(entry['to_owner'], 'new-owner')
+        self.assertEqual(entry['generation'], 1)
+        self.assertEqual(entry['via'], 'archive-restart')
+        self.assertEqual(entry['previous_branch'], self.state['branch'])
+        self.assertEqual(entry['previous_head'], self.state['head'])
+        self.assertFalse(journal_file.exists())
+        moved_running = self.load_worker(running)
+        self.assertEqual(moved_running['status'], 'cancelled')
+        self.assertIs(moved_running['replay_blocked'], True)
+        self.assertEqual(moved_running['interrupted_at'], interrupted_at)
+        self.assertEqual(moved_running['summary'], 'partial evidence')
+        self.assertEqual((moved_running['supervisor'], moved_running['ownership_generation']),
+                         ('new-owner', 1))
+        moved_ready = self.load_worker(ready)
+        self.assertEqual(moved_ready['status'], 'ready_for_review')
+        self.assertFalse(moved_ready.get('replay_blocked'))
+        self.assertEqual((moved_ready['supervisor'], moved_ready['ownership_generation']),
+                         ('new-owner', 1))
+
+        # Crash after the repair save but before journal unlink: replaying the
+        # same journal must not duplicate history or recreate the branch.
+        integration.save(journal_file, journal)
+        result = recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertTrue(result['resumed'])
+        replayed = integration.load(self.supervisor_file)
+        self.assertEqual(replayed['branch'], fresh['branch'])
+        self.assertEqual(replayed['ownership_generation'], 1)
+        self.assertEqual(len(replayed['owner_history']), 1)
+        self.assertFalse(journal_file.exists())
+
+    def test_archive_restart_resume_after_start_refuses_wrong_owner_generation_workers_and_history(self):
+        worker_id = self.worker()
+        journal_file = self.runs / recovery.JOURNAL_NAME
+        integration.save(journal_file, {
+            'kind': 'archive-restart', 'from': 'old-owner', 'to': 'new-owner',
+            'generation': 1, 'branch': self.state['branch'], 'workers': [worker_id],
+            'started_at': 1.0, 'retained_branch': self.state['branch'],
+            'retained_checkout': self.state['checkout'],
+            'retained_head': self.state['head'], 'recorded_head': self.state['head']})
+        integration.save(self.supervisor_file, dict(self.state, closed=True))
+        moved = self.load_worker(worker_id)
+        moved.update(supervisor='new-owner', ownership_generation=1)
+        integration.save(self.runs / worker_id / 'status.json', moved)
+        fresh = integration.start(self.root, self.supervisor_file, 'new-owner')
+        worker_before = (self.runs / worker_id / 'status.json').read_bytes()
+        for wrong in ({'owner': 'third-owner'}, {'ownership_generation': 99}):
+            with self.subTest(wrong=wrong):
+                state = dict(fresh)
+                state.update(wrong)
+                integration.save(self.supervisor_file, state)
+                before = self.supervisor_file.read_bytes()
+                with self.assertRaises(recovery.RecoveryError):
+                    recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+                self.assertTrue(journal_file.is_file())
+                self.assertEqual(self.supervisor_file.read_bytes(), before)
+                self.assertEqual((self.runs / worker_id / 'status.json').read_bytes(),
+                                 worker_before)
+                live = integration.load(self.supervisor_file)
+                self.assertEqual(live['branch'], fresh['branch'])
+                self.assertNotIn('owner_history', live)
+                if 'ownership_generation' in wrong:
+                    self.assertEqual(live['ownership_generation'], 99)
+        integration.save(self.supervisor_file, dict(fresh))
+        for wrong_worker in ({'supervisor': 'old-owner', 'ownership_generation': 0},
+                             {'supervisor': 'new-owner', 'ownership_generation': 99}):
+            with self.subTest(wrong_worker=wrong_worker):
+                moved.update(wrong_worker)
+                integration.save(self.runs / worker_id / 'status.json', moved)
+                worker_bytes = (self.runs / worker_id / 'status.json').read_bytes()
+                supervisor_before = self.supervisor_file.read_bytes()
+                with self.assertRaises(recovery.RecoveryError):
+                    recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+                self.assertTrue(journal_file.is_file())
+                self.assertEqual(self.supervisor_file.read_bytes(), supervisor_before)
+                self.assertEqual((self.runs / worker_id / 'status.json').read_bytes(),
+                                 worker_bytes)
+        (self.runs / worker_id / 'status.json').write_bytes(worker_before)
+        conflicting = {'owner': 'third-owner', 'to_owner': 'new-owner', 'generation': 1,
+                       'via': 'archive-restart', 'previous_branch': self.state['branch'],
+                       'previous_head': self.state['head']}
+        state = dict(fresh, owner_history=[conflicting])
+        integration.save(self.supervisor_file, state)
+        before = self.supervisor_file.read_bytes()
+        with self.assertRaises(recovery.RecoveryError):
+            recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertTrue(journal_file.is_file())
+        self.assertEqual(self.supervisor_file.read_bytes(), before)
+        self.assertEqual(integration.load(self.supervisor_file)['owner_history'], [conflicting])
+        integration.save(self.supervisor_file, dict(fresh))
+
+        # The preserved journal/state still repair once ownership is restored.
+        result = recovery.archive_restart(self.runs, self.root, new_owner='new-owner')
+        self.assertTrue(result['resumed'])
+        repaired = integration.load(self.supervisor_file)
+        self.assertEqual(repaired['branch'], fresh['branch'])
+        self.assertEqual(repaired['ownership_generation'], 1)
+        self.assertEqual(len(repaired['owner_history']), 1)
+        self.assertFalse(journal_file.exists())
 
     # -- server claim_project_work ------------------------------------------------
     def test_claim_no_supervisor_record_and_historical_generation(self):
