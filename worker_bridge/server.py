@@ -988,6 +988,9 @@ def worker_accounting(run, include_tokens=True):
         requested = state_store.load_counter(run.directory / 'request-count.txt')
         rows = read_usage(ledger).values()
     with_usage = sum(bool(row['usage']) and row.get('cost_source') != 'generation' for row in rows)
+    zen_unconfirmed_costs = sum(
+        row.get('route') == 'opencode-zen' and row.get('cost_source') != 'zen_response'
+        for row in rows)
     charges = {row['generation']: row['usage'].get('cost') for row in rows}
     cost = sum((Decimal(str(value)) for value in charges.values() if value is not None), Decimal(0))
     no_id = max(0, requested - len(charges))
@@ -997,6 +1000,7 @@ def worker_accounting(run, include_tokens=True):
             'requests_without_generation_id': no_id, 'unresolved_charges': no_id + missing_cost,
             'reported_cost_usd': float(cost),
             'missing_cost': missing_cost,
+            'zen_unconfirmed_costs': zen_unconfirmed_costs,
             'ledger': str(ledger) if charges else None}
     if include_tokens:
         result['tokens'] = token_accounting(rows, requested)
@@ -1189,7 +1193,8 @@ async def worker_costs(ctx: Context, worker_ids: list[str] | None = None) -> dic
             workers.append({'worker_id': run.worker_id, 'status': observed_status(run),
                             'settings': settings, **worker_accounting(run)})
         fields = ('requests', 'generations_with_usage', 'requests_without_usage',
-                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
+                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
+                  'zen_unconfirmed_costs')
         total = {field: sum(row[field] for row in workers) for field in fields}
         cost = sum((Decimal(str(row['reported_cost_usd'])) for row in workers), Decimal(0))
         total['reported_cost_usd'] = float(cost)
@@ -1870,7 +1875,8 @@ async def worker_wait_group(ctx: Context, worker_ids: list[str] | None = None,
         changed = [row for row in rows if initial is None or
                    signal[0].get(row['worker_id']) != initial[0].get(row['worker_id'])]
         fields = ('requests', 'generations_with_usage', 'requests_without_usage',
-                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost')
+                  'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
+                  'zen_unconfirmed_costs')
         costs = {'total': {'reported_cost_usd': float(cost),
                            **{field: sum(a[field] for a in accounts.values()) for field in fields},
                            'tokens': combine_token_accounting(worker_accounting(run)['tokens']
