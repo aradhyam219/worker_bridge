@@ -222,12 +222,15 @@ The example dependency image was subsequently pinned by the local
 `policy execution` CLI and loaded in a fresh process at `21ba0a4`.
 The isolated verifier ran both tests from `/workspace` with no network.
 
-- [ ] Repeat Windows and Ubuntu CI on the final candidate. Confirm a fresh
-  Codex Desktop project session discovers the installed server. An MCP
-  subprocess handshake alone cannot establish Desktop discovery.
-- [ ] Confirm the hosted Linux daemon restart check in the final run.
-  The shared Windows Docker Desktop daemon was left running. A separate
-  Windows daemon restart still requires a disposable Windows host.
+- [x] Verify project-only discovery through the Codex Desktop backend.
+  With a temporary home, the global list was empty. Starting an ephemeral
+  session in the upgraded v1.1.0 fixture exposed 28 tools. Calling
+  `project_status` returned that repository and version 1.2.5. No model
+  turn ran. The backend exited cleanly and the temporary home was removed.
+- [x] Exercise a live Docker service restart on a disposable Ubuntu host.
+- [ ] Repeat Windows and Ubuntu CI on the exact commit selected for merge.
+  Windows Docker Desktop cold startup passed. A service restart during
+  verification on Windows still requires a disposable Windows host.
 
 #### Recovery checks after the Windows upgrade
 
@@ -314,6 +317,34 @@ disposable GitHub-hosted VM only. It checks for a local socket, an active
 guest and no other running containers. It requires a new daemon PID,
 a failed interrupted verification and successful independent verification
 of the unchanged candidate. Never run this restart probe on shared Docker.
+
+[Run 11](https://github.com/aradhyam219/worker_bridge/actions/runs/52414603073)
+at `bb28735` passed on Windows (587 passed, 7 platform skips) and Ubuntu
+(583 passed, 11 platform skips). Both passed seven privacy tests and the
+installation and native checks. The Ubuntu Docker daemon PID changed from
+1649 to 10714 with a guest active. The interrupted check failed safely.
+Recovery reclaimed its resources, preserved an unrelated volume and file,
+and verified the unchanged candidate.
+
+#### Follow-up checks after run 11
+
+- Killing the bridge during a provider POST could leave a saved running
+  session with an unresolved charge and no replay guard. Restart marked
+  it cancelled without restoring the guard. The scripted OpenCode probe
+  now kills its own MCP child before an ID and after the first generation
+  chunk. Both reopened sessions refused continuation without another
+  upstream POST on Windows. The streamed charge settled through metadata.
+  A separate settled session continued exactly once on explicit request.
+- A crash after saving a replacement supervisor could leave the transferred
+  workers one generation ahead. Journal replay now checks the transferred
+  workers and completes ownership history before removing the journal.
+  Fault injection reproduced the lost generation and verified idempotent
+  recovery and refusal of conflicting records.
+- Empty Windows suites returned success under `py -3.11 -m unittest`,
+  `python -Bm unittest` and `python -Bmunittest` because all three ran as
+  scripts. The trusted runner now reports zero tests and fails each form.
+  Rebuild isolated images and review the new ID before repinning. Verifier
+  label 3 is required for recognized Python test commands.
 
 ### Anonymous Zen validation
 

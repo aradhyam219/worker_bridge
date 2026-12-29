@@ -7,7 +7,16 @@ drops a stream after a generation-ID chunk. Both must block replay with
 exactly one upstream task (tool-carrying) request. Tool-less background
 requests are answered normally and counted in total requests, generation
 IDs and costs. Scenario 2 then settles via the scripted ``/generation``
-lookup and continues explicitly.
+lookup and continues explicitly. Scenarios 3 and 4 instead hard-kill
+(``process.kill``) only this probe's disposable bridge child while its
+task POST is held upstream, before any generation ID and mid-stream after
+one. Reopening the same project must recover them as cancelled with
+``replay_blocked`` set (unlike the live-bridge ``needs_attention`` above)
+and refuse ``worker_message`` with no new upstream POST while charges are
+unknown; the mid-stream generation then settles via the same lookup as
+scenario 2. Background requests (however many the client issues) are
+allowed to finish and persist priced ledger rows before either kill, so
+the only unknown charge is the held task request.
 """
 import asyncio
 from io import BytesIO
@@ -50,6 +59,8 @@ async def main():
     task_posts = []
     state = {'armed': None}
     before_seen, stream_seen = Event(), Event()
+    kill_before_seen, kill_stream_seen = Event(), Event()
+    kill_release = Event()
     billing_lookup, billing_release = Event(), Event()
 
     def answer(_body):
@@ -119,11 +130,13 @@ async def main():
                         # Only tool-carrying POSTs arm the interruption.
                         task_posts.append(body)
                         armed, state['armed'] = state['armed'], None
-                if armed == 'before':
-                    before_seen.set()
+                if armed in ('before', 'kill-before'):
+                    (kill_before_seen if armed == 'kill-before' else before_seen).set()
+                    if armed == 'kill-before':
+                        kill_release.wait(20)  # held until the test hard-kills the bridge
                     self.close_connection = True
                     return
-                if armed == 'stream':
+                if armed in ('stream', 'kill-stream'):
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
                     self.end_headers()
@@ -132,7 +145,11 @@ async def main():
                                           'finish_reason': None}]}
                     self.wfile.write(f'data: {json.dumps(chunk)}\n\n'.encode())
                     self.wfile.flush()
-                    stream_seen.set()
+                    if armed == 'kill-stream':
+                        kill_stream_seen.set()
+                        kill_release.wait(20)  # held until the test hard-kills the bridge
+                    else:
+                        stream_seen.set()
                     self.close_connection = True
                     return
                 original_stream = self.rfile
@@ -179,6 +196,116 @@ async def main():
         async def start_worker(client, assignment):
             return (await invoke(client, 'worker_start_project', assignment=assignment,
                                  model=MODEL, route=ROUTE))['worker_id']
+
+        def ledger_snapshot(worker):
+            # (generation, cost) per durable ledger row; missing ledger -> ();
+            # torn read while the gateway writes -> None (keep waiting).
+            try:
+                rows = ledger_rows(worker)
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+            return tuple((row.get('generation'), (row.get('usage') or {}).get('cost'))
+                         for row in rows)
+
+        def gateway_requests(worker):
+            path = RUNTIME / 'projects' / project_key / 'runs' / worker / 'request-count.txt'
+            try:
+                return int(path.read_text(encoding='ascii').strip())
+            except (OSError, ValueError):
+                return None
+
+        async def wait_background_priced(worker, baseline, *, streamed):
+            # Bounded condition, not a timing window: every background POST
+            # forwarded so far has a durable priced ledger row. Gateway
+            # counter == upstream POST delta rules out a forwarded-but-not-
+            # yet-appended POST; background = delta minus the one held task
+            # POST; for a stream, the task generation row is durable too.
+            async with asyncio.timeout(15):
+                while True:
+                    delta = post_counts()[0] - baseline[0]
+                    forwarded, snapshot = gateway_requests(worker), ledger_snapshot(worker)
+                    if forwarded == delta and snapshot is not None:
+                        priced = sum(cost is not None and generation != STREAM_ID
+                                     for generation, cost in snapshot)
+                        if priced == delta - 1 and \
+                                (not streamed or STREAM_ID in {g for g, _ in snapshot}):
+                            return
+                    await asyncio.sleep(0.1)
+
+        async def hard_kill_worker(armed_mode, seen, assignment, *, streamed=False):
+            state['armed'] = armed_mode
+            kill_release.clear()
+            async with connection(entry) as client:
+                process, _, _ = client
+                baseline = post_counts()
+                worker = await start_worker(client, assignment)
+                try:
+                    assert await asyncio.to_thread(seen.wait, 20), \
+                        f'upstream never took the held {armed_mode} task request'
+                    await wait_background_priced(worker, baseline, streamed=streamed)
+                    # Hard-kill only this probe's disposable bridge child.
+                    # Teardown mirrors tests.parallel_recovery: kill()+wait()
+                    # inside connection(), whose finally closes stdin (bounded
+                    # wait, then kill again) and reaps the dead process.
+                    process.kill()
+                    async with asyncio.timeout(10):
+                        await process.wait()
+                finally:
+                    kill_release.set()
+                # Freeze the delta: an upstream handler accepted before the
+                # kill may still append (bounded two-sample stability).
+                now = post_counts()
+                async with asyncio.timeout(10):
+                    while True:
+                        await asyncio.sleep(0.25)
+                        if post_counts() == now:
+                            break
+                        now = post_counts()
+            delta = now[0] - baseline[0]
+            background = delta - (now[1] - baseline[1])
+            # Only invariant: exactly one task POST (background count varies).
+            assert now[1] - baseline[1] == 1, (baseline, now)
+            return worker, delta, background
+
+        async def assert_hard_kill_blocked(worker, delta, background, *, streamed):
+            async with connection(entry) as client:
+                assert (await invoke(client, 'project_status'))['repository'] == str(source)
+                status = await invoke(client, 'worker_wait', worker_id=worker, seconds=0)
+                # Recovery contract after a hard kill: cancelled, with the
+                # replay block preserved (scenarios 1-2 stay needs_attention).
+                assert status['status'] == 'cancelled' and status.get('replay_blocked') is True, status
+                total = await costs(client, worker)
+                assert total['requests'] == delta, total
+                if streamed:
+                    assert total['requests_without_generation_id'] == 0 and total['missing_cost'] == 1, total
+                else:
+                    assert total['requests_without_generation_id'] == 1 and total['missing_cost'] == 0, total
+                assert total['unresolved_charges'] == 1, total
+                assert total['generations_with_usage'] == background, total
+                assert total['reported_cost_usd'] == DELEGATED_COST * background, total
+                check_ledger(worker, background, stream=None if streamed else 'absent')
+                if streamed:
+                    assert await asyncio.to_thread(billing_lookup.wait, 10), \
+                        'cost lookup never reached upstream'
+                before_counts = post_counts()
+                error = await rejected_message(client, worker, 'Continue after the hard kill.')
+                assert 'unresolved charges' in error, error
+                assert post_counts() == before_counts, (before_counts, post_counts())
+                phase = 'during stream' if streamed else 'before ID'
+                print(f'Hard kill {phase}: reopened worker stays blocked, with no new request.', flush=True)
+                if not streamed:
+                    return
+                billing_release.set()
+                async with asyncio.timeout(60):
+                    while True:
+                        total = await costs(client, worker)
+                        if not total['unresolved_charges']:
+                            break
+                        await asyncio.sleep(0.2)
+                assert total['missing_cost'] == 0 and total['requests'] == delta, total
+                assert total['reported_cost_usd'] == STREAM_COST + DELEGATED_COST * background, total
+                check_ledger(worker, background, stream=STREAM_COST)
+                print('Scripted cost reconciliation settled the hard-killed streamed generation.', flush=True)
 
         # Scenario 1: interrupted before any generation ID.
         state['armed'] = 'before'
@@ -280,7 +407,24 @@ async def main():
             assert before_total['requests_without_generation_id'] == 1, before_total
             assert before_total['reported_cost_usd'] == DELEGATED_COST * background, before_total
             print('Explicit continuation after reconciliation made exactly one upstream task request.', flush=True)
-    print('Verified replay interruption before ID and during streaming, with no duplicate upstream request.', flush=True)
+
+        # Scenarios 3-4: hard-kill only this probe's disposable bridge child
+        # while its task POST is held upstream (before any generation ID /
+        # mid-stream after one), then reopen the same project.
+        kill_before_worker, kill_before_delta, kill_before_background = await hard_kill_worker(
+            'kill-before', kill_before_seen, 'Hard-kill probe before ID: report VALUE.')
+        await assert_hard_kill_blocked(kill_before_worker, kill_before_delta, kill_before_background,
+                                       streamed=False)
+
+        billing_lookup.clear()
+        billing_release.clear()
+        kill_stream_worker, kill_stream_delta, kill_stream_background = await hard_kill_worker(
+            'kill-stream', kill_stream_seen, 'Hard-kill probe during stream: report VALUE.',
+            streamed=True)
+        await assert_hard_kill_blocked(kill_stream_worker, kill_stream_delta, kill_stream_background,
+                                       streamed=True)
+    print('Verified replay interruption before ID, during streaming, and after hard-killing the bridge '
+          'during held upstream POSTs, with no duplicate upstream request.', flush=True)
 
 
 if __name__ == '__main__':

@@ -17,6 +17,8 @@
 
 ### Recovery automation
 
+- Restore replay protection after a bridge crash with unresolved charges. Complete interrupted supervisor ownership changes without duplicating history.
+
 - Block further OpenRouter or Zen requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the worker.
 - Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.
 - Retry transient Docker verifier setup failures before check execution. Reclaim abandoned verification volumes on subsequent checks in the same project when host locks, labels and Docker usage agree. Protect active markers across processes and rotate bounded scans past busy volumes. Stop a stranded Docker CLI child after a failed container cleanup. Keep persistent workspaces and profiles.
@@ -30,6 +32,8 @@
 - Return compact recovery guidance. Supervisors own documentation and review simplification after verifying behavior. CI exercises the dependency image and tests cover broker tool continuations.
 
 ### Verification, isolation and maintenance
+
+- Check Python test counts and import origins for clustered module flags and Windows launcher commands. Rebuild isolated images for verifier label 3 and review the new image ID before updating a pin.
 
 - Add a reproducible dependency image example. See the [isolation dependency image example](docs/ISOLATION.md).
 - Add an opt-in tracked-secret preflight. Findings report locations only.

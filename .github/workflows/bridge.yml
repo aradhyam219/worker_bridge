@@ -57,6 +57,7 @@ jobs:
           python -m tests.zen_project
           python -m tests.mcp_stop_probe
           python -m tests.parallel_recovery
+          python -m tests.replay_interruption
       - name: Test isolated Docker workers
         if: runner.os == 'Linux'
         run: |
