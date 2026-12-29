@@ -80,6 +80,9 @@ def _zen_usage(usage):
     if not isinstance(usage, dict):
         raise _ZenMalformed('usage is not an object')
     result = dict(usage)
+    # Provenance is derived by the gateway, never copied from the payload.
+    result.pop('cost_source', None)
+    result.pop('returned_model', None)
     for field in ('cost', 'total_cost'):
         if field in result:
             value = result[field]
@@ -133,6 +136,8 @@ def _zen_response(response, content_type, model):
         raise _ZenMalformed('unexpected content type')
     generation = None
     saw_valid_choice = False
+    saw_response_cost = False
+    returned_model = None
     usage = {'cost': 0}
     payload = bytearray()
     while True:
@@ -162,14 +167,25 @@ def _zen_response(response, content_type, model):
         for field in ('cost', 'total_cost'):
             if field in packet and (type(packet[field]) not in (int, float) or packet[field] != 0):
                 raise _ZenMalformed('nonzero cost')
-        usage.update(_zen_usage(packet.get('usage')))
+            if field in packet:
+                saw_response_cost = True
+        raw_usage = packet.get('usage')
+        validated_usage = _zen_usage(raw_usage)
+        # validated_usage synthesizes cost=0; only an explicit price in the
+        # validated original usage (or above, on the packet) counts.
+        if isinstance(raw_usage, dict) and ('cost' in raw_usage or 'total_cost' in raw_usage):
+            saw_response_cost = True
+        usage.update(validated_usage)
+        if returned_model is None:
+            returned_model = packet['model']
         if any(_zen_valid_choice(choice) for choice in packet['choices']):
             saw_valid_choice = True
         if not stream:
             if not saw_valid_choice:
                 raise _ZenMalformed('no valid choice')
             break
-    return generation, usage, payload
+    cost_source = 'zen_response' if saw_response_cost else 'zen_catalog'
+    return generation, usage, payload, cost_source, returned_model
 
 
 def _openrouter_packet(packet, generation=None):
@@ -642,7 +658,8 @@ class LiveGateway:
             self.limits = limits or {'request_bytes': 300_000, 'output_tokens': 8192, 'context': 1048576}
         parent = self
 
-        def record(generation, usage, provider, request_bytes, output_tokens, diagnostics):
+        def record(generation, usage, provider, request_bytes, output_tokens, diagnostics,
+                   *, cost_source=None, returned_model=None):
             if generation:
                 with parent.lock:
                     if parent.closed:
@@ -657,6 +674,10 @@ class LiveGateway:
                                        'privacy': dict(record_privacy),
                                        'prompt_diagnostics': diagnostics}
                     row['provider'] = provider or row.get('provider')
+                    if is_zen and cost_source in ('zen_response', 'zen_catalog') \
+                            and returned_model in (model, model.removeprefix(ZEN_PREFIX)):
+                        row['cost_source'] = cost_source
+                        row['returned_model'] = returned_model
                     row['usage'].update(usage or {})
                     parent.records[generation] = row
                     write_usage(evidence, parent.records)
@@ -836,7 +857,8 @@ class LiveGateway:
                     content_type = response.headers.get_content_type()
                     if is_zen:
                         try:
-                            generation, usage, payload = _zen_response(response, content_type, model)
+                            generation, usage, payload, cost_source, returned_model = \
+                                _zen_response(response, content_type, model)
                         except (OSError, ValueError, RecursionError, http.client.HTTPException):
                             message = failure('OpenCode Zen returned a malformed response',
                                               ambiguous=True)
@@ -845,7 +867,8 @@ class LiveGateway:
                         downstream_started = False
                         try:
                             record(generation, usage, ZEN_ROUTE, length,
-                                   output_tokens, diagnostics)
+                                   output_tokens, diagnostics,
+                                   cost_source=cost_source, returned_model=returned_model)
                             downstream_started = True
                             self.send_response(response.status)
                             self.send_header('Content-Type', content_type)

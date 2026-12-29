@@ -245,6 +245,147 @@ class ZenGatewayTests(unittest.TestCase):
             self.assertEqual(row['usage']['cost'], 0)
             self.assertIsNone(row['key_fingerprint'])
 
+    def test_zen_cost_source_and_returned_model_persisted(self):
+        bare = MODEL.removeprefix('opencode/')
+        tokens = {'prompt_tokens': 11, 'completion_tokens': 7, 'total_tokens': 18}
+
+        def json_packet(model=MODEL, generation='gen-zen-src', **extra):
+            packet = {'id': generation, 'model': model,
+                      'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'Done'}}]}
+            packet.update(extra)
+            return packet
+
+        def sse_packet(model=MODEL, generation='gen-zen-src-sse', content='Do', **extra):
+            packet = {'id': generation, 'model': model,
+                      'choices': [{'index': 0, 'delta': {'content': content}}]}
+            packet.update(extra)
+            return packet
+
+        cases = [
+            ('json_no_usage_prefixed', FakeResponse(json_packet()), False,
+             'gen-zen-src', 'zen_catalog', MODEL, {'cost': 0}),
+            ('json_empty_usage', FakeResponse(json_packet(usage={})), False,
+             'gen-zen-src', 'zen_catalog', MODEL, {'cost': 0}),
+            ('json_token_only_usage', FakeResponse(json_packet(usage=dict(tokens))), False,
+             'gen-zen-src', 'zen_catalog', MODEL, {**tokens, 'cost': 0}),
+            ('json_top_cost_zero_no_usage', FakeResponse(json_packet(cost=0)), False,
+             'gen-zen-src', 'zen_response', MODEL, {'cost': 0}),
+            ('json_top_total_cost_zero_no_usage', FakeResponse(json_packet(total_cost=0.0)), False,
+             'gen-zen-src', 'zen_response', MODEL, {'cost': 0}),
+            ('json_usage_total_cost_zero',
+             FakeResponse(json_packet(usage={**tokens, 'total_cost': 0.0})), False,
+             'gen-zen-src', 'zen_response', MODEL, {**tokens, 'total_cost': 0, 'cost': 0}),
+            ('json_spoofed_provenance_no_evidence',
+             FakeResponse(json_packet(cost_source='zen_response', returned_model='evil/model')), False,
+             'gen-zen-src', 'zen_catalog', MODEL, {'cost': 0}),
+            ('json_spoofed_provenance_inside_usage',
+             FakeResponse(json_packet(usage={**tokens, 'cost_source': 'zen_response',
+                                             'returned_model': 'evil/model'})), False,
+             'gen-zen-src', 'zen_catalog', MODEL, {**tokens, 'cost': 0}),
+            ('sse_no_usage_any_chunk', sse_response([
+                sse_packet(content='Do'), sse_packet(model=bare, content='ne')]), True,
+             'gen-zen-src-sse', 'zen_catalog', MODEL, {'cost': 0}),
+            ('sse_mixed_trailer_token_only', sse_response([
+                sse_packet(model=bare, content='Do'),
+                sse_packet(model=bare, choices=[], usage={'prompt_tokens': 3, 'completion_tokens': 2,
+                                                          'total_tokens': 5})]), True,
+             'gen-zen-src-sse', 'zen_catalog', bare,
+             {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5, 'cost': 0}),
+            ('sse_early_explicit_cost_then_token_only', sse_response([
+                sse_packet(usage={**tokens, 'cost': 0}),
+                sse_packet(content='ne', usage=dict(tokens))]), True,
+             'gen-zen-src-sse', 'zen_response', MODEL, {**tokens, 'cost': 0}),
+            ('sse_trailer_top_total_cost_only', sse_response([
+                sse_packet(content='Do'), sse_packet(choices=[], content='', total_cost=0)]), True,
+             'gen-zen-src-sse', 'zen_response', MODEL, {'cost': 0}),
+            ('sse_usage_null_chunks', sse_response([
+                sse_packet(usage=None, content='Do'), sse_packet(content='ne', usage=None)]), True,
+             'gen-zen-src-sse', 'zen_catalog', MODEL, {'cost': 0}),
+        ]
+        for name, outcome, stream, generation, source, returned, expected_usage in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(directory, [outcome])
+                with broker:
+                    if stream:
+                        status, raw = self.post(broker, valid_body(stream=True), raw=True)
+                        self.assertEqual(status, 200, raw)
+                        self.assertIn('[DONE]', raw)
+                    else:
+                        status, _result = self.post(broker)
+                        self.assertEqual(status, 200)
+                    row = broker.records[generation]
+                    self.assertEqual(row['cost_source'], source)
+                    self.assertEqual(row['returned_model'], returned)
+                    self.assertEqual(row['usage'], expected_usage)
+                    self.assertIs(type(row['usage']['cost']), int)
+                    persisted = gateway.read_usage(Path(directory) / 'usage.json')[generation]
+                    self.assertEqual(persisted['cost_source'], source)
+                    self.assertEqual(persisted['returned_model'], returned)
+                    self.assertEqual(persisted['usage'], expected_usage)
+                    self.assertEqual(len(opener.requests), 1)
+                pilot.assert_not_called()
+
+    def test_zen_invalid_cost_model_or_incomplete_never_records(self):
+        def json_packet(model=MODEL, generation='gen-zen-bad', **extra):
+            packet = {'id': generation, 'model': model,
+                      'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'Done'}}]}
+            packet.update(extra)
+            return packet
+
+        def sse_packet(model=MODEL, generation='gen-zen-bad-sse', content='Do', **extra):
+            packet = {'id': generation, 'model': model,
+                      'choices': [{'index': 0, 'delta': {'content': content}}]}
+            packet.update(extra)
+            return packet
+
+        cases = [
+            ('json_top_cost_nonzero', FakeResponse(json_packet(cost=0.001)), False),
+            ('json_top_total_cost_nonzero', FakeResponse(json_packet(total_cost=1)), False),
+            ('json_top_cost_string', FakeResponse(json_packet(cost='0')), False),
+            ('json_top_cost_bool', FakeResponse(json_packet(cost=True)), False),
+            ('json_top_cost_null', FakeResponse(json_packet(cost=None)), False),
+            ('json_usage_cost_nonzero',
+             FakeResponse(json_packet(usage={'prompt_tokens': 1, 'cost': 2})), False),
+            ('json_usage_total_cost_nonzero',
+             FakeResponse(json_packet(usage={'prompt_tokens': 1, 'total_cost': 0.5})), False),
+            ('json_usage_cost_string',
+             FakeResponse(json_packet(usage={'prompt_tokens': 1, 'cost': '0'})), False),
+            ('json_usage_cost_bool',
+             FakeResponse(json_packet(usage={'prompt_tokens': 1, 'cost': False})), False),
+            ('json_usage_not_object', FakeResponse(json_packet(usage=[1, 2])), False),
+            ('json_usage_bad_tokens',
+             FakeResponse(json_packet(usage={'prompt_tokens': -1, 'total_tokens': 1})), False),
+            ('json_model_mismatch_with_usage_and_spoof',
+             FakeResponse(json_packet(model='opencode/other', usage={'cost': 0},
+                                      cost_source='zen_response', returned_model=MODEL)), False),
+            ('sse_later_model_mismatch', sse_response([
+                sse_packet(usage={'cost': 0}),
+                sse_packet(model='opencode/other', content='ne')]), True),
+            ('sse_later_top_cost_nonzero', sse_response([
+                sse_packet(usage={'cost': 0}), sse_packet(content='ne', cost=1)]), True),
+            ('sse_trailer_usage_nonzero', sse_response([
+                sse_packet(),
+                sse_packet(choices=[], content='',
+                           usage={'prompt_tokens': 1, 'total_tokens': 1, 'cost': 0.1})]), True),
+            ('sse_incomplete_after_usage',
+             FakeResponse(b'data: ' + json.dumps(sse_packet(usage={'cost': 0})).encode() + b'\n\n',
+                          'text/event-stream'), True),
+        ]
+        for name, outcome, stream in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                broker, opener, pilot = self.make_broker(directory, [outcome])
+                with broker:
+                    status, result = self.post(broker, valid_body(stream=stream))
+                    self.assertEqual(status, 502)
+                    self.assertEqual(result['error']['message'],
+                                     'OpenCode Zen returned a malformed response')
+                    self.assertTrue(broker.replay_blocked)
+                    self.assertEqual(broker.requests, 1)
+                    self.assertEqual(len(opener.requests), 1)
+                    self.assertEqual(broker.records, {})
+                    self.assertEqual(gateway.read_usage(Path(directory) / 'usage.json'), {})
+                pilot.assert_not_called()
+
     def test_refuses_unexpected_model_nonzero_cost_and_malformed(self):
         cases = [
             FakeResponse(completion(model='opencode/deepseek-v4.1-flash-free')),
