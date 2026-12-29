@@ -6,13 +6,13 @@
 
 Phases 1 to 3 are implemented for Linux in follow-up work separate from the port. Linux coverage includes trusted Python test evidence with import origin checks and runner counts and verifier binding. Linux coverage also includes atomic privacy patches with monotonic MCP rules and local policy commands and optional Ed25519 pinning and signed approvals and the open-session isolation floor. Linux coverage also includes locked recovery status and journaled owner transfer and archive-restart for head drift and damaged-state reporting.
 
-Windows runtime checks remain deferred. Windows executable resolution and validation remain deferred as a separate code-review item. Existing Windows registration refresh needs runtime testing under that deferred item.
+The original port deferred Windows runtime checks. The 1.2.5 candidate includes trusted Windows executable resolution and registration refresh checks. See the [Windows and Ubuntu workflow](../.github/workflows/bridge.yml).
 
 The table below preserves the reproduced observations at the port revision.
 
 ## Follow-up phases 4 to 7 status
 
-Phases 4 to 7 are implemented in this branch as separate post-port follow-up. The port revision history below is unchanged. Windows runtime validation remains deferred.
+Phases 4 to 7 are implemented in this branch as separate post-port follow-up. The port revision history below is unchanged.
 
 - **Phase 4, isolation practicality.** A dependency image example lives under `examples/isolation/`. It derives from the prepared isolation image, uses a hash-pinned wheel staged before an offline build, and keeps the nonroot guest contract. See [ISOLATION](ISOLATION.md). The launcher preflight scans tracked blobs at HEAD or a selected commit. Findings contain a repository-relative path, kind, and line number. Secret values are never printed. Exit 0 means clean, exit 1 means findings, and exit 2 means incomplete coverage or failure. Coverage is bounded by file count, file size, total size, and finding count. Symlinks and submodules are skipped without following. Worktree files are never opened. A clean result is heuristic only. Broker chat payloads now pass a field allowlist. Nested content must be supported text, and only function tools are forwarded. Shape validation does not make submitted text trusted. Submitted text necessarily reaches the model. Provider fetching of an external URL remains plausible. It was not demonstrated here.
 - **Phase 5, responsiveness.** Blocking dispatch work runs in threads away from the supervision event loop. Project dispatch stays serialized through an async gate. Cancellation is remembered until started thread work finishes. Failed launch cleanup uses the same drained path. Revision checks and policy revalidation remain in the dispatch sequence.

@@ -47,7 +47,12 @@ jobs:
           python -m tests.privacy_skills
       - name: Test installed launcher and registration
         run: |
+          # Simulate an upgrade in a checkout with stale setuptools output.
+          mkdir -p build/lib/worker_bridge
+          touch build/lib/worker_bridge/stale_build_probe.py
           python scripts/setup.py --home "$RUNNER_TEMP/bridge"
+          test -f build/lib/worker_bridge/stale_build_probe.py
+          python -c "import pathlib, sys; assert not list(pathlib.Path(sys.argv[1]).rglob('stale_build_probe.py'))" "$RUNNER_TEMP/bridge/versions"
           python "$RUNNER_TEMP/bridge/launch.py" doctor
           python -m tests.portable_install "$RUNNER_TEMP/bridge"
           python "$RUNNER_TEMP/bridge/launch.py" smoke
