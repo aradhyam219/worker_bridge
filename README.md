@@ -81,7 +81,7 @@ The investigation and test design can run together. Once the expected behavior i
 | Isolated execution | Opt into Linux Docker workers with independent clones, no host mounts, restricted networking and configurable resources. |
 | Efficient supervision | Compact group updates, review windows and lifecycle timestamps help Codex manage workers with fewer interruptions. |
 
-> **[1.2.6](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.6)** flags changes to tests and runner configuration before review. See the [changelog](CHANGELOG.md#126).
+> **[1.2.7](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.7)** flags changes to tests across more languages, including snapshots and JavaScript runner configuration. See the [changelog](CHANGELOG.md#127).
 
 ### Models and providers
 
@@ -111,7 +111,7 @@ Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. Use a dedic
 
 ### 1. Install the plugin on Windows
 
-Run these commands in PowerShell from the root of a trusted checkout of the release tag (`v1.2.6`). Keep that checkout available for future sessions.
+Run these commands in PowerShell from the root of a trusted checkout of the release tag (`v1.2.7`). Keep that checkout available for future sessions.
 
 ```powershell
 codex plugin marketplace add (Get-Location).Path

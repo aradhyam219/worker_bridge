@@ -117,6 +117,40 @@ class RealGitCandidateTests(GitRepoCase, unittest.TestCase):
         self.assertTrue(bounded['truncated'])
         self.assertLessEqual(len(bounded['warning']), 400)
 
+    def test_non_python_test_paths_flagged(self):
+        groups = [
+            {'src/__tests__/app.js', 'src/__TESTS__/helper.ts',
+             'src/components/__snapshots__/app.snap', 'spec/models/user.rb',
+             'Specs/helper.rb', 'handlers/foo_test.go', 'handlers/Foo_TEST.GO',
+             'dashboard/user_spec.rb', 'pkg/package.json', 'web/jest.config.ts',
+             'web/Vitest.Config.mts', 'web/vitest.workspace.json',
+             'web/vite.config.mjs'},
+            {'src/main/java/com/example/FooTest.java',
+             'src/main/java/com/example/FooTests.java',
+             'src/main/kotlin/com/example/FooTest.kt',
+             'src/main/kotlin/com/example/FooTests.kt',
+             'src/FooTests.cs', 'src/FooTest.cs', 'app/FooTest.php',
+             'app/FooTests.php', 'src/FooTests.CS',
+             'deep/nested/FooTest.JAVA'},
+        ]
+        for expected in groups:
+            with self.subTest(expected=sorted(expected)):
+                flagged = git_project.test_change_advisory(sorted(expected))
+                self.assertEqual(flagged['paths'], sorted(expected))
+                self.assertEqual(flagged['total'], len(expected))
+                self.assertFalse(flagged['truncated'])
+
+    def test_similar_non_test_paths_not_flagged(self):
+        self.assertIsNone(git_project.test_change_advisory([
+            'src/Contest.java', 'src/Latest.cs', 'src/contest.kt',
+            'src/latest.php', 'src/Protest.java', 'src/Attest.cs',
+            'src/latest_test.java', 'src/FooTest.cs.bak',
+            'src/foo_test.go.bak', 'src/user_spec.rb.bak',
+            'src/package.json.bak', 'src/myjest.config.js', 'src/jest.config',
+            'src/vitest.workspace', 'src/vite.configs.js',
+            'src/special/helper.py', 'src/__tests_/helper.js',
+            'src/testing/helper.py']))
+
 
 class WorkerResultAdvisoryTests(GitRepoCase, unittest.IsolatedAsyncioTestCase):
     def make_run(self, execution, name):

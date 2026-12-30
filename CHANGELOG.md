@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.7
+
+- Flag more test paths in project worker results, including JavaScript and TypeScript configuration and snapshots, Go and Ruby tests, and Java, Kotlin, C# and PHP test classes. See [how the advisory works](docs/SETUP.md#checking-the-original-tests).
+- Run both Docker command construction unit tests without a local Docker installation. They still check the generated arguments. Docker integration tests continue to require a real engine.
+
 ## 1.2.6
 
 - Flag changes to common test and configuration paths in project worker results. Reviewers can inspect the warning before verification and [check the original tests](docs/SETUP.md#checking-the-original-tests).

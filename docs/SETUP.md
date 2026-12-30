@@ -87,6 +87,17 @@ python_import_roots = ["src"]
 
 Keep acceptance tests outside the edit scope where possible. Freezing the command still lets a worker change what it runs. Use this supervisor procedure whenever the diff affects the tests, fixtures, helpers or how tests are collected.
 
+The `test_changes` advisory uses filenames and directories. In v1.2.7 it also recognizes these examples.
+
+| What changed | Examples |
+| --- | --- |
+| Test directories and snapshots | `__tests__/`, `__snapshots__/`, `spec/`, `specs/` |
+| JavaScript and TypeScript configuration | `package.json`, `jest.config.*`, `vitest.config.*`, `vitest.workspace.*`, `vite.config.*` |
+| Go and Ruby tests | `handler_test.go`, `user_spec.rb` |
+| Java, Kotlin, C# and PHP test classes | `UserTest.java`, `UserTests.kt`, `OrderTests.cs`, `OrderTest.php` |
+
+The class filename suffixes `Test` and `Tests` are case-sensitive to avoid matching names like `Contest.java`. A dependency-only edit to `package.json` may trigger a warning. Tests embedded in ordinary source files, such as Rust unit tests, can go unnoticed. These paths guide review and do not change which commands run.
+
 1. Inspect `worker_result(verify_candidate=False)` before executing the patch. Record the worker's base commit and candidate digest. Starting with v1.2.6, the optional `test_changes` warning lists up to 20 common test and configuration paths, including deletions, with a total count. Review the full patch for moves, new skips and custom test locations even without a warning.
 2. In a fresh disposable checkout of that exact base, run the original suite. Then apply only the reviewed product changes from the candidate patch, including product deletions. Keep all original tests, helpers and discovery settings intact. Exclude candidate-only tests. Check the resulting diff against the intended product changes. Leave the worker checkout untouched.
 3. Run the same commands with the same dependencies and isolation. Confirm imports come from the disposable checkout and compare passes, failures and skips. For isolated work, use the same pinned image in a fresh isolated environment. If that is unavailable, stop. Never switch to native to finish the comparison.

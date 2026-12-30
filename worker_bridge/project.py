@@ -309,25 +309,38 @@ def cleanup_generated_artifacts(cwd, records=None):
 
 TEST_CHANGE_LIMIT = 20
 TEST_RUNNER_CONFIGS = frozenset((
-    '.coveragerc', '.pytest.ini', 'noxfile.py', 'pyproject.toml', 'pytest.ini',
-    'setup.cfg', 'tox.ini'))
-TEST_DIRECTORY_NAMES = frozenset(('test', 'tests'))
+    '.coveragerc', '.pytest.ini', 'noxfile.py', 'package.json', 'pyproject.toml',
+    'pytest.ini', 'setup.cfg', 'tox.ini'))
+TEST_RUNNER_CONFIG_PREFIXES = (
+    'jest.config.', 'vite.config.', 'vitest.config.', 'vitest.workspace.')
+TEST_DIRECTORY_NAMES = frozenset((
+    '__snapshots__', '__tests__', 'spec', 'specs', 'test', 'tests'))
+# The stem suffix is case-sensitive (FooTest, not Contest or Latest);
+# only the extension is matched case-insensitively.
+CAMEL_TEST_EXTENSIONS = frozenset(('cs', 'java', 'kt', 'php'))
 
 
 def _is_test_change(path):
     if not isinstance(path, str) or not path:
         return False
-    parts = tuple(part.casefold() for part in PurePosixPath(path).parts)
+    raw_parts = PurePosixPath(path).parts
+    parts = tuple(part.casefold() for part in raw_parts)
     if not parts:
         return False
     name, directories = parts[-1], parts[:-1]
+    stem, _, extension = raw_parts[-1].rpartition('.')
+    camel_test = (extension.casefold() in CAMEL_TEST_EXTENSIONS
+                  and stem.endswith(('Test', 'Tests')))
     return (name == 'conftest.py' or name in TEST_RUNNER_CONFIGS
+            or any(name.startswith(prefix) and len(name) > len(prefix)
+                   for prefix in TEST_RUNNER_CONFIG_PREFIXES)
             or '.test.' in name or '.spec.' in name
+            or name.endswith(('_spec.rb', '_test.go', '_test.py'))
             or any(part in TEST_DIRECTORY_NAMES or part.startswith('test_')
                    for part in directories)
             or name.startswith('test_')
             or (name.startswith('test') and name.endswith('.py'))
-            or name.endswith('_test.py'))
+            or camel_test)
 
 
 def test_change_advisory(changed):
