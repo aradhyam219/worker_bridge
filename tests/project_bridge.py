@@ -20,6 +20,20 @@ from worker_bridge.provider import ScriptedProvider
 from worker_bridge.register import NAME, register
 
 
+def reject_fixture_backgrounds(gateway):
+    """Fixture child only: reject tool-less requests for the abort model before admission."""
+    original = gateway.validate_chat_payload
+
+    def gated(body):
+        original(body)
+        if body.get('model') == 'example/other-worker' and not body.get('tools'):
+            raise gateway.PayloadRejected(
+                'tools', 'fixture_task_only',
+                'Fixture abort scenario accepts only the tool-carrying task request')
+
+    gateway.validate_chat_payload = gated
+
+
 async def main():
     source = RUNTIME / 'project-tests' / ('example-' + uuid.uuid4().hex[:8])
     source.mkdir(parents=True)
@@ -60,6 +74,7 @@ async def main():
     billing_lookup = Event()
     release_billing = Event()
     late_id = 'gen-interrupted-worker'
+    task_posts = []
     initial_skill_marker = 'Use the fixture-specific guard: inspect VALUE before writing.'
     updated_skill_marker = 'Use the refreshed guard: report the committed VALUE verbatim.'
 
@@ -109,6 +124,8 @@ async def main():
                     return
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 request = json.loads(body)
+                if request.get('tools'):
+                    task_posts.append(request.get('model'))
                 if request.get('tools') and not interrupted_stream.is_set():
                     assert request['model'] == 'example/other-worker' and request['provider']['only'] == ['other/us']
                     self.send_response(200)
@@ -131,7 +148,11 @@ async def main():
 
         fake.server.RequestHandlerClass = Handler
         # Swap only the credential reader and upstream of the child process for the fixture.
+        # After a snapshot, OpenCode may send a late tool-less title request during
+        # cancellation, legitimately adding an unpriced request, so reject tool-less
+        # abort-model requests before admission, in this fixture child only.
         bootstrap = ('import runpy, sys; import worker_bridge.live_gateway as gateway; '
+                     'import tests.project_bridge as probe; probe.reject_fixture_backgrounds(gateway); '
                      f'gateway.ORIGIN = {fake.url.removesuffix("/v1")!r}; '
                      'gateway.pilot_key = lambda: "fixture-key"; '
                      'sys.argv = ["worker_bridge.server", *sys.argv[1:]]; '
@@ -309,8 +330,11 @@ async def main():
                 before = time.monotonic()
                 pending = await invoke('worker_costs', worker_ids=[aborted])
                 assert time.monotonic() - before < 3
+                assert pending['total']['requests'] == 1, pending
+                assert pending['total']['requests_without_generation_id'] == 0, pending
                 assert pending['total']['unresolved_charges'] == 1, pending
                 assert pending['total']['reported_cost_usd'] == baseline, pending
+                assert baseline == 0, cancelled
                 assert await asyncio.to_thread(billing_lookup.wait, 5)
                 release_billing.set()
                 async with asyncio.timeout(5):
@@ -319,7 +343,10 @@ async def main():
                         if not settled['total']['unresolved_charges']:
                             break
                         await asyncio.sleep(0.1)
+                assert settled['total']['requests'] == 1 and settled['total']['missing_cost'] == 0, settled
+                assert settled['total']['requests_without_generation_id'] == 0, settled
                 assert settled['total']['reported_cost_usd'] == baseline + 2.75 and len(settled['workers']) == 1, settled
+                assert len(task_posts) == 1, task_posts
             finally:
                 release_billing.set()
     promotion = [sys.executable, '-m', 'worker_bridge.integration', str(source),
