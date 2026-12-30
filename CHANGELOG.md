@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.2.6
 
 - Flag changes to common test and configuration paths in project worker results. Reviewers can inspect the warning before verification and [check the original tests](docs/SETUP.md#checking-the-original-tests).
 - Explain native Linux credential exposure, the limits of in-process test evidence and when to use isolated verification.
+- Stabilize the cancellation test by separating the interrupted task from background traffic. Check the exact request count, generation ID and settled charge.
 
 ## 1.2.5
 

@@ -2,7 +2,7 @@
 
 [Worker Bridge](../README.md) · [How it was built](HOW_IT_WAS_BUILT.md) · [Changelog](../CHANGELOG.md)
 
-Worker Bridge [1.2.5](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.5) is available for Windows and Linux x64. The next question is when delegation earns back the time, money and supervision it takes.
+Worker Bridge [1.2.6](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.6) is available for Windows and Linux x64. The next question is when delegation earns back the time, money and supervision it takes.
 
 ## 1 · Maintain the released version
 

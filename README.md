@@ -81,7 +81,7 @@ The investigation and test design can run together. Once the expected behavior i
 | Isolated execution | Opt into Linux Docker workers with independent clones, no host mounts, restricted networking and configurable resources. |
 | Efficient supervision | Compact group updates, review windows and lifecycle timestamps help Codex manage workers with fewer interruptions. |
 
-> **[1.2.5](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.5)** adds Linux x64 support, interrupted-request recovery, tracked-secret preflight and per-model blocking. See the [changelog](CHANGELOG.md#125).
+> **[1.2.6](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.6)** flags changes to tests and runner configuration before review. See the [changelog](CHANGELOG.md#126).
 
 ### Models and providers
 
@@ -111,7 +111,7 @@ Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. Use a dedic
 
 ### 1. Install the plugin on Windows
 
-Run these commands in PowerShell from the root of a trusted checkout of the release tag (`v1.2.5`). Keep that checkout available for future sessions.
+Run these commands in PowerShell from the root of a trusted checkout of the release tag (`v1.2.6`). Keep that checkout available for future sessions.
 
 ```powershell
 codex plugin marketplace add (Get-Location).Path
@@ -192,12 +192,12 @@ The supervisor reruns checks against the exact candidate. A passing run tells yo
 
 ## Tested through real delegation
 
-The [1.2.5 release run](https://github.com/aradhyam219/worker_bridge/actions/runs/52651428025) tested the same [revision](https://github.com/aradhyam219/worker_bridge/commit/f92e0a55d661f13e6d3a36e19d93cbd0f820b82f) on both platforms. Each job also checked installation, project registration and recovery after an interrupted request.
+The [verification update run](https://github.com/aradhyam219/worker_bridge/actions/runs/52662674709) tested the same [revision](https://github.com/aradhyam219/worker_bridge/commit/3774eee7df265947a65d816e98fad6d628e14575) on both platforms. Each job also checked installation, project registration and recovery after an interrupted request.
 
 | CI platform | Unit tests passed | Platform skips | Privacy and skill checks |
 | --- | ---: | ---: | ---: |
-| Windows | 598 | 7 | 7 / 7 |
-| Ubuntu | 593 | 12 | 7 / 7 |
+| Windows | 607 | 7 | 7 / 7 |
+| Ubuntu | 602 | 12 | 7 / 7 |
 
 Ubuntu also exercised isolated workers, offline dependency installation and Docker daemon restart recovery. The [workflow](.github/workflows/bridge.yml) uses scripted providers for repeatable checks.
 
