@@ -99,7 +99,8 @@ class ResourceTests(unittest.TestCase):
 class DockerCommandTests(unittest.IsolatedAsyncioTestCase):
     async def capture(self, workspace):
         proc = SimpleNamespace()
-        with mock.patch.object(iso.asyncio, 'create_subprocess_exec', new=mock.AsyncMock(return_value=proc)) as create:
+        with mock.patch.object(iso, 'docker_executable', return_value='docker'), \
+             mock.patch.object(iso.asyncio, 'create_subprocess_exec', new=mock.AsyncMock(return_value=proc)) as create:
             result = await workspace.command('name', workspace.volume, 'agent', profile=True)
         self.assertIs(result, proc)
         return list(create.await_args.args)
