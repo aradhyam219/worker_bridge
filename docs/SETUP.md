@@ -1,6 +1,6 @@
 # Worker Bridge setup and maintenance manual
 
-This guide is for a person or a Codex instance starting with no previous Worker Bridge experience. Follow it from the exact release you intend to install. Worker Bridge lets Codex supervise external coding workers through OpenCode and OpenRouter. Workers run locally in isolated Git worktrees. Codex assigns, reviews, verifies, integrates and reports their work. The [operating protocol](../worker_bridge/protocol.md) governs that workflow.
+This guide is for a person or a Codex instance starting with no previous Worker Bridge experience. Follow it from the exact release you intend to install. Worker Bridge lets Codex supervise external coding workers through OpenCode and OpenRouter. Workers run locally in Git worktrees or in isolated Docker environments. Codex assigns, reviews, verifies, integrates and reports their work. The [operating protocol](../worker_bridge/protocol.md) governs that workflow.
 
 ## Linux x64
 
@@ -34,7 +34,11 @@ To connect a separate trusted Git repository, run `python3.11 "$bridge_home/laun
 
 For OpenRouter use, configure `OPENROUTER_API_KEY` through your secret manager for the process launching the supervisor. In Codex Cloud, use a personal network secret with HTTPS destination `openrouter.ai`. Registration writes only the variable name. Never paste a key into chat, project config or shell arguments. Run `python3.11 "$bridge_home/launch.py" credentials check` to request key metadata without generating completions. The doctor checks local presence only. Manage rotation and removal outside the bridge, after settling outstanding charges. Restart the supervisor after changes. A proxy placeholder cannot establish a stable key fingerprint for strict ZDR.
 
-Native mode is trusted execution with the host user's privileges. The bridge filters the key from worker and verifier environments. Same-user processes can still access host resources. A separate Linux guard monitors the supervisor pipe and reaps descendants on exit, cancellation or loss of the supervisor. Worktrees live under the bridge data directory in `worktrees/`.
+**Use a dedicated low-limit key.** Native workers and verifiers run as your user. Worker Bridge filters the key from their environments, but on Linux the supervisor or its parent may still carry it in its [initial environment](https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html). If the host permits access through `/proc`, even non-root code running as the same user can read it. A worker can introduce that code through an imported module or a test. Rotate the key if exposure is suspected.
+
+For untrusted changes, select isolated mode before dispatch and use the pinned Docker environment for verification too. Keep the key on the host. Never rerun that code directly on the host for convenience. If isolation cannot support the project, stop or use a separate disposable host without credentials. Isolation still requires a trusted host, Docker daemon and image.
+
+A separate Linux guard monitors the supervisor pipe and reaps descendants on exit, cancellation or loss of the supervisor. Worktrees live under the bridge data directory in `worktrees/`.
 
 For isolation, run `python3.11 "$bridge_home/launch.py" build-isolation` and explicitly select isolated mode via `worker_execution`. Behind a TLS proxy, set `SSL_CERT_FILE` to the trusted CA bundle for the build. BuildKit mounts it only for the download step. The runner rejects remote Docker endpoints and explicit `DOCKER_HOST` or `DOCKER_CONTEXT` overrides.
 
@@ -64,7 +68,7 @@ The runner loads the test framework before candidate import roots enter `sys.pat
 
 Evidence records runner version and execution mode and image and Python major.minor version and command kinds and interpreter names and import roots. Changing any recorded value changes the verifier digest and candidate fingerprint. Integration commit requires the current verifier configuration.
 
-Candidate code runs inside the runner process for recognised checks. Defective or malicious test code can interfere with its own process. Printed summaries carry no pass value for recognised checks.
+Independent verification means the supervisor reruns the checks on the exact candidate. Printed summaries cannot establish a pass. The nonce binds evidence to a run, but test code in that process can access the nonce and interfere with the result. Isolation limits access to the host. It cannot establish that the assertions are sufficient or that the runner was uncompromised.
 
 Explicit import roots take priority in this order.
 
@@ -78,6 +82,17 @@ Declared roots must be existing directories inside the candidate. Empty root set
 [tool.worker_bridge]
 python_import_roots = ["src"]
 ```
+
+#### Checking the original tests
+
+Keep acceptance tests outside the edit scope where possible. Freezing the command still lets a worker change what it runs. Use this supervisor procedure whenever the diff affects the tests, fixtures, helpers or how tests are collected.
+
+1. Inspect `worker_result(verify_candidate=False)` before executing the patch. Record the worker's base commit and candidate digest. On builds after v1.2.5, the optional `test_changes` warning lists up to 20 common test and configuration paths, including deletions, with a total count. Review the full patch for moves, new skips and custom test locations even without a warning.
+2. In a fresh disposable checkout of that exact base, run the original suite. Then apply only the reviewed product changes from the candidate patch, including product deletions. Keep all original tests, helpers and discovery settings intact. Exclude candidate-only tests. Check the resulting diff against the intended product changes. Leave the worker checkout untouched.
+3. Run the same commands with the same dependencies and isolation. Confirm imports come from the disposable checkout and compare passes, failures and skips. For isolated work, use the same pinned image in a fresh isolated environment. If that is unavailable, stop. Never switch to native to finish the comparison.
+4. Run normal verification on the full candidate too, including its new tests. Recheck the digest. Record both outcomes separately. Investigate failures, changed counts and legitimate contract changes before acceptance. A broken baseline, ambiguous split, empty suite or missing run is inconclusive. Repeat after relevant integration changes.
+
+This comparison is a supervisor responsibility. The bridge does not automatically execute a second suite or block acceptance on a path warning.
 
 #### Docker image refresh after upgrade
 
@@ -167,7 +182,7 @@ For Docker integration coverage, run `worker-bridge build-isolation`, then `pyth
 
 ## 1. Check the Windows computer and permissions
 
-This candidate supports Windows x64 with Python 3.11, Git, Node.js/npm and a local Codex desktop or CLI environment. Check these from a PowerShell terminal:
+Worker Bridge supports Windows x64 with Python 3.11, Git, Node.js/npm and a local Codex desktop or CLI environment. Check these from a PowerShell terminal:
 
 ```powershell
 python --version
@@ -181,7 +196,7 @@ If the Python launcher is installed, `py -3.11 --version` is also suitable. Inst
 
 ## 2. Install the plugin and engine
 
-For the 1.2.5 candidate, start PowerShell at the root of a trusted checkout pinned to the revision under review. Keep that directory available. For a published release, use a checkout of the corresponding tag.
+Start PowerShell at the root of a trusted checkout. Keep that directory available. For a published release, use a checkout of the corresponding tag.
 
 ```powershell
 codex plugin marketplace add (Get-Location).Path
@@ -247,7 +262,7 @@ Run `python $bridge smoke` to exercise the installed OpenCode runtime with a det
 
 1. Start the supervisor worktree and assign a bounded task with frozen verification commands and a narrow edit scope.
 2. Announce model, route, worker identity and effort. Wait for the handoff and track spend.
-3. Inspect the candidate and run independent verification. Send a targeted correction on the same saved worker if needed.
+3. Inspect the candidate, [check the original tests](#checking-the-original-tests) when the suite changes and run independent verification. Send a targeted correction on the same saved worker if needed.
 4. Verify the exact final candidate, accept it, integrate it and verify the combined worktree. Record a local supervisor commit.
 5. Confirm cancellation and process cleanup on a disposable task, and review cost records. Report the results, including any checks that remain unverified.
 
@@ -266,7 +281,7 @@ This reports local-log metadata only. Keep its counts separate from OpenRouter w
 
 ## 6. Update and roll back
 
-The GitHub release and its protocol are versioned together. Use the marketplace commands supported by your installed Codex, or download/check out the desired release and execute its `scripts/setup.py`. Choose a new release explicitly and finish or cancel active work before switching. Close old chats that have loaded the old MCP server. Setup holds an installation lock and checks for active project locks when selecting a version. It preserves the previous installed release and the persistent data directory. Run the doctor check again, refresh each affected project's registration with `--replace`, and open a new chat to load the new version. Verify `project_status`. The 1.2.5 candidate reads existing v1.1.0 privacy policies. Back up the installation configuration and data directory with all servers stopped before upgrading.
+The GitHub release and its protocol are versioned together. Use the marketplace commands supported by your installed Codex, or download/check out the desired release and execute its `scripts/setup.py`. Choose a new release explicitly and finish or cancel active work before switching. Close old chats that have loaded the old MCP server. Setup holds an installation lock and checks for active project locks when selecting a version. It preserves the previous installed release and the persistent data directory. Run the doctor check again, refresh each affected project's registration with `--replace`, and open a new chat to load the new version. Verify `project_status`. Version 1.2.5 reads existing v1.1.0 privacy policies. Back up the installation configuration and data directory with all servers stopped before upgrading.
 
 ### Rollback compatibility
 

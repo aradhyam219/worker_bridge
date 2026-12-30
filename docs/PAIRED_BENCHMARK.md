@@ -106,6 +106,8 @@ The evaluator gives each run a thirty second ceiling.
 
 ## Supervisor Codex telemetry
 
+Start measurement before setup in both arms. Include reading the protocol and skill, planning, dispatch, polling, review, corrections, independent checks and integration. Capture every turn through acceptance or failure. Record the protocol revision and byte size, then use actual cached and uncached token telemetry for the comparison. File size alone cannot establish token cost. Keep Codex usage separate from worker charges and report incomplete measurements.
+
 Capture the exact thread ID and pilot turn ID for each fresh session.
 After the arm ends run the existing launcher reader for that turn.
 Keep the full JSON output as raw pilot evidence.

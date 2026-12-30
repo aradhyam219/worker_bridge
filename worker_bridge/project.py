@@ -307,7 +307,43 @@ def cleanup_generated_artifacts(cwd, records=None):
     return remaining
 
 
-def candidate(cwd, base, paths, commands, index, verifier=None):
+TEST_CHANGE_LIMIT = 20
+TEST_RUNNER_CONFIGS = frozenset((
+    '.coveragerc', '.pytest.ini', 'noxfile.py', 'pyproject.toml', 'pytest.ini',
+    'setup.cfg', 'tox.ini'))
+TEST_DIRECTORY_NAMES = frozenset(('test', 'tests'))
+
+
+def _is_test_change(path):
+    if not isinstance(path, str) or not path:
+        return False
+    parts = tuple(part.casefold() for part in PurePosixPath(path).parts)
+    if not parts:
+        return False
+    name, directories = parts[-1], parts[:-1]
+    return (name == 'conftest.py' or name in TEST_RUNNER_CONFIGS
+            or '.test.' in name or '.spec.' in name
+            or any(part in TEST_DIRECTORY_NAMES or part.startswith('test_')
+                   for part in directories)
+            or name.startswith('test_')
+            or (name.startswith('test') and name.endswith('.py'))
+            or name.endswith('_test.py'))
+
+
+def test_change_advisory(changed):
+    """Bounded advisory for test/config paths in a candidate snapshot, or None."""
+    paths = sorted({path for path in changed or () if _is_test_change(path)})
+    if not paths:
+        return None
+    shown = paths[:TEST_CHANGE_LIMIT]
+    total = len(paths)
+    warning = ('Review changes to assertions and test discovery. Run the original '
+               'suite against the product changes before acceptance.')
+    return {'paths': shown, 'total': total, 'truncated': total > len(shown),
+            'warning': warning}
+
+
+def candidate(cwd, base, paths, commands, index, verifier=None, changed_out=None):
     if git(cwd, 'rev-parse', 'HEAD') != base:
         raise ValueError('Worker base revision changed')
     status = cleanup_generated_artifacts(cwd)
@@ -346,4 +382,6 @@ def candidate(cwd, base, paths, commands, index, verifier=None):
         from worker_bridge.python_checks import verifier_config
         verifier = verifier_config(cwd, commands)
     digest = hashlib.sha256(repr((base, patch, commands, contents.hexdigest(), verifier)).encode()).hexdigest()
+    if changed_out is not None:
+        changed_out.extend(changed)
     return patch, digest

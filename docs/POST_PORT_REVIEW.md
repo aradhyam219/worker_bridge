@@ -6,7 +6,7 @@
 
 Phases 1 to 3 are implemented for Linux in follow-up work separate from the port. Linux coverage includes trusted Python test evidence with import origin checks and runner counts and verifier binding. Linux coverage also includes atomic privacy patches with monotonic MCP rules and local policy commands and optional Ed25519 pinning and signed approvals and the open-session isolation floor. Linux coverage also includes locked recovery status and journaled owner transfer and archive-restart for head drift and damaged-state reporting.
 
-The original port deferred Windows runtime checks. The 1.2.5 candidate includes trusted Windows executable resolution and registration refresh checks. See the [Windows and Ubuntu workflow](../.github/workflows/bridge.yml).
+The original port deferred Windows runtime checks. Version 1.2.5 includes trusted Windows executable resolution and registration refresh checks. See the [Windows and Ubuntu workflow](../.github/workflows/bridge.yml).
 
 The table below preserves the reproduced observations at the port revision.
 

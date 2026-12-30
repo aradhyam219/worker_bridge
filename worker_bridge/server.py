@@ -195,10 +195,11 @@ def _run_snapshot(run):
     return snapshot
 
 
-async def _candidate_async(run):
+async def _candidate_async(run, changed_out=None):
     """Compute a candidate fingerprint in a thread under the dispatch gate."""
     async with dispatch_gate:
         snapshot = _run_snapshot(run)
+        snapshot._review_paths = changed_out
         return await drain_to_thread(snapshot.candidate)
 
 
@@ -911,7 +912,8 @@ class Run:
                                        image=self.state.get('image') if self.isolated else None)
             return git_project.candidate(self.cwd, base, self.state['edit_paths'],
                                          self.state['checks'], self.directory / 'candidate.index',
-                                         verifier=verifier)
+                                         verifier=verifier,
+                                         changed_out=getattr(self, '_review_paths', None))
         if git(self.cwd, 'rev-parse', 'HEAD') != base:
             raise ValueError('Worker base revision changed')
         status = git(self.cwd, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored')
@@ -2079,7 +2081,8 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
             raise ValueError('Wait for the worker or its verification to finish')
         if run.isolated and run.state.get('export_pending'):
             await run.export_isolated()
-        patch, digest = await _candidate_async(run)
+        changed = []
+        patch, digest = await _candidate_async(run, changed)
         if run.state['verification'] and run.state['verification']['sha256'] != digest:
             run.state['verification'] = None
             if run.state['status'] == 'accepted':
@@ -2110,11 +2113,15 @@ async def worker_result(worker_id: str, ctx: Context, verify_candidate: bool = F
         if run.project_run:
             patch_path = run.directory / f'{digest}.patch'
             patch_path.write_bytes(patch)
-            return {**public(run), 'patch_trust': 'untrusted_worker_output',
-                    'patch': patch.decode('utf-8', errors='replace') if len(patch) <= 18000 else None,
-                    'patch_path': str(patch_path), 'sha256': digest,
-                    'verification_logs': [row['log'] for row in (run.state['verification'] or {}).get('checks', [])
-                                          if 'log' in row]}
+            result = {**public(run), 'patch_trust': 'untrusted_worker_output',
+                      'patch': patch.decode('utf-8', errors='replace') if len(patch) <= 18000 else None,
+                      'patch_path': str(patch_path), 'sha256': digest,
+                      'verification_logs': [row['log'] for row in (run.state['verification'] or {}).get('checks', [])
+                                            if 'log' in row]}
+            advisory = git_project.test_change_advisory(changed)
+            if advisory is not None:
+                result['test_changes'] = advisory
+            return result
         return {**public(run), 'patch': patch, 'sha256': digest, 'checkout': str(run.cwd)}
 
 

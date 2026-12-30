@@ -2,15 +2,13 @@
 
 [Worker Bridge](../README.md) · [How it was built](HOW_IT_WAS_BUILT.md) · [Changelog](../CHANGELOG.md)
 
-The immediate goal is a dependable release for Windows and Linux x64. The next question is when delegation earns back the time, money and supervision it takes. The stages below describe proposed priorities and decision criteria. Only the candidate has implementation evidence.
+Worker Bridge [1.2.5](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.5) is available for Windows and Linux x64. The next question is when delegation earns back the time, money and supervision it takes.
 
-## 1 · Validate and release the 1.2.5 candidate
+## 1 · Maintain the released version
 
-**Status · Candidate tested, release pending**
+The [release CI run](https://github.com/aradhyam219/worker_bridge/actions/runs/52651428025) covers installation, registration, verification and interrupted requests on Windows and Ubuntu. Ubuntu also exercises isolated execution and Docker daemon restart recovery. See the [upgrade and rollback guidance](SETUP.md#rollback-compatibility).
 
-The [candidate CI run](https://github.com/aradhyam219/worker_bridge/actions/runs/52584508194) covers installation, registration, independent verification and interrupted requests on Windows and Ubuntu. Ubuntu also exercises isolated execution and Docker daemon restart recovery.
-
-Before release, review the final diff and [upgrade and rollback guidance](SETUP.md#rollback-compatibility), confirm the intended revision has passing checks, and obtain explicit approval to merge and publish. If the candidate changes, revalidate the revision intended for release.
+Keep changes to the MCP server incremental. Start with model catalog filtering and response formatting, which can be tested with recorded inputs. Keep tool schemas, route eligibility and error behavior stable. Separate lifecycle code only after cancellation and recovery tests cover the boundary.
 
 One platform distinction remains important. Windows Docker Desktop lifecycle checks and an Ubuntu daemon restart exercise different failure modes. Reproduce a daemon restart during verification on a disposable Windows host before claiming equivalent coverage. Check that the candidate survives, abandoned resources are reclaimed and unrelated resources remain intact.
 
@@ -18,7 +16,7 @@ One platform distinction remains important. Windows Docker Desktop lifecycle che
 
 **Status · Proposed evaluation**
 
-Start with the [paired pilot](PAIRED_BENCHMARK.md). Give Codex alone and Codex with workers the same starting revision, task and independent acceptance test. Use fresh sessions. Keep failed attempts and corrections in the results.
+Before committing to a 2.0 architecture, measure the cost and quality of the current workflow on representative tasks. The two small paid smoke tests show that delegation completed. They cannot establish savings. Start with the [paired pilot](PAIRED_BENCHMARK.md). Give Codex alone and Codex with workers the same starting revision, task and independent acceptance test. Use fresh sessions. Keep failed attempts and corrections in the results.
 
 | Question | Evidence to collect |
 | --- | --- |

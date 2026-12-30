@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.2.5 (unreleased)
+## Unreleased
+
+- Flag changes to common test and configuration paths in project worker results. Reviewers can inspect the warning before verification and [check the original tests](docs/SETUP.md#checking-the-original-tests).
+- Explain native Linux credential exposure, the limits of in-process test evidence and when to use isolated verification.
+
+## 1.2.5
 
 ### Platform and upgrade support
 

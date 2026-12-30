@@ -81,7 +81,7 @@ The investigation and test design can run together. Once the expected behavior i
 | Isolated execution | Opt into Linux Docker workers with independent clones, no host mounts, restricted networking and configurable resources. |
 | Efficient supervision | Compact group updates, review windows and lifecycle timestamps help Codex manage workers with fewer interruptions. |
 
-> **1.2.5 release candidate** adds Linux x64 support, interrupted-request recovery, tracked-secret preflight and per-model blocking. See the [changelog](CHANGELOG.md#125-unreleased).
+> **[1.2.5](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.5)** adds Linux x64 support, interrupted-request recovery, tracked-secret preflight and per-model blocking. See the [changelog](CHANGELOG.md#125).
 
 ### Models and providers
 
@@ -103,13 +103,15 @@ Set privacy with `worker_privacy(policy)` before paid work.
 
 ## Getting started
 
-Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. OpenRouter workers need an API key.
+Use Python 3.11, Git, Node.js/npm and Codex on Windows or Linux x64. Use a dedicated OpenRouter key with a low spending limit.
+
+> **Before you run code** Native workers and checks run with your account's access. On Linux, even a test can read a parent process's key through `/proc` when host permissions allow it. Filtering the child environment cannot prevent that. Use [isolated execution](docs/SETUP.md#credentials-and-execution) for both work and verification if you don't trust the code.
 
 **Linux x64** — Follow the [Linux setup guide](docs/SETUP.md#linux-x64) from this checkout.
 
 ### 1. Install the plugin on Windows
 
-For this candidate, run these commands in PowerShell from the root of a trusted checkout of the exact revision you want to test. Keep that checkout available. The published v1.1.0 plugin predates these features.
+Run these commands in PowerShell from the root of a trusted checkout of the release tag (`v1.2.5`). Keep that checkout available for future sessions.
 
 ```powershell
 codex plugin marketplace add (Get-Location).Path
@@ -184,14 +186,18 @@ Native mode is trusted execution. Use trusted repositories, commands and provide
 
 For OpenRouter, the supervisor reads its credential from Windows Credential Manager or from the Linux environment. The local broker makes authenticated requests to OpenRouter. Upstream cancellation and billing depend on the provider route.
 
+### What independent verification means
+
+The supervisor reruns checks against the exact candidate. A passing run tells you what those checks observed. A worker can also change the assertions, fixtures or test discovery rules. Review the diff and [rerun the original tests](docs/SETUP.md#checking-the-original-tests) before accepting changes to the suite.
+
 ## Tested through real delegation
 
-The [1.2.5 candidate run](https://github.com/aradhyam219/worker_bridge/actions/runs/52584508194) tested the same [revision](https://github.com/aradhyam219/worker_bridge/commit/fc28b3dd08e8290ace8585ac5e407b59950f36af) on both platforms. Each job also checked installation, project registration and recovery after an interrupted request.
+The [1.2.5 release run](https://github.com/aradhyam219/worker_bridge/actions/runs/52651428025) tested the same [revision](https://github.com/aradhyam219/worker_bridge/commit/f92e0a55d661f13e6d3a36e19d93cbd0f820b82f) on both platforms. Each job also checked installation, project registration and recovery after an interrupted request.
 
 | CI platform | Unit tests passed | Platform skips | Privacy and skill checks |
 | --- | ---: | ---: | ---: |
-| Windows | 595 | 7 | 7 / 7 |
-| Ubuntu | 590 | 12 | 7 / 7 |
+| Windows | 598 | 7 | 7 / 7 |
+| Ubuntu | 593 | 12 | 7 / 7 |
 
 Ubuntu also exercised isolated workers, offline dependency installation and Docker daemon restart recovery. The [workflow](.github/workflows/bridge.yml) uses scripted providers for repeatable checks.
 
