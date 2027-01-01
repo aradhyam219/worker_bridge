@@ -11,8 +11,8 @@ import tomllib
 import unittest
 from unittest import mock
 
-from worker_bridge import host_tools, register as register_module
-from worker_bridge.host_tools import docker_executable, find_trusted_executable, git_executable
+from ordo_mentium import host_tools, register as register_module
+from ordo_mentium.host_tools import docker_executable, find_trusted_executable, git_executable
 
 
 def _executable(path):
@@ -158,7 +158,7 @@ class TrustedExecutableTests(unittest.TestCase):
     def test_docker_helper_uses_trusted_absolute_path(self):
         # The sync helper has no project argument; the project is the
         # current directory, which host_tools always excludes.
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         previous = Path.cwd()
         self.addCleanup(os.chdir, previous)
         os.chdir(self.project)
@@ -172,7 +172,7 @@ class TrustedExecutableTests(unittest.TestCase):
 
     def test_isolated_workspace_command_uses_trusted_absolute_path(self):
         import asyncio
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         workspace = isolation.IsolatedWorkspace(self.root / 'workspace', resources=None)
         # A fake shipped inside the workspace tree must be excluded too.
         _executable(_tool(self.root / 'workspace' / 'project', 'docker'))
@@ -202,7 +202,7 @@ class TrustedExecutableTests(unittest.TestCase):
     def test_registered_project_excluded_from_trusted_cwd(self):
         # Installed cwd is trusted (not the project), so cwd exclusion
         # alone no longer protects docker/git lookups in this process.
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         self._trusted_cwd()
         host_tools.register_project_root(self.project)
         path = os.pathsep.join([str(self.project), str(self.good)])
@@ -220,7 +220,7 @@ class TrustedExecutableTests(unittest.TestCase):
         # lives outside the registered project, which must still be skipped.
         self._trusted_cwd()
         host_tools.register_project_root(self.project)
-        worktree = self.root / 'worktrees' / 'worker-1' / 'project'
+        worktree = self.root / 'worktrees' / 'subagent-1' / 'project'
         worktree.mkdir(parents=True)
         path = os.pathsep.join([str(self.project), str(self.good)])
         self.assertEqual(git_executable(environ={'PATH': path}, excluded=(worktree,)),
@@ -247,7 +247,7 @@ class TrustedExecutableTests(unittest.TestCase):
         self.assertEqual(git_executable(environ={'PATH': path}), str(_tool(self.project, 'git')))
 
     def test_identify_registers_project(self):
-        from worker_bridge import project as project_module
+        from ordo_mentium import project as project_module
         self._trusted_cwd()
         (self.project / '.git').mkdir()
         path = os.pathsep.join([str(self.project), str(self.good)])
@@ -260,7 +260,7 @@ class TrustedExecutableTests(unittest.TestCase):
         import io
         import json
         from contextlib import redirect_stdout
-        from worker_bridge import cli, host as host_module, server
+        from ordo_mentium import cli, host as host_module, server
         self._trusted_cwd()
         path = os.pathsep.join([str(self.project), str(self.good)])
         host_tools.register_project_root(self.project)
@@ -452,13 +452,13 @@ class RegistrationCwdTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         destination = register_module.register(self.project)
-        return tomllib.loads(destination.read_text(encoding='utf-8'))['mcp_servers']['openrouter_workers'], source_root
+        return tomllib.loads(destination.read_text(encoding='utf-8'))['mcp_servers']['ordo_mentium'], source_root
 
     def test_installed_registration_starts_at_installation_home(self):
         entry, _ = self._register(source=False)
         self.assertEqual(entry['cwd'], self.home.as_posix())
         self.assertNotEqual(entry['cwd'], self.project.as_posix())
-        self.assertEqual(entry['env']['WORKER_BRIDGE_HOME'], self.home.as_posix())
+        self.assertEqual(entry['env']['ORDO_MENTIUM_HOME'], self.home.as_posix())
 
     def test_source_registration_still_starts_at_source_root(self):
         entry, source_root = self._register(source=True)

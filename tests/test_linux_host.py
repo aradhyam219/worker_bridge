@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import host, project
-from worker_bridge.acp import child_env
-from worker_bridge.fixture import verify_command
-from worker_bridge.server import lock_file
+from ordo_mentium import host, project
+from ordo_mentium.acp import child_env
+from ordo_mentium.fixture import verify_command
+from ordo_mentium.server import lock_file
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux host')
@@ -24,7 +24,7 @@ class LinuxHostTests(unittest.IsolatedAsyncioTestCase):
     def test_lock_released_on_close(self):
         path = self.root / 'active.lock'
         with lock_file(path):
-            with self.assertRaisesRegex(ValueError, 'Another bridge process'):
+            with self.assertRaisesRegex(ValueError, 'Another Ordo Mentium process'):
                 lock_file(path)
         with lock_file(path):
             pass
@@ -33,7 +33,7 @@ class LinuxHostTests(unittest.IsolatedAsyncioTestCase):
         argv = ['python', 'file with spaces.py', "don't", '']
         self.assertEqual(shlex.split(project.command_text(argv)), argv)
 
-    async def test_key_stays_out_of_worker_environment(self):
+    async def test_key_stays_out_of_subagent_environment(self):
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'fixture-key'}):
             self.assertEqual(host.pilot_key(), 'fixture-key')
             with self.assertRaisesRegex(ValueError, 'fingerprintable'):

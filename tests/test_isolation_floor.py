@@ -55,19 +55,19 @@ def _stub_mcp_dependencies():
 
 _stub_mcp_dependencies()
 
-from worker_bridge import integration, isolation_floor, project as git_project, server  # noqa: E402
-from worker_bridge.fixture import git  # noqa: E402
-import worker_bridge.isolation as isolation  # noqa: E402
+from ordo_mentium import integration, isolation_floor, project as git_project, server  # noqa: E402
+from ordo_mentium.fixture import git  # noqa: E402
+import ordo_mentium.isolation as isolation  # noqa: E402
 
 
 def iso_row(image='img:A', **extra):
-    row = {'worker_id': 'a' * 32, 'sha256': 'b' * 64, 'execution': 'isolated', 'image': image}
+    row = {'subagent_id': 'a' * 32, 'sha256': 'b' * 64, 'execution': 'isolated', 'image': image}
     row.update(extra)
     return row
 
 
 def native_row(**extra):
-    row = {'worker_id': 'c' * 32, 'sha256': 'd' * 64}
+    row = {'subagent_id': 'c' * 32, 'sha256': 'd' * 64}
     row.update(extra)
     return row
 
@@ -98,7 +98,7 @@ def make_run(root, name='run', **overrides):
         'base': 'b' * 40, 'checkout': str(cwd), 'edit_paths': ['app.py'], 'checks': [],
         'settings': {'privacy': {}}, 'limits': {'request_bytes': 100000}, 'usage': [],
         'attempts': [{'dispatched_at': 0}], 'status': 'ready_for_review', 'summary': '',
-        'attention': None, 'reason': None, 'worker_test': None, 'session': 'sess-1',
+        'attention': None, 'reason': None, 'subagent_test': None, 'session': 'sess-1',
         'supervisor': 'owner', 'verification': {'passed': True, 'sha256': 'a' * 64},
     }
     state.update(overrides)
@@ -182,13 +182,13 @@ class IntegrationFloorTests(unittest.TestCase):
                 self.assertTrue(isolation_floor.refresh(state))
                 integration.save(file, state)
 
-                worker_dir = root / 'worker-checkout'
-                git(repo, 'worktree', 'add', '-q', str(worker_dir), head)
-                (worker_dir / 'app.py').write_text('VALUE = 2\n', encoding='utf-8')
-                patch = git(worker_dir, 'diff', '--binary', raw=True)
+                subagent_dir = root / 'subagent-checkout'
+                git(repo, 'worktree', 'add', '-q', str(subagent_dir), head)
+                (subagent_dir / 'app.py').write_text('VALUE = 2\n', encoding='utf-8')
+                patch = git(subagent_dir, 'diff', '--binary', raw=True)
 
                 class FakeRun:
-                    worker_id = 'f' * 32
+                    subagent_id = 'f' * 32
 
                     def __init__(self, directory, run_state):
                         self.directory = directory
@@ -280,10 +280,10 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         with mock.patch.object(server, 'normalize_policy', return_value={}):
             with self.assertRaisesRegex(ValueError, 'Isolation floor'):
-                await server.worker_message(run.worker_id, 'continue', mock.Mock())
+                await server.subagent_message(run.subagent_id, 'continue', mock.Mock())
         run.launch.assert_not_called()
         with self.assertRaisesRegex(ValueError, 'Isolation floor'):
-            await server.worker_accept(run.worker_id, 'a' * 64, mock.Mock())
+            await server.subagent_accept(run.subagent_id, 'a' * 64, mock.Mock())
         self.assertNotEqual(run.state['status'], 'accepted')
         with self.assertRaisesRegex(ValueError, 'Isolation floor'):
             await server._start_verification_async(run, 'owner', 120)
@@ -295,14 +295,14 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
         for patcher in self.tool_patches(run):
             patcher.start()
             self.addCleanup(patcher.stop)
-        result = await server.worker_accept(run.worker_id, 'a' * 64, mock.Mock())
+        result = await server.subagent_accept(run.subagent_id, 'a' * 64, mock.Mock())
         self.assertEqual(result['status'], 'accepted')
 
         bad = make_run(self.root, 'bad', execution='isolated', image='img:B')
         bad.candidate = mock.Mock(return_value=(b'patch', 'a' * 64))
         with mock.patch.object(server, 'get', return_value=bad):
             with self.assertRaisesRegex(ValueError, 'Incompatible image'):
-                await server.worker_accept(bad.worker_id, 'a' * 64, mock.Mock())
+                await server.subagent_accept(bad.subagent_id, 'a' * 64, mock.Mock())
 
     async def test_supervisor_integrate_blocks_stale_native(self):
         run = make_run(self.root, status='accepted')
@@ -316,7 +316,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         with self.assertRaisesRegex(ValueError, 'Isolation floor'):
-            await server.supervisor_integrate(run.worker_id, 'a' * 64, 'h' * 40, mock.Mock())
+            await server.supervisor_integrate(run.subagent_id, 'a' * 64, 'h' * 40, mock.Mock())
 
     async def test_dispatch_native_blocked_isolated_compatible_allowed(self):
         checkout = mock.Mock(return_value=('b' * 40, self.root / 'checkout'))
@@ -345,7 +345,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(server, 'load_execution_policy',
                                return_value={'mode': 'native', 'image': 'img:B'}):
             with self.assertRaisesRegex(ValueError, 'Isolation floor'):
-                await server.worker_start_project('do it', 'm', 'r', mock.Mock(),
+                await server.subagent_start_project('do it', 'm', 'r', mock.Mock(),
                                                   edit_paths=['app.py'],
                                                   checks=[['python', '-m', 'unittest']])
             checkout.assert_not_called()
@@ -354,7 +354,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
                                return_value={'mode': 'native', 'image': 'img:A-tag'}), \
                 mock.patch.object(isolation, 'resolve_image',
                                   lambda image: 'img:A' if image == 'img:A-tag' else image):
-            result = await server.worker_start_project(
+            result = await server.subagent_start_project(
                 'do it', 'm', 'r', mock.Mock(), edit_paths=['app.py'],
                 checks=[['python', '-m', 'unittest']], execution='isolated')
             self.assertEqual(result['execution'], 'isolated')
@@ -363,7 +363,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_closed_session_dispatch_and_accept_use_policy_not_old_pin(self):
         # Closing ended the floor: with a closed supervisor file, a native
-        # worker may be accepted under the (native) project policy again.
+        # subagent may be accepted under the (native) project policy again.
         write_json(self.runs / 'supervisor.json',
                    supervisor_record(self.root, closed=True, base='h' * 40, head='h' * 40,
                                      isolation_image='img:A',
@@ -373,7 +373,7 @@ class ServerFloorTests(unittest.IsolatedAsyncioTestCase):
         for patcher in self.tool_patches(run):
             patcher.start()
             self.addCleanup(patcher.stop)
-        result = await server.worker_accept(run.worker_id, 'a' * 64, mock.Mock())
+        result = await server.subagent_accept(run.subagent_id, 'a' * 64, mock.Mock())
         self.assertEqual(result['status'], 'accepted')
 
     async def test_supervisor_verify_mixed_native_pending_runs_isolated_with_floor_image(self):

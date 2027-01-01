@@ -4,7 +4,7 @@ One bounded retry is allowed only for a proven ACP process exit during
 session setup (before any prompt), under the same settled-accounting /
 settings / session / deadline-lease proof as the model-mismatch retry.
 A process exit after the prompt was dispatched is never replayed: the
-outcome is needs_attention for a saved worker (exporting partial work
+outcome is needs_attention for a saved subagent (exporting partial work
 first when isolated), or failed without a saved session.
 """
 import asyncio
@@ -18,9 +18,9 @@ import time
 import unittest
 from unittest import mock
 
-from worker_bridge import server
-import worker_bridge.isolation as isolation
-from worker_bridge.acp import ACPProcessExited, OpenCode
+from ordo_mentium import server
+import ordo_mentium.isolation as isolation
+from ordo_mentium.acp import ACPProcessExited, OpenCode
 
 EXPECTED = 'openrouter/meta/muse-ember-1.1'
 INSTRUCTION = 'Fix the thing in the assigned scope.'
@@ -44,7 +44,7 @@ def settled_records(count):
             for i in range(1, count + 1)}
 
 
-class FakeWorker:
+class FakeSubagent:
     def __init__(self, harness, index, spec):
         self.harness = harness
         self.index = index
@@ -77,20 +77,20 @@ class FakeWorker:
 
 
 class FakeContext:
-    def __init__(self, harness, worker):
+    def __init__(self, harness, subagent):
         self.harness = harness
-        self.worker = worker
+        self.subagent = subagent
 
     async def __aenter__(self):
-        self.harness.events.append(('enter', self.worker.index))
-        self.harness.entered.append(self.worker)
-        return self.worker
+        self.harness.events.append(('enter', self.subagent.index))
+        self.harness.entered.append(self.subagent)
+        return self.subagent
 
     async def __aexit__(self, *args):
-        self.worker.stopped = True
-        self.harness.events.append(('exit', self.worker.index))
+        self.subagent.stopped = True
+        self.harness.events.append(('exit', self.subagent.index))
         if self.harness.on_exit is not None:
-            self.harness.on_exit(self.worker)
+            self.harness.on_exit(self.subagent)
         return False
 
 
@@ -107,16 +107,16 @@ class FakeFactory:
     def make_context(self):
         index = len(self.created)
         spec = self.specs[index] if index < len(self.specs) else {'model': EXPECTED}
-        worker = FakeWorker(self, index, spec)
-        self.created.append(worker)
-        return FakeContext(self, worker)
+        subagent = FakeSubagent(self, index, spec)
+        self.created.append(subagent)
+        return FakeContext(self, subagent)
 
     def __call__(self, profile, cwd, on_update):
         return self.make_context()
 
     @property
     def prompts(self):
-        return [call for worker in self.entered for call in worker.prompt_calls]
+        return [call for subagent in self.entered for call in subagent.prompt_calls]
 
 
 class FakeWorkspace:
@@ -163,7 +163,7 @@ def make_run(root, name='run', gateway=None, **overrides):
         'settings': {'model': 'meta/muse-ember-1.1', 'route': 'meta', 'effort': 'high'},
         'limits': {'request_bytes': 111}, 'edit_paths': [], 'checks': [],
         'request_limit': 20, 'usage': [], 'attempts': [{'dispatched_at': 0}],
-        'status': 'running', 'summary': '', 'attention': None, 'worker_test': None,
+        'status': 'running', 'summary': '', 'attention': None, 'subagent_test': None,
         'session': None, 'supervisor': 'owner', 'verification': None,
         'timeout_seconds': 300,
     }
@@ -331,7 +331,7 @@ class PostDispatchCrashTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    async def test_post_dispatch_crash_saved_worker_needs_attention_no_replay(self):
+    async def test_post_dispatch_crash_saved_subagent_needs_attention_no_replay(self):
         # Settled charges must not authorize a replay after dispatch.
         factory = FakeFactory([{'model': EXPECTED, 'prompt_error': crashed()}, EXPECTED])
         run = make_run(self.root)
@@ -341,7 +341,7 @@ class PostDispatchCrashTests(unittest.IsolatedAsyncioTestCase):
             await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
         self.assertEqual(run.state['status'], 'needs_attention')
         self.assertIn('not replayed', run.state['reason'])
-        self.assertIn('worker_message', run.state['attention'])
+        self.assertIn('subagent_message', run.state['attention'])
         self.assertEqual(run.state['crash_recovery'],
                          {'count': 1, 'outcome': 'post_dispatch_exit', 'replayed': False})
         self.assertEqual(len(factory.entered), 1)
@@ -358,7 +358,7 @@ class PostDispatchCrashTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(isolation, 'sync_mirror', fake_sync_mirror):
             await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
         self.assertEqual(run.state['status'], 'needs_attention')
-        self.assertIn('worker_message', run.state['attention'])
+        self.assertIn('subagent_message', run.state['attention'])
         self.assertEqual(run.state['crash_recovery'],
                          {'count': 1, 'outcome': 'post_dispatch_exit', 'replayed': False})
         self.assertEqual(factory.prompts, [INSTRUCTION])
@@ -405,22 +405,22 @@ class _FakeStdin:
 
 
 def bare_opencode(stdout, stdin=None):
-    worker = OpenCode.__new__(OpenCode)
-    worker.pending = {}
-    worker.next_id = 0
-    worker.session = None
-    worker.process = SimpleNamespace(
+    subagent = OpenCode.__new__(OpenCode)
+    subagent.pending = {}
+    subagent.next_id = 0
+    subagent.session = None
+    subagent.process = SimpleNamespace(
         stdout=stdout, stdin=stdin or _FakeStdin(), returncode=None)
-    return worker
+    return subagent
 
 
 class ACPEOFKindTests(unittest.IsolatedAsyncioTestCase):
     async def test_clean_eof_fails_pending_with_process_exited(self):
         stdout = asyncio.StreamReader()
-        worker = bare_opencode(stdout)
+        subagent = bare_opencode(stdout)
         future = asyncio.get_running_loop().create_future()
-        worker.pending[1] = future
-        reader = asyncio.create_task(worker.read())
+        subagent.pending[1] = future
+        reader = asyncio.create_task(subagent.read())
         stdout.feed_eof()
         with self.assertRaises(ACPProcessExited):
             await future
@@ -428,10 +428,10 @@ class ACPEOFKindTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_malformed_data_is_not_process_exited(self):
         stdout = asyncio.StreamReader()
-        worker = bare_opencode(stdout)
+        subagent = bare_opencode(stdout)
         future = asyncio.get_running_loop().create_future()
-        worker.pending[1] = future
-        reader = asyncio.create_task(worker.read())
+        subagent.pending[1] = future
+        reader = asyncio.create_task(subagent.read())
         stdout.feed_data(b'not json\n')
         with self.assertRaises(json.JSONDecodeError):
             await reader
@@ -440,27 +440,27 @@ class ACPEOFKindTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(error), 'OpenCode ACP connection closed')
 
     async def test_broken_pipe_on_send_is_process_exited(self):
-        worker = bare_opencode(asyncio.StreamReader(),
+        subagent = bare_opencode(asyncio.StreamReader(),
                                stdin=_FakeStdin(BrokenPipeError('gone')))
         with self.assertRaises(ACPProcessExited):
-            await worker.send({'id': 1, 'method': 'initialize', 'params': {}})
+            await subagent.send({'id': 1, 'method': 'initialize', 'params': {}})
 
     async def test_dead_process_on_send_is_process_exited(self):
-        worker = bare_opencode(asyncio.StreamReader())
-        worker.process.returncode = 3
+        subagent = bare_opencode(asyncio.StreamReader())
+        subagent.process.returncode = 3
         with self.assertRaises(ACPProcessExited):
-            await worker.send({'id': 1, 'method': 'initialize', 'params': {}})
+            await subagent.send({'id': 1, 'method': 'initialize', 'params': {}})
 
     async def test_send_without_process_is_process_exited(self):
         # IsolatedAgent starts with process=None (and bare OpenCode has no
         # process attribute before __aenter__): send must not AttributeError.
-        worker = bare_opencode(asyncio.StreamReader())
-        worker.process = None
+        subagent = bare_opencode(asyncio.StreamReader())
+        subagent.process = None
         with self.assertRaises(ACPProcessExited):
-            await worker.send({'id': 1, 'method': 'initialize', 'params': {}})
-        worker2 = OpenCode.__new__(OpenCode)
+            await subagent.send({'id': 1, 'method': 'initialize', 'params': {}})
+        subagent2 = OpenCode.__new__(OpenCode)
         with self.assertRaises(ACPProcessExited):
-            await worker2.send({'id': 1, 'method': 'initialize', 'params': {}})
+            await subagent2.send({'id': 1, 'method': 'initialize', 'params': {}})
 
 
 if __name__ == '__main__':

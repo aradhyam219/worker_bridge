@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
-from worker_bridge import register as register_module
+from ordo_mentium import register as register_module
 
 
 class RegistrationRefreshTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class RegistrationRefreshTests(unittest.TestCase):
         env_patch = mock.patch.dict(os.environ)
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        os.environ.pop('WORKER_BRIDGE_STARTUP_SLOTS', None)
+        os.environ.pop('ORDO_MENTIUM_STARTUP_SLOTS', None)
 
     def _register(self, *, source=False, replace=False, platform=None):
         patches = [
@@ -63,7 +63,7 @@ class RegistrationRefreshTests(unittest.TestCase):
         if enabled is not None:
             insertion += f'enabled = {enabled}\n'
         insertion += extra
-        header = '[mcp_servers.openrouter_workers]\n'
+        header = '[mcp_servers.ordo_mentium]\n'
         self.assertIn(header, text)
         text = text.replace(header, header + insertion, 1)
         if stale:
@@ -73,7 +73,7 @@ class RegistrationRefreshTests(unittest.TestCase):
 
     def _entry(self):
         return tomllib.loads(self.destination.read_text(encoding='utf-8'))[
-            'mcp_servers']['openrouter_workers']
+            'mcp_servers']['ordo_mentium']
 
     def _set_env_vars(self, toml_value):
         text = self.destination.read_text(encoding='utf-8')
@@ -81,7 +81,7 @@ class RegistrationRefreshTests(unittest.TestCase):
         if re.search(r'(?m)^env_vars = .*$', text):
             text = re.sub(r'(?m)^env_vars = .*$', line.rstrip('\n'), text, count=1)
         else:
-            header = '[mcp_servers.openrouter_workers]\n'
+            header = '[mcp_servers.ordo_mentium]\n'
             text = text.replace(header, header + line, 1)
         self.destination.write_text(text, encoding='utf-8')
         return self.destination.read_bytes()
@@ -163,24 +163,24 @@ class RegistrationRefreshTests(unittest.TestCase):
     def test_replace_refreshes_platform_env_vars(self):
         # (platform, slots before, env_vars before, slots after, env_vars after, enabled)
         cases = [
-            ('win32', True, ['WORKER_BRIDGE_STARTUP_SLOTS'], False, None, 'true'),
-            ('win32', False, None, True, ['WORKER_BRIDGE_STARTUP_SLOTS'], 'false'),
-            ('linux', True, ['OPENROUTER_API_KEY', 'WORKER_BRIDGE_STARTUP_SLOTS'],
+            ('win32', True, ['ORDO_MENTIUM_STARTUP_SLOTS'], False, None, 'true'),
+            ('win32', False, None, True, ['ORDO_MENTIUM_STARTUP_SLOTS'], 'false'),
+            ('linux', True, ['OPENROUTER_API_KEY', 'ORDO_MENTIUM_STARTUP_SLOTS'],
              False, ['OPENROUTER_API_KEY'], 'true'),
             ('linux', False, ['OPENROUTER_API_KEY'], True,
-             ['OPENROUTER_API_KEY', 'WORKER_BRIDGE_STARTUP_SLOTS'], 'true'),
+             ['OPENROUTER_API_KEY', 'ORDO_MENTIUM_STARTUP_SLOTS'], 'true'),
         ]
         for platform, slots_before, before, slots_after, after, enabled in cases:
             with self.subTest(platform=platform, slots_before=slots_before):
-                os.environ.pop('WORKER_BRIDGE_STARTUP_SLOTS', None)
+                os.environ.pop('ORDO_MENTIUM_STARTUP_SLOTS', None)
                 if slots_before:
-                    os.environ['WORKER_BRIDGE_STARTUP_SLOTS'] = '4'
+                    os.environ['ORDO_MENTIUM_STARTUP_SLOTS'] = '4'
                 self._fresh(platform=platform)
                 self._assert_env_vars(before)
                 if slots_after:
-                    os.environ['WORKER_BRIDGE_STARTUP_SLOTS'] = '4'
+                    os.environ['ORDO_MENTIUM_STARTUP_SLOTS'] = '4'
                 else:
-                    os.environ.pop('WORKER_BRIDGE_STARTUP_SLOTS', None)
+                    os.environ.pop('ORDO_MENTIUM_STARTUP_SLOTS', None)
                 self._mutate(enabled=enabled, stale=True)
                 self._register(platform=platform, replace=True)
                 entry = self._entry()
@@ -193,16 +193,16 @@ class RegistrationRefreshTests(unittest.TestCase):
     def test_replace_rejects_unrecognized_env_vars_without_writing(self):
         cases = [
             ('win32', '["CUSTOM_PASSTHROUGH"]'),
-            ('win32', '"WORKER_BRIDGE_STARTUP_SLOTS"'),
+            ('win32', '"ORDO_MENTIUM_STARTUP_SLOTS"'),
             ('win32', '[]'),
             ('win32', '[1]'),
             ('win32', '["OPENROUTER_API_KEY"]'),
             ('linux', '["OPENROUTER_API_KEY", "CUSTOM_PASSTHROUGH"]'),
             ('linux', '"OPENROUTER_API_KEY"'),
             ('linux', '[]'),
-            ('linux', '["WORKER_BRIDGE_STARTUP_SLOTS"]'),
+            ('linux', '["ORDO_MENTIUM_STARTUP_SLOTS"]'),
             ('linux', '["OPENROUTER_API_KEY", "OPENROUTER_API_KEY"]'),
-            ('linux', None),  # missing env_vars is not a Linux bridge shape
+            ('linux', None),  # missing env_vars is not a Linux ordo shape
         ]
         for platform, toml_value in cases:
             with self.subTest(platform=platform, env_vars=toml_value):

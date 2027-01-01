@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import worker_bridge.isolation as iso
+import ordo_mentium.isolation as iso
 
 
 def tar_bytes(files):
@@ -526,7 +526,7 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
                     raise busy_error()
                 return ''
 
-            from worker_bridge.python_checks import RUNNER_VERSION
+            from ordo_mentium.python_checks import RUNNER_VERSION
             with mock.patch.object(iso, 'remove_container', new=mock.AsyncMock()), \
                     mock.patch.object(iso, 'docker', fake_docker), \
                     mock.patch.object(iso, 'image_verifier_version', return_value=RUNNER_VERSION):
@@ -565,7 +565,7 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
                 volume_calls.append(args)
                 return ''
 
-            from worker_bridge.python_checks import RUNNER_VERSION
+            from ordo_mentium.python_checks import RUNNER_VERSION
             with mock.patch.object(iso, 'remove_container', new=mock.AsyncMock()) as remove, \
                     mock.patch.object(iso, 'docker', fake_docker), \
                     mock.patch.object(iso, 'image_verifier_version', return_value=RUNNER_VERSION):
@@ -605,7 +605,7 @@ class VerifyCleanupTests(unittest.IsolatedAsyncioTestCase):
                 volume_calls.append(args)
                 return ''
 
-            from worker_bridge.python_checks import RUNNER_VERSION
+            from ordo_mentium.python_checks import RUNNER_VERSION
             failing_remove = mock.AsyncMock(
                 side_effect=RuntimeError('cannot connect to the docker daemon'))
             with mock.patch.object(iso, 'remove_container', new=failing_remove), \

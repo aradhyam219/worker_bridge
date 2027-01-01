@@ -1,7 +1,7 @@
 """Focused checks for the environment passed to ``docker build``.
 
 Windows Docker Desktop needs ``ProgramFiles`` present for BuildKit/buildx
-plugin discovery, but ``child_env`` deliberately excludes it for workers.
+plugin discovery, but ``child_env`` deliberately excludes it for subagents.
 Nothing here runs docker: ``subprocess.run`` is mocked and the environment
 handed to it is captured.
 """
@@ -10,7 +10,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from worker_bridge import isolation
+from ordo_mentium import isolation
 
 
 def _captured_docker_env(test_case, args, *, os_name, environ):
@@ -81,7 +81,7 @@ class DockerBuildEnvironmentTests(unittest.TestCase):
                      'ProgramFiles': r'C:\Program Files'})
         self.assertEqual(env, {'PATH': 'trusted-path'})
 
-    def test_child_env_still_excludes_programfiles_for_workers(self):
+    def test_child_env_still_excludes_programfiles_for_subagents(self):
         with mock.patch.dict(os.environ, {'ProgramFiles': r'C:\Program Files'}, clear=True):
             env = isolation.child_env()
         self.assertNotIn('ProgramFiles', env)

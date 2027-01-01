@@ -10,13 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from worker_bridge import cli as cli_module
-from worker_bridge import host, integration, project as project_module, server
-from worker_bridge.approvals import (PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV, PINNED_KEY_FILENAME,
+from ordo_mentium import cli as cli_module
+from ordo_mentium import host, integration, project as project_module, server
+from ordo_mentium.approvals import (PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV, PINNED_KEY_FILENAME,
                                      canonical_message, load_pinned_public_key,
                                      require_approval_when_protected, verify_approval)
-from worker_bridge.fixture import git
-from worker_bridge.privacy import (assert_monotonic_policy, load_project_policy, normalize_policy,
+from ordo_mentium.fixture import git
+from ordo_mentium.privacy import (assert_monotonic_policy, load_project_policy, normalize_policy,
                                    patch_policy, policy_relaxations, save_project_policy)
 
 try:
@@ -169,7 +169,7 @@ class ServerPrivacyTests(unittest.IsolatedAsyncioTestCase):
         self.file = self.runs / 'privacy.json'
 
     async def test_partial_update_preserves_confirmation(self):
-        result = await server.worker_privacy(mock.Mock(), policy={'allowed_routes': [ROUTE]})
+        result = await server.subagent_privacy(mock.Mock(), policy={'allowed_routes': [ROUTE]})
         self.assertEqual(result['mode'], 'strict_zdr')
         self.assertTrue(result['strict_account_confirmed'])
         self.assertEqual(load_project_policy(self.file), normalize_policy(STRICT))
@@ -179,13 +179,13 @@ class ServerPrivacyTests(unittest.IsolatedAsyncioTestCase):
                       {'allowed_routes': [ROUTE, 'other/global']},
                       {'strict_account_confirmed': False}):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
-                await server.worker_privacy(mock.Mock(), policy=patch)
+                await server.subagent_privacy(mock.Mock(), policy=patch)
             self.assertEqual(load_project_policy(self.file), normalize_policy(STRICT))
 
     async def test_self_confirmation_denied(self):
         save_project_policy(self.file, {})
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_privacy(mock.Mock(), policy={'mode': 'strict_zdr',
+            await server.subagent_privacy(mock.Mock(), policy={'mode': 'strict_zdr',
                                                              'strict_account_confirmed': True})
         self.assertEqual(load_project_policy(self.file), normalize_policy())
 
@@ -199,12 +199,12 @@ class ServerPrivacyTests(unittest.IsolatedAsyncioTestCase):
                                                         current, candidate, expiry)}
         with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_raw.hex()}):
             with self.assertRaises(ValueError):  # signature for a different new state
-                await server.worker_privacy(
+                await server.subagent_privacy(
                     mock.Mock(), policy={'mode': 'standard'},
                     approval={'expires_at': expiry,
                               'signature': sign(private, str(self.root), 'privacy', current, current, expiry)})
             self.assertEqual(load_project_policy(self.file), current)
-            result = await server.worker_privacy(mock.Mock(), policy={'mode': 'standard'}, approval=good)
+            result = await server.subagent_privacy(mock.Mock(), policy={'mode': 'standard'}, approval=good)
             self.assertEqual(result['mode'], 'standard')
             self.assertEqual(load_project_policy(self.file), candidate)
 
@@ -234,37 +234,37 @@ class ServerExecutionTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         patcher = mock.patch.object(isolation, 'resolve_image', lambda image: image)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     async def test_tightening_with_current_image_allowed(self):
-        policy = await server.worker_execution(mock.Mock(), mode='isolated', image='img:0')
+        policy = await server.subagent_execution(mock.Mock(), mode='isolated', image='img:0')
         self.assertEqual(policy['mode'], 'isolated')
         self.assertEqual(self.saved['image'], 'img:0')
         self.saved.clear()
-        policy = await server.worker_execution(mock.Mock(), mode='isolated')
+        policy = await server.subagent_execution(mock.Mock(), mode='isolated')
         self.assertEqual(self.saved['image'], 'img:0')
 
     async def test_default_tag_resolving_to_current_id_allowed(self):
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         resolved = 'sha256:' + 'a' * 64
         self.current = {'mode': 'native', 'image': 'default:tag'}
         patcher = mock.patch.object(isolation, 'resolve_image',
                                     lambda image: resolved if image == 'default:tag' else image)
         patcher.start()
         self.addCleanup(patcher.stop)
-        policy = await server.worker_execution(mock.Mock(), mode='isolated', image='default:tag')
+        policy = await server.subagent_execution(mock.Mock(), mode='isolated', image='default:tag')
         self.assertEqual(policy['image'], resolved)  # validated ID pinned, not the tag
 
     async def test_custom_image_on_first_optin_denied_without_approval(self):
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_execution(mock.Mock(), mode='isolated', image='img:1')
+            await server.subagent_execution(mock.Mock(), mode='isolated', image='img:1')
         self.assertEqual(self.saved, {})
 
     async def test_concurrent_change_across_await_rejected(self):
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
 
         def resolve(image):
             self.current = {'mode': 'isolated', 'image': 'other:1'}  # concurrent writer
@@ -274,16 +274,16 @@ class ServerExecutionTests(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         with self.assertRaisesRegex(ValueError, 'changed during'):
-            await server.worker_execution(mock.Mock(), mode='isolated', image='img:0')
+            await server.subagent_execution(mock.Mock(), mode='isolated', image='img:0')
         self.assertEqual(self.saved, {})
 
     async def test_downgrade_and_image_swap_denied_via_mcp(self):
         self.current = {'mode': 'isolated', 'image': 'img:1',
                         'isolated_resources': {'cpu': 2.0, 'memory_mb': 2048, 'tmpfs_mb': 512}}
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_execution(mock.Mock(), mode='native')
+            await server.subagent_execution(mock.Mock(), mode='native')
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_execution(mock.Mock(), mode='isolated', image='img:2')
+            await server.subagent_execution(mock.Mock(), mode='isolated', image='img:2')
         self.assertEqual(self.saved, {})
 
     @unittest.skipUnless(HAVE_CRYPTO, 'cryptography not installed')
@@ -295,7 +295,7 @@ class ServerExecutionTests(unittest.IsolatedAsyncioTestCase):
         approval = {'expires_at': expiry,
                     'signature': sign(private, str(self.root), 'execution', self.current, candidate, expiry)}
         with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_raw.hex()}):
-            policy = await server.worker_execution(mock.Mock(), mode='native', approval=approval)
+            policy = await server.subagent_execution(mock.Mock(), mode='native', approval=approval)
             self.assertEqual(policy, candidate)
 
     @unittest.skipUnless(HAVE_CRYPTO, 'cryptography not installed')
@@ -313,9 +313,9 @@ class ServerExecutionTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_raw.hex()}), \
                 mock.patch.object(server, 'PROJECT_KEY', 'project-key-abc'):
             with self.assertRaises(ValueError):  # path-bound signature is not the canonical key
-                await server.worker_execution(mock.Mock(), mode='isolated', image='img:1',
+                await server.subagent_execution(mock.Mock(), mode='isolated', image='img:1',
                                               approval=wrong_project)
-            policy = await server.worker_execution(mock.Mock(), mode='isolated', image='img:1',
+            policy = await server.subagent_execution(mock.Mock(), mode='isolated', image='img:1',
                                                    approval=approval)
             self.assertEqual(policy, candidate)
 
@@ -359,7 +359,7 @@ class HumanCliTests(unittest.TestCase):
             self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
 
     def test_cli_acquires_promote_locks_and_active_release(self):
-        from worker_bridge import installation
+        from ordo_mentium import installation
         calls = []
 
         def fake_lock(path):
@@ -374,7 +374,7 @@ class HumanCliTests(unittest.TestCase):
         self.assertEqual(calls, [('lock', 'setup.lock'), ('release',), ('lock', 'active.lock')])
 
     @staticmethod
-    def _valid_worker(**overrides):
+    def _valid_subagent(**overrides):
         return {'status': 'running', 'backend': 'live', 'supervisor': 'owner',
                 'usage': [], **overrides}
 
@@ -385,39 +385,39 @@ class HumanCliTests(unittest.TestCase):
         return {**state, **overrides}
 
     def test_cli_refuses_unfinished_work(self):
-        worker = self.runs / 'worker1'
-        worker.mkdir()
-        for record in (self._valid_worker(),
-                       self._valid_worker(status='needs_attention'),
-                       self._valid_worker(status='succeeded', export_pending=True)):
-            (worker / 'status.json').write_text(json.dumps(record), encoding='utf-8')
+        subagent = self.runs / 'subagent1'
+        subagent.mkdir()
+        for record in (self._valid_subagent(),
+                       self._valid_subagent(status='needs_attention'),
+                       self._valid_subagent(status='succeeded', export_pending=True)):
+            (subagent / 'status.json').write_text(json.dumps(record), encoding='utf-8')
             with self.subTest(record=record), self.assertRaisesRegex(ValueError, 'Finish or cancel'):
                 cli_module.policy(self._args())
             self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
 
-    def test_cli_refuses_malformed_worker_records(self):
+    def test_cli_refuses_malformed_subagent_records(self):
         # Raw-JSON parsing used to proceed past records that parsed but were
         # incomplete/non-object; state_store validation must fail closed.
-        worker = self.runs / 'worker1'
-        worker.mkdir()
+        subagent = self.runs / 'subagent1'
+        subagent.mkdir()
         payloads = ['not json', '', '[]', 'null', '"running"',
                     '{"status": "running"}', '{"status": "succeeded"}',
-                    json.dumps(self._valid_worker(usage='bad')),
-                    json.dumps(self._valid_worker(backend=''))]
+                    json.dumps(self._valid_subagent(usage='bad')),
+                    json.dumps(self._valid_subagent(backend=''))]
         for payload in payloads:
-            (worker / 'status.json').write_text(payload, encoding='utf-8')
+            (subagent / 'status.json').write_text(payload, encoding='utf-8')
             with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'unreadable'):
                 cli_module.policy(self._args())
             self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
 
     def test_cli_refuses_corrupt_or_pending_supervisor_records(self):
-        pending = {'worker_id': 'worker1', 'base': 'abc', 'sha256': 'x', 'status': 'staged'}
+        pending = {'subagent_id': 'subagent1', 'base': 'abc', 'sha256': 'x', 'status': 'staged'}
         (self.runs / 'supervisor.json').write_text(
             json.dumps(self._valid_supervisor(pending=pending)), encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'Finish the pending supervisor'):
             cli_module.policy(self._args())
         self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
-        payloads = ['not json', '', '[]', '{}', '{"pending": {"worker_id": "w1"}}',
+        payloads = ['not json', '', '[]', '{}', '{"pending": {"subagent_id": "w1"}}',
                     json.dumps(self._valid_supervisor(owner='')),
                     json.dumps(self._valid_supervisor(integrated=[{'x': 1}]))]
         for payload in payloads:
@@ -427,10 +427,10 @@ class HumanCliTests(unittest.TestCase):
             self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy(STRICT))
 
     def test_cli_allows_valid_finished_work(self):
-        worker = self.runs / 'worker1'
-        worker.mkdir()
-        (worker / 'status.json').write_text(
-            json.dumps(self._valid_worker(status='succeeded')), encoding='utf-8')
+        subagent = self.runs / 'subagent1'
+        subagent.mkdir()
+        (subagent / 'status.json').write_text(
+            json.dumps(self._valid_subagent(status='succeeded')), encoding='utf-8')
         (self.runs / 'supervisor.json').write_text(
             json.dumps(self._valid_supervisor()), encoding='utf-8')
         self.assertEqual(cli_module.policy(self._args()), 0)
@@ -449,20 +449,20 @@ class HumanCliTests(unittest.TestCase):
         self.assertEqual((self.runs / 'execution.json').read_text(encoding='utf-8'), '[]')
 
     def test_cli_execution_pins_validated_image_id(self):
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         resolved = 'sha256:' + 'b' * 64
         with mock.patch.object(isolation, 'resolve_image', lambda image: resolved):
             result = cli_module.policy(self._args(policy_command='execution', mode='isolated',
                                                   image='custom:tag'))
         self.assertEqual(result, 0)
         stored = json.loads((self.runs / 'execution.json').read_text(encoding='utf-8'))
-        # Same persisted shape as MCP worker_execution: resolved ID plus
+        # Same persisted shape as MCP subagent_execution: resolved ID plus
         # complete normalized isolated_resources (defaults filled).
         self.assertEqual(stored, {'mode': 'isolated', 'image': resolved,
                                   'isolated_resources': dict(isolation.DEFAULT_RESOURCES)})
 
     def test_cli_execution_normalizes_existing_partial_resources(self):
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         (self.runs / 'execution.json').write_text(json.dumps(
             {'mode': 'isolated', 'image': 'img:0', 'isolated_resources': {'cpu': 1}}), encoding='utf-8')
         bad = (self.runs / 'execution.json').read_text(encoding='utf-8')
@@ -504,7 +504,7 @@ class HumanCliTests(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_CRYPTO, 'cryptography not installed')
     def test_cli_execution_signed_approval_binds_mcp_normalized_candidate(self):
-        from worker_bridge import isolation
+        from ordo_mentium import isolation
         private, public_raw = make_keypair()
         current = {'mode': 'native', 'image': isolation.IMAGE}
         candidate = {'mode': 'isolated', 'image': 'img:1',
@@ -577,14 +577,14 @@ class PromoteApprovalTests(unittest.TestCase):
 
 
 class UntrustedLabelTests(unittest.TestCase):
-    def test_public_labels_worker_output_without_breaking_shape(self):
-        run = SimpleNamespace(worker_id='w1', project_run=False, running=False, verifying=False,
+    def test_public_labels_subagent_output_without_breaking_shape(self):
+        run = SimpleNamespace(subagent_id='w1', project_run=False, running=False, verifying=False,
                               verification_job=None,
-                              state={'status': 'ready_for_review', 'summary': 'worker said hi'})
+                              state={'status': 'ready_for_review', 'summary': 'subagent said hi'})
         result = server.public(run)
         self.assertTrue(result['untrusted'])
-        self.assertEqual(result['trust'], 'untrusted_worker_output')
-        self.assertEqual(result['summary'], 'worker said hi')
+        self.assertEqual(result['trust'], 'untrusted_subagent_output')
+        self.assertEqual(result['summary'], 'subagent said hi')
         self.assertEqual(result['status'], 'ready_for_review')
 
 

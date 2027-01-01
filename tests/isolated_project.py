@@ -6,10 +6,10 @@ import tempfile
 import tomllib
 
 from tests.parallel_recovery import call, connection
-from worker_bridge.fixture import git
-from worker_bridge.fixture_script import tool_call
-from worker_bridge.provider import ScriptedProvider
-from worker_bridge.register import register, NAME
+from ordo_mentium.fixture import git
+from ordo_mentium.fixture_script import tool_call
+from ordo_mentium.provider import ScriptedProvider
+from ordo_mentium.register import register, NAME
 
 
 async def main():
@@ -53,11 +53,11 @@ async def main():
                     self.wfile.write(json.dumps(value).encode())
             fake.server.RequestHandlerClass = Handler
             entry = tomllib.loads(register(repo).read_text())['mcp_servers'][NAME]
-            bootstrap = ('import runpy, sys; import worker_bridge.live_gateway as gateway; '
+            bootstrap = ('import runpy, sys; import ordo_mentium.live_gateway as gateway; '
                          f'gateway.ORIGIN = {fake.url.removesuffix("/v1")!r}; '
                          'gateway.pilot_key = lambda: "fixture-key"; '
-                         'sys.argv = ["worker_bridge.server", *sys.argv[1:]]; '
-                         'runpy.run_module("worker_bridge.server", run_name="__main__")')
+                         'sys.argv = ["ordo_mentium.server", *sys.argv[1:]]; '
+                         'runpy.run_module("ordo_mentium.server", run_name="__main__")')
             entry['args'] = ['-c', bootstrap, '--project', str(repo)]
             async with connection(entry) as client:
                 sequence = 1
@@ -67,56 +67,56 @@ async def main():
                     error, result = await call(client, name, sequence, **kw)
                     assert not error, result
                     return result
-                async def ready(worker):
+                async def ready(subagent):
                     for _ in range(15):
-                        state = await invoke('worker_wait_group', worker_ids=[worker], seconds=5)
-                        if state['workers'][0]['status'] != 'running':
-                            assert state['workers'][0]['status'] == 'ready_for_review', state
+                        state = await invoke('subagent_wait_group', subagent_ids=[subagent], seconds=5)
+                        if state['subagents'][0]['status'] != 'running':
+                            assert state['subagents'][0]['status'] == 'ready_for_review', state
                             return
-                    raise AssertionError('Worker did not finish')
-                async def verified(worker):
-                    await invoke('worker_verify_start', worker_id=worker)
+                    raise AssertionError('Subagent did not finish')
+                async def verified(subagent):
+                    await invoke('subagent_verify_start', subagent_id=subagent)
                     for _ in range(15):
-                        state = await invoke('worker_verify_wait', worker_id=worker, seconds=10)
+                        state = await invoke('subagent_verify_wait', subagent_id=subagent, seconds=10)
                         verification = state.get('verification') or {}
                         if verification and verification.get('status') != 'running':
                             return verification
                     raise AssertionError(f'Verification did not finish: {verification}')
-                async def cleanup(worker, preserve):
+                async def cleanup(subagent, preserve):
                     for name, arguments in (
-                            ('worker_cancel', {'worker_id': worker}),
-                            ('worker_release_environment', {'worker_id': worker})):
+                            ('subagent_cancel', {'subagent_id': subagent}),
+                            ('subagent_release_environment', {'subagent_id': subagent})):
                         try:
                             await invoke(name, **arguments)
                         except Exception:
                             if not preserve:
                                 raise
-                await invoke('worker_execution', mode='isolated')
+                await invoke('subagent_execution', mode='isolated')
                 await invoke('supervisor_start')
-                row = await invoke('worker_start_project', assignment='Change VALUE to 2 and test.',
+                row = await invoke('subagent_start_project', assignment='Change VALUE to 2 and test.',
                                    model='meta/muse-ember', route='meta', edit_paths=['app.py'],
                                    checks=[['python', '-B', 'verify.py']])
-                worker = row['worker_id']
+                subagent = row['subagent_id']
                 try:
-                    await ready(worker)
-                    await verified(worker)
-                    first = await invoke('worker_result', worker_id=worker)
+                    await ready(subagent)
+                    await verified(subagent)
+                    first = await invoke('subagent_result', subagent_id=subagent)
                     assert first['verification']['passed'] and '+VALUE = 2' in first['patch'], first
-                    await invoke('worker_message', worker_id=worker, instruction='Change VALUE to 3 and test.')
-                    await ready(worker)
-                    await verified(worker)
-                    final = await invoke('worker_result', worker_id=worker)
+                    await invoke('subagent_message', subagent_id=subagent, instruction='Change VALUE to 3 and test.')
+                    await ready(subagent)
+                    await verified(subagent)
+                    final = await invoke('subagent_result', subagent_id=subagent)
                     assert final['verification']['passed'] and '+VALUE = 3' in final['patch'], final
                     assert final['sha256'] != first['sha256']
-                    await invoke('worker_accept', worker_id=worker, sha256=final['sha256'])
-                    await invoke('supervisor_integrate', worker_id=worker, sha256=final['sha256'], expected_head=base)
+                    await invoke('subagent_accept', subagent_id=subagent, sha256=final['sha256'])
+                    await invoke('supervisor_integrate', subagent_id=subagent, sha256=final['sha256'], expected_head=base)
                     await invoke('supervisor_verify_start')
                     for _ in range(15):
                         state = await invoke('supervisor_start')
                         evidence = state['pending']['verification']
                         if evidence['status'] != 'running':
                             break
-                        await invoke('worker_wait_group', seconds=4)
+                        await invoke('subagent_wait_group', seconds=4)
                     assert evidence['passed'], evidence
                     committed = await invoke('supervisor_commit', sha256=evidence['fingerprint'],
                                              subject='Integrate fixture', body='Preserve the reviewed isolated change.')
@@ -125,9 +125,9 @@ async def main():
                     assert (repo / 'private.txt').read_text() == 'Private host fixture'
                 except BaseException:
                     # Cleanup errors must not hide the original failure.
-                    await cleanup(worker, preserve=True)
+                    await cleanup(subagent, preserve=True)
                     raise
-                await cleanup(worker, preserve=False)
+                await cleanup(subagent, preserve=False)
                 await invoke('supervisor_close', retain_unpromoted=True)
     print('Isolated MCP start, correction, candidate and integration verification, commit and release passed.')
 

@@ -1,6 +1,6 @@
 """One bounded pre-inference model-mismatch retry in Run.supervise.
 
-The fake ACP workers mimic the OpenCode surface supervise() uses: an async
+The fake ACP subagents mimic the OpenCode surface supervise() uses: an async
 context manager, open(session) -> configOptions, prompt(instruction) ->
 stopReason/usage, and a session id.
 """
@@ -15,8 +15,8 @@ import unittest
 from unittest import mock
 
 
-from worker_bridge import server
-import worker_bridge.isolation as isolation
+from ordo_mentium import server
+import ordo_mentium.isolation as isolation
 
 
 EXPECTED = 'openrouter/meta/muse-ember-1.1'
@@ -25,7 +25,7 @@ INSTRUCTION = 'Fix the thing in the assigned scope.'
 
 
 class FakeGateway:
-    """Minimal LiveGateway accounting surface used by worker_accounting()."""
+    """Minimal LiveGateway accounting surface used by subagent_accounting()."""
 
     def __init__(self):
         self.url = 'http://127.0.0.1:43123/v1'
@@ -39,7 +39,7 @@ class FakeGateway:
         self.provider_error = None
 
 
-class FakeACPWorker:
+class FakeACPSubagent:
     def __init__(self, harness, index, spec):
         self.harness = harness
         self.index = index
@@ -84,20 +84,20 @@ class FakeACPWorker:
 
 
 class FakeACPContext:
-    def __init__(self, harness, worker):
+    def __init__(self, harness, subagent):
         self.harness = harness
-        self.worker = worker
+        self.subagent = subagent
 
     async def __aenter__(self):
-        self.harness.events.append(('enter', self.worker.index))
-        self.harness.entered.append(self.worker)
-        return self.worker
+        self.harness.events.append(('enter', self.subagent.index))
+        self.harness.entered.append(self.subagent)
+        return self.subagent
 
     async def __aexit__(self, *args):
-        self.worker.stopped = True
-        self.harness.events.append(('exit', self.worker.index))
+        self.subagent.stopped = True
+        self.harness.events.append(('exit', self.subagent.index))
         if self.harness.on_exit is not None:
-            self.harness.on_exit(self.worker)
+            self.harness.on_exit(self.subagent)
         return False
 
 
@@ -117,9 +117,9 @@ class FakeACPFactory:
     def make_context(self):
         index = len(self.created)
         spec = self.models[index] if index < len(self.models) else {'model': BIG_PICKLE}
-        worker = FakeACPWorker(self, index, spec)
-        self.created.append(worker)
-        return FakeACPContext(self, worker)
+        subagent = FakeACPSubagent(self, index, spec)
+        self.created.append(subagent)
+        return FakeACPContext(self, subagent)
 
     def __call__(self, profile, cwd, on_update):
         self.calls.append((profile, cwd, on_update))
@@ -127,7 +127,7 @@ class FakeACPFactory:
 
     @property
     def prompts(self):
-        return [call for worker in self.entered for call in worker.prompt_calls]
+        return [call for subagent in self.entered for call in subagent.prompt_calls]
 
 
 class FakeWorkspace:
@@ -141,7 +141,7 @@ class FakeWorkspace:
         self.directory = Path(directory)
         self.image = image
         self.resources = resources
-        self.volume = 'worker-volume-1'
+        self.volume = 'subagent-volume-1'
         self.profile_volume = 'profile-volume-1'
         type(self).created.append(self)
 
@@ -193,7 +193,7 @@ def make_run(root, name='run', gateway=None, **overrides):
                      'privacy': {'mode': 'standard', 'strict_key_fingerprint': 'fp-1'}},
         'limits': {'request_bytes': 111}, 'edit_paths': [], 'checks': [],
         'request_limit': 20, 'usage': [], 'attempts': [{'dispatched_at': 0}],
-        'status': 'running', 'summary': '', 'attention': None, 'worker_test': None,
+        'status': 'running', 'summary': '', 'attention': None, 'subagent_test': None,
         'session': None, 'supervisor': 'owner', 'verification': None,
         'timeout_seconds': 300,
     }
@@ -269,7 +269,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
         self.assertEqual(len(factory.entered), 2)
         self.assertEqual(factory.prompts, [])
-        self.assertTrue(all(worker.stopped for worker in factory.entered))
+        self.assertTrue(all(subagent.stopped for subagent in factory.entered))
         self.assertLess(factory.events.index(('exit', 0)),
                         factory.events.index(('enter', 1)))
         self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'failed'})
@@ -374,7 +374,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         run = make_run(self.root)
         factory = FakeACPFactory(
             [BIG_PICKLE, EXPECTED],
-            on_exit=lambda worker: setattr(run.gateway, 'requests', 1))
+            on_exit=lambda subagent: setattr(run.gateway, 'requests', 1))
         with mock.patch.object(server, 'OpenCode', factory):
             with self.assertRaisesRegex(ValueError, 'instead of'):
                 await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
@@ -391,7 +391,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
         self.assertEqual(len(factory.entered), 2)
         self.assertEqual(factory.prompts, [])
-        self.assertTrue(all(worker.stopped for worker in factory.entered))
+        self.assertTrue(all(subagent.stopped for subagent in factory.entered))
         self.assertEqual(run.state['model_recovery'], {'count': 1, 'outcome': 'failed'})
 
     async def test_same_saved_session_recovers_and_retains_prior_data(self):
@@ -401,7 +401,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         ])
         run = make_run(
             self.root, session='sess-old', usage=[{'input_tokens': 9}],
-            summary='prior summary', worker_test={'exit_code': 0, 'output': 'ok'},
+            summary='prior summary', subagent_test={'exit_code': 0, 'output': 'ok'},
             attempts=[{'dispatched_at': 0, 'finished_at': 1, 'status': 'ready_for_review'}])
         run.gateway.requests = 2
         run.gateway.records = settled_records(2)
@@ -429,7 +429,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.gateway.records, settled_records(2))
         self.assertEqual(run.state['usage'], [{'input_tokens': 9}, {'input_tokens': 3}])
         self.assertEqual(run.state['summary'], 'prior summary')
-        self.assertEqual(run.state['worker_test'], {'exit_code': 0, 'output': 'ok'})
+        self.assertEqual(run.state['subagent_test'], {'exit_code': 0, 'output': 'ok'})
         self.assertEqual(run.state['attempts'],
                          [{'dispatched_at': 0, 'finished_at': 1, 'status': 'ready_for_review'}])
 
@@ -446,7 +446,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await run.supervise(run.directory / 'profile', INSTRUCTION, EXPECTED)
         self.assertEqual(len(factory.entered), 2)
         self.assertEqual(factory.prompts, [])
-        self.assertTrue(all(worker.stopped for worker in factory.entered))
+        self.assertTrue(all(subagent.stopped for subagent in factory.entered))
         self.assertLess(factory.events.index(('exit', 0)),
                         factory.events.index(('enter', 1)))
         self.assertEqual(run.state['session'], 'sess-old')
@@ -484,7 +484,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 factory = FakeACPFactory([
                     BIG_PICKLE,
                     {'model': EXPECTED,
-                     'on_open': lambda worker, gateway=run.gateway: mutate(gateway)},
+                     'on_open': lambda subagent, gateway=run.gateway: mutate(gateway)},
                 ])
                 with mock.patch.object(server, 'OpenCode', factory):
                     with self.assertRaisesRegex(ValueError, 'instead of'):
@@ -492,7 +492,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                             run.directory / 'profile', INSTRUCTION, EXPECTED)
                 self.assertEqual(len(factory.entered), 2, name)
                 self.assertEqual(factory.prompts, [], name)
-                self.assertTrue(all(worker.stopped for worker in factory.entered), name)
+                self.assertTrue(all(subagent.stopped for subagent in factory.entered), name)
                 self.assertLess(factory.events.index(('exit', 0)),
                                 factory.events.index(('enter', 1)), name)
                 self.assertIsNone(run.state.get('session'), name)
@@ -547,7 +547,7 @@ class ModelRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(FakeWorkspace.agent_calls), 2)
         first, second = FakeWorkspace.agent_calls
         self.assertEqual(first[0], second[0])
-        self.assertEqual(first[1:3], ('worker-volume-1', 'profile-volume-1'))
+        self.assertEqual(first[1:3], ('subagent-volume-1', 'profile-volume-1'))
         self.assertEqual(first[1:3], second[1:3])
         self.assertEqual(first[3:], second[3:])
         self.assertEqual(first[5], 'broker-token')

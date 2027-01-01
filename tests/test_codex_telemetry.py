@@ -5,7 +5,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from worker_bridge.codex_telemetry import FIELDS, report, thread_usage
+from ordo_mentium.codex_telemetry import FIELDS, report, thread_usage
 
 
 def id_():

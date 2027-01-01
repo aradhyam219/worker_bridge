@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import worker_bridge.isolation as isolation
+import ordo_mentium.isolation as isolation
 
 
 class FakeDocker:
@@ -67,7 +67,7 @@ class VerifyMarkerRecoveryTests(unittest.TestCase):
             marker.finish(remove_file=False)
 
     def volume_name(self, number):
-        return f'worker-bridge-verify-{number:032x}'
+        return f'ordo-mentium-verify-{number:032x}'
 
     def marker_path(self, volume):
         return self.root / isolation.VERIFY_MARKER_DIRNAME / volume

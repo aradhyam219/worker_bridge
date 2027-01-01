@@ -70,7 +70,7 @@ def priced_codex(input_tokens, cached_tokens, output_tokens, reasoning_tokens, m
     }
 
 
-def priced_worker(cost):
+def priced_subagent(cost):
     return {
         "tokens": {
             "input_tokens": 300,
@@ -94,7 +94,7 @@ def priced_worker(cost):
     }
 
 
-def priced_pair(solo_model=PRICING_MODEL, bridge_model=PRICING_MODEL, settled=0.25):
+def priced_pair(solo_model=PRICING_MODEL, ordo_model=PRICING_MODEL, settled=0.25):
     solo = record(
         "solo",
         120,
@@ -103,19 +103,19 @@ def priced_pair(solo_model=PRICING_MODEL, bridge_model=PRICING_MODEL, settled=0.
         None,
         ["provider_cost_usd"],
     )
-    bridge = record(
-        "bridge",
+    ordo = record(
+        "ordo",
         180,
-        priced_codex(500000, 100000, 50000, 20000, bridge_model),
+        priced_codex(500000, 100000, 50000, 20000, ordo_model),
         settled,
         "openrouter",
         [],
-        priced_worker(settled),
+        priced_subagent(settled),
     )
-    return solo, bridge
+    return solo, ordo
 
 
-def record(arm, elapsed, codex, provider_cost, cost_source, missing, worker=None, corrections=0):
+def record(arm, elapsed, codex, provider_cost, cost_source, missing, subagent=None, corrections=0):
     return {
         "arm": arm,
         "prompt_sha256": PILOT.sha256_text(PILOT.PROMPTS[arm]),
@@ -128,7 +128,7 @@ def record(arm, elapsed, codex, provider_cost, cost_source, missing, worker=None
         "corrections": corrections,
         "failures": 1,
         "codex": codex,
-        "worker": worker,
+        "subagent": subagent,
         "provider_cost_usd": provider_cost,
         "cost_source": cost_source,
         "missing_metrics": missing,
@@ -138,20 +138,20 @@ def record(arm, elapsed, codex, provider_cost, cost_source, missing, worker=None
 class PromptTests(unittest.TestCase):
     def test_prompts_differ_only_by_delegation(self):
         self.assertTrue(PILOT.PROMPTS["solo"].startswith(PILOT.COMMON_PROMPT))
-        self.assertTrue(PILOT.PROMPTS["bridge"].startswith(PILOT.COMMON_PROMPT))
+        self.assertTrue(PILOT.PROMPTS["ordo"].startswith(PILOT.COMMON_PROMPT))
         solo_suffix = PILOT.PROMPTS["solo"][len(PILOT.COMMON_PROMPT):]
-        bridge_suffix = PILOT.PROMPTS["bridge"][len(PILOT.COMMON_PROMPT):]
+        ordo_suffix = PILOT.PROMPTS["ordo"][len(PILOT.COMMON_PROMPT):]
         self.assertEqual(solo_suffix, "\n\n" + PILOT.DELEGATION_SOLO + "\n")
-        self.assertEqual(bridge_suffix, "\n\n" + PILOT.DELEGATION_BRIDGE + "\n")
-        self.assertNotEqual(solo_suffix, bridge_suffix)
+        self.assertEqual(ordo_suffix, "\n\n" + PILOT.DELEGATION_ORDO + "\n")
+        self.assertNotEqual(solo_suffix, ordo_suffix)
         self.assertIn("Do not use native subagents", PILOT.PROMPTS["solo"])
-        self.assertIn("Do not use native subagents", PILOT.PROMPTS["bridge"])
+        self.assertIn("Do not use native subagents", PILOT.PROMPTS["ordo"])
 
     def test_document_reproduces_exact_prompts(self):
         document = (ROOT / "docs" / "PAIRED_BENCHMARK.md").read_text(encoding="utf-8")
         self.assertIn(PILOT.COMMON_PROMPT, document)
         self.assertIn(PILOT.DELEGATION_SOLO, document)
-        self.assertIn(PILOT.DELEGATION_BRIDGE, document)
+        self.assertIn(PILOT.DELEGATION_ORDO, document)
         self.assertIn(PILOT.TASK_TEXT.strip(), document)
 
 
@@ -198,7 +198,7 @@ class EvaluatorTests(unittest.TestCase):
 class RecordTests(unittest.TestCase):
     def test_good_pair_keeps_missing_cost_and_unlike_costs_separate(self):
         solo = record("solo", 120, codex_tokens(200, 40), None, None, ["provider_cost_usd"])
-        bridge_worker = {
+        ordo_subagent = {
             "tokens": {
                 "input_tokens": 300,
                 "cached_input_tokens": 100,
@@ -218,24 +218,24 @@ class RecordTests(unittest.TestCase):
             "unresolved_charges": 0,
             "reported_cost_usd": 0.25,
         }
-        bridge = record(
-            "bridge", 180, codex_tokens(500, 80), 0.25, "openrouter", [], bridge_worker, corrections=1
+        ordo = record(
+            "ordo", 180, codex_tokens(500, 80), 0.25, "openrouter", [], ordo_subagent, corrections=1
         )
         self.assertTrue(PILOT.validate_record(solo)["valid"])
-        self.assertTrue(PILOT.validate_record(bridge)["valid"])
-        summary = PILOT.summarize_pair(solo, bridge)
+        self.assertTrue(PILOT.validate_record(ordo)["valid"])
+        summary = PILOT.summarize_pair(solo, ordo)
         self.assertTrue(summary["prompt_parity"])
         self.assertTrue(summary["both_accepted"])
-        self.assertEqual(summary["comparisons_bridge_minus_solo"]["elapsed_seconds"], 60)
-        self.assertEqual(summary["comparisons_bridge_minus_solo"]["codex_tokens"]["input_tokens"], 300)
-        self.assertIsNone(summary["comparisons_bridge_minus_solo"]["provider_cost_usd"])
+        self.assertEqual(summary["comparisons_ordo_minus_solo"]["elapsed_seconds"], 60)
+        self.assertEqual(summary["comparisons_ordo_minus_solo"]["codex_tokens"]["input_tokens"], 300)
+        self.assertIsNone(summary["comparisons_ordo_minus_solo"]["provider_cost_usd"])
         self.assertIsNone(summary["solo_provider_cost_usd"])
-        self.assertEqual(summary["bridge_provider_cost_usd"], 0.25)
+        self.assertEqual(summary["ordo_provider_cost_usd"], 0.25)
         self.assertIn("provider_cost_usd", summary["missing_metrics"])
 
     def test_bad_record_is_invalid_and_missing_values_stay_missing(self):
         solo = record("solo", None, None, None, None, ["provider_cost_usd", "codex_tokens"])
-        bridge = record("bridge", 90, codex_tokens(100, 10), 0.1, "openrouter", [])
+        ordo = record("ordo", 90, codex_tokens(100, 10), 0.1, "openrouter", [])
         broken = copy.deepcopy(solo)
         broken["fresh_session"] = False
         broken["native_subagents_used"] = True
@@ -247,50 +247,50 @@ class RecordTests(unittest.TestCase):
         self.assertTrue(any("fresh_session" in issue for issue in check["issues"]))
         self.assertTrue(any("native_subagents" in issue for issue in check["issues"]))
         self.assertTrue(any("prompt_sha256" in issue for issue in check["issues"]))
-        summary = PILOT.summarize_pair(broken, bridge)
-        self.assertIsNone(summary["comparisons_bridge_minus_solo"]["elapsed_seconds"])
-        self.assertIsNone(summary["comparisons_bridge_minus_solo"]["codex_tokens"]["input_tokens"])
+        summary = PILOT.summarize_pair(broken, ordo)
+        self.assertIsNone(summary["comparisons_ordo_minus_solo"]["elapsed_seconds"])
+        self.assertIsNone(summary["comparisons_ordo_minus_solo"]["codex_tokens"]["input_tokens"])
         self.assertFalse(summary["both_accepted"])
         self.assertTrue(any("saving claim" in note for note in summary["notes"]))
 
 
 class PricingTests(unittest.TestCase):
     def test_valid_priced_pair_reports_equivalents_settled_and_net_savings(self):
-        solo, bridge = priced_pair()
-        summary = PILOT.summarize_pair(solo, bridge, pricing_snapshot())
+        solo, ordo = priced_pair()
+        summary = PILOT.summarize_pair(solo, ordo, pricing_snapshot())
         api = summary["api_equivalent"]
         self.assertTrue(api["valid"])
         self.assertTrue(api["savings_claim_valid"])
         self.assertEqual(api["status"], "valid")
         self.assertEqual(api["pricing"]["model"], PRICING_MODEL)
         self.assertEqual(api["solo_model"], PRICING_MODEL)
-        self.assertEqual(api["bridge_supervisor_model"], PRICING_MODEL)
+        self.assertEqual(api["ordo_supervisor_model"], PRICING_MODEL)
         self.assertEqual(api["solo_api_equivalent_usd"], "2.7")
-        self.assertEqual(api["bridge_supervisor_api_equivalent_usd"], "1.35")
+        self.assertEqual(api["ordo_supervisor_api_equivalent_usd"], "1.35")
         self.assertEqual(api["gross_codex_savings_usd"], "1.35")
-        self.assertEqual(api["bridge_settled_openrouter_usd"], "0.25")
-        self.assertEqual(api["bridge_combined_usd"], "1.6")
+        self.assertEqual(api["ordo_settled_openrouter_usd"], "0.25")
+        self.assertEqual(api["ordo_combined_usd"], "1.6")
         self.assertEqual(api["net_savings_usd"], "1.1")
         self.assertEqual(api["net_savings_percent_vs_solo"], "40.740741")
 
     def test_swapped_arm_order_fails_closed(self):
-        solo, bridge = priced_pair()
-        api = PILOT.summarize_pair(bridge, solo, pricing_snapshot())["api_equivalent"]
+        solo, ordo = priced_pair()
+        api = PILOT.summarize_pair(ordo, solo, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
         self.assertIsNone(api["net_savings_usd"])
-        self.assertTrue(any("solo then bridge" in issue for issue in api["issues"]))
+        self.assertTrue(any("solo then ordo" in issue for issue in api["issues"]))
 
     def test_wrong_pricing_source_url_fails_closed(self):
-        solo, bridge = priced_pair()
+        solo, ordo = priced_pair()
         pricing = pricing_snapshot(source_url="https://example.com/pricing")
-        api = PILOT.summarize_pair(solo, bridge, pricing)["api_equivalent"]
+        api = PILOT.summarize_pair(solo, ordo, pricing)["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
         self.assertIsNone(api["solo_api_equivalent_usd"])
         self.assertIsNone(api["net_savings_usd"])
 
     def test_unpriced_legacy_pair_has_no_saving_claim(self):
-        solo, bridge = priced_pair()
-        summary = PILOT.summarize_pair(solo, bridge)
+        solo, ordo = priced_pair()
+        summary = PILOT.summarize_pair(solo, ordo)
         api = summary["api_equivalent"]
         self.assertEqual(api["status"], "not_supplied")
         self.assertFalse(api["savings_claim_valid"])
@@ -298,14 +298,14 @@ class PricingTests(unittest.TestCase):
         self.assertIsNone(api["solo_api_equivalent_usd"])
         self.assertIsNone(api["gross_codex_savings_usd"])
         self.assertIsNone(api["net_savings_usd"])
-        self.assertEqual(summary["bridge_provider_cost_usd"], 0.25)
+        self.assertEqual(summary["ordo_provider_cost_usd"], 0.25)
 
     def test_model_mismatch_fails_closed(self):
-        solo, bridge = priced_pair(bridge_model="synthetic-model-2")
-        api = PILOT.summarize_pair(solo, bridge, pricing_snapshot())["api_equivalent"]
+        solo, ordo = priced_pair(ordo_model="synthetic-model-2")
+        api = PILOT.summarize_pair(solo, ordo, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
-        self.assertIsNone(api["bridge_supervisor_api_equivalent_usd"])
-        self.assertIsNone(api["bridge_combined_usd"])
+        self.assertIsNone(api["ordo_supervisor_api_equivalent_usd"])
+        self.assertIsNone(api["ordo_combined_usd"])
         self.assertIsNone(api["net_savings_usd"])
         self.assertTrue(any("does not match" in issue for issue in api["issues"]))
 
@@ -317,21 +317,21 @@ class PricingTests(unittest.TestCase):
                 normalized, issues = PILOT.validate_pricing(pricing)
                 self.assertIsNone(normalized)
                 self.assertTrue(issues)
-        solo, bridge = priced_pair()
-        api = PILOT.summarize_pair(solo, bridge, pricing_snapshot(cached_input_usd_per_million_tokens="-0.5"))["api_equivalent"]
+        solo, ordo = priced_pair()
+        api = PILOT.summarize_pair(solo, ordo, pricing_snapshot(cached_input_usd_per_million_tokens="-0.5"))["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
         self.assertIsNone(api["solo_api_equivalent_usd"])
         self.assertIsNone(api["net_savings_usd"])
 
-    def test_missing_model_or_incomplete_worker_cost_blocks_comparison(self):
-        for missing in ("model", "worker_cost"):
+    def test_missing_model_or_incomplete_subagent_cost_blocks_comparison(self):
+        for missing in ("model", "subagent_cost"):
             with self.subTest(missing=missing):
-                solo, bridge = priced_pair()
+                solo, ordo = priced_pair()
                 if missing == "model":
                     del solo["codex"]["model"]
                 else:
-                    bridge["missing_metrics"].append("provider_cost_usd")
-                api = PILOT.summarize_pair(solo, bridge, pricing_snapshot())["api_equivalent"]
+                    ordo["missing_metrics"].append("provider_cost_usd")
+                api = PILOT.summarize_pair(solo, ordo, pricing_snapshot())["api_equivalent"]
                 self.assertFalse(api["valid"])
                 self.assertIsNone(api["net_savings_usd"])
 
@@ -344,67 +344,67 @@ class PricingTests(unittest.TestCase):
                 self.assertIsNone(normalized)
                 self.assertTrue(issues)
 
-    def test_unresolved_or_missing_worker_spend_fails_closed(self):
-        solo, bridge = priced_pair()
-        unresolved = copy.deepcopy(bridge)
-        unresolved["worker"]["unresolved_charges"] = 1
+    def test_unresolved_or_missing_subagent_spend_fails_closed(self):
+        solo, ordo = priced_pair()
+        unresolved = copy.deepcopy(ordo)
+        unresolved["subagent"]["unresolved_charges"] = 1
         api = PILOT.summarize_pair(solo, unresolved, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
-        self.assertIsNone(api["bridge_combined_usd"])
+        self.assertIsNone(api["ordo_combined_usd"])
         self.assertIsNone(api["net_savings_usd"])
-        missing_spend = copy.deepcopy(bridge)
+        missing_spend = copy.deepcopy(ordo)
         missing_spend["provider_cost_usd"] = None
         missing_spend["missing_metrics"] = ["provider_cost_usd"]
         api = PILOT.summarize_pair(solo, missing_spend, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
-        self.assertIsNone(api["bridge_settled_openrouter_usd"])
+        self.assertIsNone(api["ordo_settled_openrouter_usd"])
         self.assertIsNone(api["net_savings_usd"])
-        unsettled = copy.deepcopy(bridge)
-        unsettled["worker"]["missing_cost"] = 1
+        unsettled = copy.deepcopy(ordo)
+        unsettled["subagent"]["missing_cost"] = 1
         api = PILOT.summarize_pair(solo, unsettled, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
-        self.assertIsNone(api["bridge_settled_openrouter_usd"])
-        mismatched = copy.deepcopy(bridge)
-        mismatched["worker"]["reported_cost_usd"] = 0.99
+        self.assertIsNone(api["ordo_settled_openrouter_usd"])
+        mismatched = copy.deepcopy(ordo)
+        mismatched["subagent"]["reported_cost_usd"] = 0.99
         api = PILOT.summarize_pair(solo, mismatched, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
-        self.assertIsNone(api["bridge_settled_openrouter_usd"])
+        self.assertIsNone(api["ordo_settled_openrouter_usd"])
         self.assertEqual(api["gross_codex_savings_usd"], "1.35")
 
     def test_impossible_and_incomplete_tokens_fail_closed(self):
-        solo, bridge = priced_pair()
+        solo, ordo = priced_pair()
         impossible = copy.deepcopy(solo)
         impossible["codex"]["cached_input_tokens"] = 2000000
-        api = PILOT.summarize_pair(impossible, bridge, pricing_snapshot())["api_equivalent"]
+        api = PILOT.summarize_pair(impossible, ordo, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
         self.assertIsNone(api["solo_api_equivalent_usd"])
         self.assertIsNone(api["net_savings_usd"])
         incomplete = copy.deepcopy(solo)
         incomplete["codex"]["output_tokens"] = None
         incomplete["missing_metrics"] = ["provider_cost_usd", "output_tokens"]
-        api = PILOT.summarize_pair(incomplete, bridge, pricing_snapshot())["api_equivalent"]
+        api = PILOT.summarize_pair(incomplete, ordo, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
         self.assertIsNone(api["net_savings_usd"])
 
     def test_failed_acceptance_blocks_saving_claim(self):
-        solo, bridge = priced_pair()
-        bridge["acceptance_passed"] = False
-        api = PILOT.summarize_pair(solo, bridge, pricing_snapshot())["api_equivalent"]
+        solo, ordo = priced_pair()
+        ordo["acceptance_passed"] = False
+        api = PILOT.summarize_pair(solo, ordo, pricing_snapshot())["api_equivalent"]
         self.assertFalse(api["savings_claim_valid"])
         self.assertIsNone(api["net_savings_usd"])
         self.assertEqual(api["solo_api_equivalent_usd"], "2.7")
 
     def test_cli_summarize_with_pricing_snapshot(self):
-        solo, bridge = priced_pair()
+        solo, ordo = priced_pair()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "solo.json").write_text(json.dumps(solo), encoding="utf-8")
-            (root / "bridge.json").write_text(json.dumps(bridge), encoding="utf-8")
+            (root / "ordo.json").write_text(json.dumps(ordo), encoding="utf-8")
             (root / "pricing.json").write_text(json.dumps(pricing_snapshot()), encoding="utf-8")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 code = PILOT.main(
-                    ["summarize", str(root / "solo.json"), str(root / "bridge.json"), "--pricing", str(root / "pricing.json")]
+                    ["summarize", str(root / "solo.json"), str(root / "ordo.json"), "--pricing", str(root / "pricing.json")]
                 )
             self.assertEqual(code, 0)
             summary = json.loads(output.getvalue())

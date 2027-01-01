@@ -2,20 +2,20 @@ import json
 from types import SimpleNamespace
 import unittest
 
-from worker_bridge import reporting
+from ordo_mentium import reporting
 
 
 def make_run(state=None, running=False, verification=None):
     merged = {'status': 'ready_for_review'}
     merged.update(state or {})
     return SimpleNamespace(
-        worker_id='a' * 32, running=running,
+        subagent_id='a' * 32, running=running,
         verification_job=(SimpleNamespace(result=verification) if verification is not None else None),
         state=merged)
 
 
 def compact(state=None, accounting=None, **kwargs):
-    return reporting.compact_worker(make_run(state, **kwargs), accounting)
+    return reporting.compact_subagent(make_run(state, **kwargs), accounting)
 
 
 CLEAN = {'requests': 2, 'reported_cost_usd': 0.3, 'missing_cost': 0,
@@ -24,7 +24,7 @@ CLEAN = {'requests': 2, 'reported_cost_usd': 0.3, 'missing_cost': 0,
 
 class SuccessContract(unittest.TestCase):
     def test_plain_success_row_is_unchanged(self):
-        self.assertEqual(compact(), {'worker_id': 'a' * 32, 'status': 'ready_for_review'})
+        self.assertEqual(compact(), {'subagent_id': 'a' * 32, 'status': 'ready_for_review'})
         row = compact(
             {'verification': {'status': 'passed', 'passed': True}},
             dict(CLEAN))
@@ -49,13 +49,13 @@ class SuccessContract(unittest.TestCase):
     def test_existing_progress_and_allowance_contract(self):
         row = compact({'status': 'running', 'progress': '  Working  ', 'request_limit': 10},
                       {'requests': 3})
-        self.assertEqual(row['worker_id'], 'a' * 32)
+        self.assertEqual(row['subagent_id'], 'a' * 32)
         # SimpleNamespace fixture above has no running attribute semantics issue:
         # state says running but the run object is stopped, so use a live run.
-        live = SimpleNamespace(worker_id='a' * 32, running=True, verification_job=None,
+        live = SimpleNamespace(subagent_id='a' * 32, running=True, verification_job=None,
                                state={'status': 'running', 'progress': '  Working  ',
                                       'request_limit': 10})
-        row = reporting.compact_worker(live, {'requests': 3})
+        row = reporting.compact_subagent(live, {'requests': 3})
         self.assertEqual(row['progress'], 'Working')
         self.assertEqual(row['accounting'], {'requests': 3})
         self.assertEqual(row['requests_remaining'], 7)
@@ -71,21 +71,21 @@ class RecoveryGuidance(unittest.TestCase):
         self.assertNotIn('discard', action)
         self.assertNotIn('delete', action)
 
-    def test_export_pending_only_for_stopped_isolated_worker(self):
+    def test_export_pending_only_for_stopped_isolated_subagent(self):
         state = {'execution': 'isolated', 'export_pending': True,
                  'export_error': 'docker unavailable', 'agent_outcome': 'ready_for_review'}
         row = compact(state)
         self.assert_guidance(row, 'export_pending', 'supervisor', 'retry_export_then_review_candidate')
         self.assertEqual(row['agent_outcome'], 'ready_for_review')
         live = make_run(state, running=True)
-        running_row = reporting.compact_worker(live, None)
+        running_row = reporting.compact_subagent(live, None)
         self.assertTrue(running_row['export_pending'])
         self.assertNotIn('recovery', running_row)
         discarded = compact(dict(state, discarded_unexported=True))
         self.assertNotIn('recovery', discarded)
 
     def test_unresolved_billing_blocks_replay_and_beats_cancel(self):
-        # Billing evidence is the accounting dict passed to compact_worker.
+        # Billing evidence is the accounting dict passed to compact_subagent.
         accounting = dict(CLEAN, unresolved_charges=1, missing_cost=1)
         row = compact({'status': 'cancelled', 'reason': 'replay this now'}, accounting)
         self.assert_guidance(row, 'unresolved_billing', 'supervisor',
@@ -98,7 +98,7 @@ class RecoveryGuidance(unittest.TestCase):
         # must not distract routine waits with recovery guidance.
         live = make_run({'status': 'running', 'progress': 'Reading the changed module'},
                         running=True)
-        row = reporting.compact_worker(live, accounting)
+        row = reporting.compact_subagent(live, accounting)
         self.assertNotIn('recovery', row)
         self.assertEqual(row['accounting']['unresolved_charges'], 1)
 
@@ -113,7 +113,7 @@ class RecoveryGuidance(unittest.TestCase):
                 row = compact({'status': 'failed', 'reason': reason})
                 self.assert_guidance(row, 'unknown_error', 'supervisor',
                                      'inspect_detailed_state_before_deciding')
-        row = compact({'status': 'needs_attention', 'attention': 'Worker asks a question'})
+        row = compact({'status': 'needs_attention', 'attention': 'Subagent asks a question'})
         self.assert_guidance(row, 'needs_attention', 'supervisor', 'review_attention_before_deciding')
 
     def test_provider_429_requires_wired_integer_status(self):
@@ -127,7 +127,7 @@ class RecoveryGuidance(unittest.TestCase):
                       {'status': 'failed', 'provider_http_status': '429'},
                       {'status': 'failed', 'provider_http_status': 503},
                       {'status': 'failed',
-                       'provider_error': 'OpenRouter rejected the worker request (HTTP 429)'}):
+                       'provider_error': 'OpenRouter rejected the subagent request (HTTP 429)'}):
             with self.subTest(state=state):
                 row = compact(state)
                 self.assert_guidance(row, 'unknown_error', 'supervisor',
@@ -163,34 +163,34 @@ class RecoveryGuidance(unittest.TestCase):
         self.assert_guidance(row, 'limit_exhausted', 'supervisor',
                              'adjust_allowance_or_review_partial_work')
 
-    def test_verification_test_failure_is_worker_correction(self):
+    def test_verification_test_failure_is_subagent_correction(self):
         verification = {'status': 'failed', 'passed': False, 'checks': [
             {'argv': ['python', '-m', 'unittest'], 'passed': False, 'exit_code': 1,
              'output': 'SECRET_LOG', 'check': {'kind': 'unittest', 'passed': False,
              'counts': {'run': 3, 'passed': 2, 'failed': 1, 'errors': 0, 'skipped': 0}}}]}
         row = compact({'verification': verification})
-        self.assert_guidance(row, 'test_failure', 'worker', 'send_correction_and_rerun_checks')
+        self.assert_guidance(row, 'test_failure', 'subagent', 'send_correction_and_rerun_checks')
         # Compact verification stays the bounded two-field summary.
         self.assertEqual(row['verification'], {'status': 'failed', 'passed': False})
         self.assertNotIn('SECRET_LOG', json.dumps(row))
         script = {'status': 'failed', 'passed': False, 'checks': [
             {'passed': False, 'exit_code': 2, 'check': {'kind': 'script', 'passed': False}}]}
         row = compact({'verification': script})
-        self.assert_guidance(row, 'test_failure', 'worker', 'send_correction_and_rerun_checks')
+        self.assert_guidance(row, 'test_failure', 'subagent', 'send_correction_and_rerun_checks')
         # A failed check with a structured (integer) nonzero exit is a
         # correction even without trusted-runner counts.
         bare = {'status': 'failed', 'passed': False, 'checks': [
             {'passed': False, 'exit_code': 1}]}
         row = compact({'verification': bare})
-        self.assert_guidance(row, 'test_failure', 'worker', 'send_correction_and_rerun_checks')
+        self.assert_guidance(row, 'test_failure', 'subagent', 'send_correction_and_rerun_checks')
         violations = {'status': 'failed', 'passed': False, 'checks': [
             {'passed': False, 'exit_code': 1, 'check': {'kind': 'pytest', 'passed': False,
              'counts': {'run': 1, 'passed': 0, 'failed': 0, 'errors': 0},
              'violations': [{'module': 'x'}]}}]}
         row = compact({'verification': violations})
-        self.assert_guidance(row, 'test_failure', 'worker', 'send_correction_and_rerun_checks')
+        self.assert_guidance(row, 'test_failure', 'subagent', 'send_correction_and_rerun_checks')
 
-    def test_verification_infra_failure_is_supervisor_not_worker(self):
+    def test_verification_infra_failure_is_supervisor_not_subagent(self):
         cases = [
             # Exception/timeout before any check evidence was recorded.
             {'status': 'failed', 'passed': False, 'reason': 'verification timed out', 'checks': []},

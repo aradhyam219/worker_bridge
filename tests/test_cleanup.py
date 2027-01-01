@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import cleanup, integration, project
-from worker_bridge.fixture import git
+from ordo_mentium import cleanup, integration, project
+from ordo_mentium.fixture import git
 
 
 class CleanupTest(unittest.TestCase):
@@ -43,11 +43,11 @@ class CleanupTest(unittest.TestCase):
         self.supervisor_id = 'supervisor-' + Path(self.supervisor['checkout']).parent.name.split('-', 1)[1]
         self._seq = 0
 
-    def worker(self, status='accepted', **extra):
+    def subagent(self, status='accepted', **extra):
         self._seq += 1
-        worker_id = f'{self._seq:032x}'
-        base, checkout = project.checkout_project(self.root, worker_id, self.head)
-        directory = self.runs / worker_id
+        subagent_id = f'{self._seq:032x}'
+        base, checkout = project.checkout_project(self.root, subagent_id, self.head)
+        directory = self.runs / subagent_id
         directory.mkdir()
         ledger = [{'generation': 'gen-1', 'usage': {'cost': 0.5}}]
         state = {'target': 'project', 'status': status, 'supervisor': 'owner-1',
@@ -59,7 +59,7 @@ class CleanupTest(unittest.TestCase):
         integration.save(directory / 'status.json', state)
         (directory / 'usage.json').write_text(json.dumps(ledger), encoding='utf-8')
         (directory / 'request-count.txt').write_text('1', encoding='utf-8')
-        return worker_id, checkout
+        return subagent_id, checkout
 
     def plan(self):
         return cleanup.preview(self.root, runs_dir=self.runs, worktrees_root=self.worktrees)
@@ -83,25 +83,25 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_preview_then_apply_removes_only_worktrees(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         plan = self.plan()
-        self.assertEqual(set(self.eligible_ids(plan)), {self.supervisor_id, f'worker-{worker_id}'})
+        self.assertEqual(set(self.eligible_ids(plan)), {self.supervisor_id, f'subagent-{subagent_id}'})
         self.assertTrue(Path(self.supervisor['checkout']).is_dir())
         self.assertTrue(checkout.is_dir())
         with self.assertRaises(cleanup.CleanupError):
             self.apply()
         result = self.apply(digest=plan['digest'])
-        self.assertEqual(set(result['removed']), {self.supervisor_id, f'worker-{worker_id}'})
+        self.assertEqual(set(result['removed']), {self.supervisor_id, f'subagent-{subagent_id}'})
         self.assertFalse(Path(self.supervisor['checkout']).exists())
         self.assertFalse(checkout.exists())
         self.assertTrue(self.root.is_dir())
-        self.assertTrue((self.runs / worker_id / 'status.json').is_file())
-        self.assertTrue((self.runs / worker_id / 'usage.json').is_file())
+        self.assertTrue((self.runs / subagent_id / 'status.json').is_file())
+        self.assertTrue((self.runs / subagent_id / 'usage.json').is_file())
         self.assertTrue(self.supervisor_file.is_file())
         self.assertEqual(git(self.root, 'rev-parse', self.supervisor['branch']), self.head)
 
     def test_apply_by_exact_ids_and_wrong_ids(self):
-        worker_id, checkout = self.worker(status='cancelled')
+        subagent_id, checkout = self.subagent(status='cancelled')
         ids = sorted(self.eligible_ids())
         with self.assertRaises(cleanup.CleanupError):
             self.apply(ids=[ids[0]])
@@ -110,9 +110,9 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(sorted(result['removed']), ids)
         self.assertFalse(checkout.exists())
 
-    def test_dirty_untracked_and_ignored_files_block_worker(self):
-        worker_id, checkout = self.worker(status='failed')
-        candidate = f'worker-{worker_id}'
+    def test_dirty_untracked_and_ignored_files_block_subagent(self):
+        subagent_id, checkout = self.subagent(status='failed')
+        candidate = f'subagent-{subagent_id}'
         (checkout / 'new.txt').write_text('x\n', encoding='utf-8')
         plan = self.plan()
         self.assertIn(candidate, [row['id'] for row in plan['blocked']])
@@ -136,7 +136,7 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue(checkout.is_dir())
 
     def test_stale_preview_after_change_refuses(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         plan = self.plan()
         (checkout / 'app.txt').write_text('changed\n', encoding='utf-8')
         with self.assertRaises(cleanup.CleanupError):
@@ -144,53 +144,53 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue(checkout.is_dir())
         self.assertTrue(Path(self.supervisor['checkout']).is_dir())
 
-    def test_active_and_unfinal_worker_blocked(self):
+    def test_active_and_unfinal_subagent_blocked(self):
         for status in ('running', 'needs_attention', 'ready_for_review'):
-            worker_id, checkout = self.worker(status=status)
-            candidate = f'worker-{worker_id}'
+            subagent_id, checkout = self.subagent(status=status)
+            candidate = f'subagent-{subagent_id}'
             self.assertIsNotNone(self.blocked(candidate))
             shutil.rmtree(checkout)
             git(self.root, 'worktree', 'prune')
 
     def test_open_supervisor_and_pending_blocked(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         open_state = integration.load(self.supervisor_file)
         open_state['closed'] = False
         integration.save(self.supervisor_file, open_state)
         self.assertIsNotNone(self.blocked(self.supervisor_id))
         closed = integration.load(self.supervisor_file)
         closed['closed'] = True
-        closed['pending'] = {'worker_id': worker_id, 'sha256': 'a' * 64, 'status': 'staged', 'base': self.head, 'commands': [], 'verification': None}
+        closed['pending'] = {'subagent_id': subagent_id, 'sha256': 'a' * 64, 'status': 'staged', 'base': self.head, 'commands': [], 'verification': None}
         integration.save(self.supervisor_file, closed)
         self.assertIsNotNone(self.blocked(self.supervisor_id))
-        self.assertIsNotNone(self.blocked(f'worker-{worker_id}'))
+        self.assertIsNotNone(self.blocked(f'subagent-{subagent_id}'))
 
-    def test_unpromoted_supervisor_and_worker_head_preserved(self):
+    def test_unpromoted_supervisor_and_subagent_head_preserved(self):
         unpromoted = integration.load(self.supervisor_file)
-        unpromoted['integrated'] = [{'commit': self.head, 'worker_id': 'f' * 32}]
+        unpromoted['integrated'] = [{'commit': self.head, 'subagent_id': 'f' * 32}]
         integration.save(self.supervisor_file, unpromoted)
         row = self.blocked(self.supervisor_id)
         self.assertTrue(any('unpromoted' in item for item in row['blockers']))
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         (checkout / 'direct.txt').write_text('direct\n', encoding='utf-8')
         git(checkout, 'add', '--', 'direct.txt')
-        git(checkout, 'commit', '-qm', 'direct worker commit')
-        row = self.blocked(f'worker-{worker_id}')
+        git(checkout, 'commit', '-qm', 'direct subagent commit')
+        row = self.blocked(f'subagent-{subagent_id}')
         self.assertTrue(any('unpromoted' in item for item in row['blockers']))
 
-    def test_worker_missing_base_blocked_even_when_clean(self):
-        worker_id, checkout = self.worker()
-        state_file = self.runs / worker_id / 'status.json'
+    def test_subagent_missing_base_blocked_even_when_clean(self):
+        subagent_id, checkout = self.subagent()
+        state_file = self.runs / subagent_id / 'status.json'
         state = json.loads(state_file.read_text(encoding='utf-8'))
         state.pop('base', None)
         integration.save(state_file, state)
-        row = self.blocked(f'worker-{worker_id}')
+        row = self.blocked(f'subagent-{subagent_id}')
         self.assertIsNotNone(row)
         self.assertTrue(any('base' in item for item in row['blockers']))
         self.assertTrue(checkout.is_dir())
 
     def test_partial_failure_reports_removed_and_preserves_rest(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         plan = self.plan()
         real_git = cleanup.git
         supervisor_checkout = Path(self.supervisor['checkout'])
@@ -210,7 +210,7 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue((checkout / 'app.txt').is_file())
 
     def test_active_lock_symlink_refused(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         plan = self.plan()
         target = self.base / 'lock-target.txt'
         target.write_text('keep\n', encoding='utf-8')
@@ -224,13 +224,13 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue(checkout.is_dir())
         self.assertTrue(Path(self.supervisor['checkout']).is_dir())
 
-    def test_worker_record_dir_symlink_fails_closed(self):
-        worker_id, checkout = self.worker()
+    def test_subagent_record_dir_symlink_fails_closed(self):
+        subagent_id, checkout = self.subagent()
         elsewhere = self.base / 'elsewhere'
         elsewhere.mkdir()
-        (self.runs / worker_id).rename(elsewhere / worker_id)
+        (self.runs / subagent_id).rename(elsewhere / subagent_id)
         try:
-            (self.runs / worker_id).symlink_to(elsewhere / worker_id)
+            (self.runs / subagent_id).symlink_to(elsewhere / subagent_id)
         except (OSError, NotImplementedError):
             self.skipTest('symlinks unavailable')
         plan = self.plan()
@@ -238,49 +238,49 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(plan['eligible'], [])
         self.assertTrue(checkout.is_dir())
 
-    def test_unexported_worker_blocked(self):
-        worker_id, checkout = self.worker(status='cancelled', export_pending=True)
-        self.assertIsNotNone(self.blocked(f'worker-{worker_id}'))
+    def test_unexported_subagent_blocked(self):
+        subagent_id, checkout = self.subagent(status='cancelled', export_pending=True)
+        self.assertIsNotNone(self.blocked(f'subagent-{subagent_id}'))
         self.assertTrue(checkout.is_dir())
 
     def test_malicious_record_path_and_project_never_eligible(self):
-        worker_id, checkout = self.worker()
-        state_file = self.runs / worker_id / 'status.json'
+        subagent_id, checkout = self.subagent()
+        state_file = self.runs / subagent_id / 'status.json'
         state = json.loads(state_file.read_text(encoding='utf-8'))
         state['checkout'] = str(self.root)
         integration.save(state_file, state)
         plan = self.plan()
-        self.assertNotIn(f'worker-{worker_id}', self.eligible_ids(plan))
+        self.assertNotIn(f'subagent-{subagent_id}', self.eligible_ids(plan))
         self.assertTrue(self.root.is_dir())
         self.assertTrue(checkout.is_dir())
 
     def test_traversal_record_path_blocked(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         parent = checkout.parent.name
-        state_file = self.runs / worker_id / 'status.json'
+        state_file = self.runs / subagent_id / 'status.json'
         state = json.loads(state_file.read_text(encoding='utf-8'))
         state['checkout'] = str(self.worktrees / 'x' / '..' / parent / self.root.name)
         integration.save(state_file, state)
         plan = self.plan()
-        self.assertNotIn(f'worker-{worker_id}', self.eligible_ids(plan))
+        self.assertNotIn(f'subagent-{subagent_id}', self.eligible_ids(plan))
         self.assertTrue(checkout.is_dir())
 
     def test_symlink_inside_worktree_blocked(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         target = checkout / 'app.txt'
         link = checkout / 'link.txt'
         try:
             link.symlink_to(target)
         except (OSError, NotImplementedError):
             self.skipTest('symlinks unavailable')
-        row = self.blocked(f'worker-{worker_id}')
+        row = self.blocked(f'subagent-{subagent_id}')
         self.assertIsNotNone(row)
         self.assertTrue(any('link' in item or 'dirty' in item for item in row['blockers']))
 
     @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junctions require Windows')
     def test_junction_inside_worktree_blocks_cleanup_and_preserves_external(self):
-        worker_id, checkout = self.worker()
-        candidate = f'worker-{worker_id}'
+        subagent_id, checkout = self.subagent()
+        candidate = f'subagent-{subagent_id}'
         stale_plan = self.plan()
         self.assertIn(candidate, self.eligible_ids(stale_plan))
         external = self.base / 'external-target'
@@ -304,16 +304,16 @@ class CleanupTest(unittest.TestCase):
 
     def test_orphan_worktree_blocked(self):
         orphan_id = 'e' * 32
-        orphan = self.worktrees / f'worker-{orphan_id}' / self.root.name
+        orphan = self.worktrees / f'subagent-{orphan_id}' / self.root.name
         orphan.parent.mkdir(parents=True)
         git(self.root, 'worktree', 'add', '--detach', str(orphan), self.head)
-        row = self.blocked(f'worker-{orphan_id}')
+        row = self.blocked(f'subagent-{orphan_id}')
         self.assertIsNotNone(row)
         self.assertTrue(orphan.is_dir())
 
     def test_damaged_record_fails_closed(self):
-        worker_id, checkout = self.worker()
-        (self.runs / worker_id / 'status.json').write_bytes(b'broken')
+        subagent_id, checkout = self.subagent()
+        (self.runs / subagent_id / 'status.json').write_bytes(b'broken')
         plan = self.plan()
         self.assertTrue(plan['damaged'])
         self.assertEqual(plan['eligible'], [])
@@ -322,7 +322,7 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue(checkout.is_dir())
 
     def test_journal_present_blocks_all(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         (self.runs / 'transfer-journal.json').write_text('{}\n', encoding='utf-8')
         plan = self.plan()
         self.assertEqual(plan['eligible'], [])
@@ -330,21 +330,21 @@ class CleanupTest(unittest.TestCase):
 
     def test_isolated_clone_blocked(self):
         self._seq += 1
-        worker_id = f'{self._seq:032x}'
-        _, checkout = project.checkout_project(self.root, worker_id, self.head, isolated=True)
-        directory = self.runs / worker_id
+        subagent_id = f'{self._seq:032x}'
+        _, checkout = project.checkout_project(self.root, subagent_id, self.head, isolated=True)
+        directory = self.runs / subagent_id
         directory.mkdir()
         state = {'target': 'project', 'status': 'accepted', 'supervisor': 'owner-1', 'backend': 'live',
                  'base': self.head, 'checkout': str(checkout), 'usage': [], 'execution': 'isolated'}
         integration.save(directory / 'status.json', state)
         (directory / 'usage.json').write_text('[]', encoding='utf-8')
-        row = self.blocked(f'worker-{worker_id}')
+        row = self.blocked(f'subagent-{subagent_id}')
         self.assertIsNotNone(row)
         self.assertTrue(checkout.is_dir())
 
     def test_active_lock_blocks_apply(self):
-        from worker_bridge.host import lock
-        worker_id, checkout = self.worker()
+        from ordo_mentium.host import lock
+        subagent_id, checkout = self.subagent()
         plan = self.plan()
         stream = (self.runs / 'active.lock').open('a+b')
         self.addCleanup(stream.close)
@@ -354,7 +354,7 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue(checkout.is_dir())
 
     def test_cli_preview_default_and_apply(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         out = io.StringIO()
         with redirect_stdout(out):
             code = cleanup.main([str(self.root)], runs_dir=self.runs, worktrees_root=self.worktrees)
@@ -368,22 +368,22 @@ class CleanupTest(unittest.TestCase):
         self.assertFalse(checkout.exists())
 
     def test_cli_dispatch_preview(self):
-        from worker_bridge import cli
-        worker_id, checkout = self.worker()
+        from ordo_mentium import cli
+        subagent_id, checkout = self.subagent()
         _, key = project.identify(self.root)
         runtime = self.base / 'runtime'
         expected_runs = runtime / 'projects' / key / 'runs'
         expected_runs.parent.mkdir(parents=True)
         self.runs.rename(expected_runs)
         out = io.StringIO()
-        with patch.object(cleanup, 'RUNTIME', runtime), patch.object(sys, 'argv', ['worker-bridge', 'cleanup', str(self.root)]), redirect_stdout(out):
+        with patch.object(cleanup, 'RUNTIME', runtime), patch.object(sys, 'argv', ['ordo-mentium', 'cleanup', str(self.root)]), redirect_stdout(out):
             self.assertEqual(cli.main(), 0)
         plan = json.loads(out.getvalue())
-        self.assertIn(f'worker-{worker_id}', [row['id'] for row in plan['eligible']])
+        self.assertIn(f'subagent-{subagent_id}', [row['id'] for row in plan['eligible']])
         self.assertTrue(checkout.is_dir())
 
     def test_cli_apply_without_binding_fails(self):
-        worker_id, checkout = self.worker()
+        subagent_id, checkout = self.subagent()
         err = io.StringIO()
         with redirect_stderr(err):
             code = cleanup.main([str(self.root), '--apply'], runs_dir=self.runs, worktrees_root=self.worktrees)

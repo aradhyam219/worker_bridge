@@ -1,6 +1,6 @@
 """Cache teardown retries the transient Windows module lock, nothing else.
 
-Incident: a worker completed, then removing its ephemeral cache failed
+Incident: a subagent completed, then removing its ephemeral cache failed
 with ``[WinError 5]`` on Bun's extracted ``cache/tmp/.bun-*.node`` (a
 ``.dll`` was also left) because job-close termination is asynchronous
 relative to the main-process wait.  These tests use a
@@ -15,8 +15,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import acp
-from worker_bridge.acp import OpenCode
+from ordo_mentium import acp
+from ordo_mentium.acp import OpenCode
 
 REAL_TEMPORARY_DIRECTORY = tempfile.TemporaryDirectory
 
@@ -108,7 +108,7 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(acp, 'CACHE_CLEANUP_TIMEOUT', timeout))
         stack.enter_context(patch.object(acp, 'CACHE_CLEANUP_RETRY_DELAY', 0.01))
 
-    def worker(self):
+    def subagent(self):
         return OpenCode(self.base / 'profile', self.candidate)
 
     async def test_transient_windows_locks_retry_cleanup_until_removed(self):
@@ -116,20 +116,20 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(winerror=winerror):
                 self.created.clear()
                 self.install(FakeJob(), failures=2, winerror=winerror)
-                worker = self.worker()
-                async with worker:
+                subagent = self.subagent()
+                async with subagent:
                     double = self.created[0]
                     tmp = Path(double.name) / 'cache' / 'tmp'
                     (tmp / '.bun-2029821599-3cba9b8dc4fa4e45.node').write_bytes(b'x')
                     (tmp / 'helper.dll').write_bytes(b'x')
                 self.assertEqual(double.calls, 3)
                 self.assertFalse(Path(double.name).exists())
-                self.assertIsNone(worker._cache_directory)
+                self.assertIsNone(subagent._cache_directory)
 
     async def test_persistent_lock_surfaces_after_bounded_retries(self):
         self.install(FakeJob(), failures=10 ** 9, winerror=5, timeout=0.12)
         with self.assertRaises(PermissionError) as caught:
-            async with self.worker():
+            async with self.subagent():
                 double = self.created[0]
         self.assertEqual(caught.exception.winerror, 5)
         self.assertGreaterEqual(double.calls, 2)
@@ -139,7 +139,7 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
     async def test_non_transient_permission_error_is_not_retried(self):
         self.install(FakeJob(), failures=10 ** 9, winerror=1314)
         with self.assertRaises(PermissionError):
-            async with self.worker():
+            async with self.subagent():
                 double = self.created[0]
         self.assertEqual(double.calls, 1)
         double.remove_leftover()
@@ -148,7 +148,7 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
         # Body error wins over a persistent cleanup failure.
         self.install(FakeJob(), failures=10 ** 9, winerror=5, timeout=0.05)
         with self.assertRaisesRegex(ValueError, 'body failed'):
-            async with self.worker():
+            async with self.subagent():
                 double = self.created[0]
                 raise ValueError('body failed')
         self.assertGreaterEqual(double.calls, 1)
@@ -158,7 +158,7 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
         self.install(FakeJob(FakeProcess(wait_error=RuntimeError('wait failed'))),
                      failures=10 ** 9, winerror=5, timeout=0.05)
         with self.assertRaisesRegex(RuntimeError, 'wait failed'):
-            async with self.worker():
+            async with self.subagent():
                 double = self.created[0]
         double.remove_leftover()
 
@@ -167,20 +167,20 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
         # except block: a persistent cleanup error must propagate, not
         # be noted onto (and swallowed by) the outer exception.
         self.install(FakeJob(), failures=10 ** 9, winerror=5, timeout=0.05)
-        worker = self.worker()
-        await worker.__aenter__()
+        subagent = self.subagent()
+        await subagent.__aenter__()
         double = self.created[0]
         with self.assertRaises(PermissionError):
             try:
                 raise KeyError('outer')
             except KeyError:
-                await worker.__aexit__(None, None, None)
+                await subagent.__aexit__(None, None, None)
         double.remove_leftover()
 
     async def test_start_failure_preserves_error_and_retries_cleanup(self):
         self.install(FakeJob(start_error=RuntimeError('spawn failed')), failures=1, winerror=5)
         with self.assertRaisesRegex(RuntimeError, 'spawn failed'):
-            await asyncio.wait_for(self.worker().__aenter__(), 2)
+            await asyncio.wait_for(self.subagent().__aenter__(), 2)
         double = self.created[0]
         self.assertEqual(double.calls, 2)
         self.assertFalse(Path(double.name).exists())
@@ -193,11 +193,11 @@ class ACPTeardownTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(body_failed=body_error is not None):
                 self.created.clear()
                 self.install(FakeJob(), failures=0, winerror=5, block_first_call=True)
-                worker = self.worker()
-                await worker.__aenter__()
+                subagent = self.subagent()
+                await subagent.__aenter__()
                 double = self.created[0]
                 exc_type = type(body_error) if body_error is not None else None
-                task = asyncio.create_task(worker.__aexit__(exc_type, body_error, None))
+                task = asyncio.create_task(subagent.__aexit__(exc_type, body_error, None))
                 self.assertTrue(await asyncio.to_thread(double.entered.wait, 2))
                 task.cancel()
                 double.release.set()  # cleanup may now finish; cancellation must drain it

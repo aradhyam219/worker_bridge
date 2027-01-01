@@ -1,12 +1,12 @@
-"""Check parallel isolation and crash recovery against real OpenCode workers."""
+"""Check parallel isolation and crash recovery against real OpenCode subagents."""
 import asyncio
 import json
 import uuid
 
 from tests.mcp_stop_probe import connection
-from worker_bridge.acp import RUNTIME
-from worker_bridge.fixture import REPO
-from worker_bridge.host import process_running
+from ordo_mentium.acp import RUNTIME
+from ordo_mentium.fixture import REPO
+from ordo_mentium.host import process_running
 
 
 async def call(client, name, request_id, *, owner='supervisor-a', **arguments):
@@ -48,29 +48,29 @@ async def main():
     try:
         async with connection() as client:
             process, _, _ = client
-            _, first = await call(client, 'worker_start', 2, assignment='First probe', backend='stop_probe')
-            _, second = await call(client, 'worker_start', 3, assignment='Second probe', backend='stop_probe')
-            first_id, second_id = first['worker_id'], second['worker_id']
+            _, first = await call(client, 'subagent_start', 2, assignment='First probe', backend='stop_probe')
+            _, second = await call(client, 'subagent_start', 3, assignment='Second probe', backend='stop_probe')
+            first_id, second_id = first['subagent_id'], second['subagent_id']
             first_dir = RUNTIME / 'runs' / first_id / 'worktree'
             second_dir = RUNTIME / 'runs' / second_id / 'worktree'
             assert first_dir != second_dir
 
-            error = await rejected(client, 'worker_start', 4, owner='supervisor-b', assignment='Competing chat')
+            error = await rejected(client, 'subagent_start', 4, owner='supervisor-b', assignment='Competing chat')
             assert 'Another supervising chat owns' in error, error
-            error = await rejected(client, 'worker_cancel', 5, owner='supervisor-b', worker_id=first_id)
+            error = await rejected(client, 'subagent_cancel', 5, owner='supervisor-b', subagent_id=first_id)
             assert 'Another supervising chat owns' in error, error
-            failed, third = await call(client, 'worker_start', 6, assignment='Third probe', backend='stop_probe')
+            failed, third = await call(client, 'subagent_start', 6, assignment='Third probe', backend='stop_probe')
             assert not failed and third['status'] == 'running', third
-            third_id = third['worker_id']
+            third_id = third['subagent_id']
             third_dir = RUNTIME / 'runs' / third_id / 'worktree'
             async with connection() as competing:
-                error = await rejected(competing, 'worker_start', 2, assignment='Competing bridge')
-                assert 'Another bridge process owns' in error, error
-            print('Competing chats and bridge processes were rejected.', flush=True)
+                error = await rejected(competing, 'subagent_start', 2, assignment='Competing ordo')
+                assert 'Another Ordo Mentium process owns' in error, error
+            print('Competing chats and ordo processes were rejected.', flush=True)
 
-            _, status = await call(client, 'worker_wait', 7, worker_id=first_id, seconds=0)
+            _, status = await call(client, 'subagent_wait', 7, subagent_id=first_id, seconds=0)
             assert status['status'] == 'running'
-            _, status = await call(client, 'worker_wait', 8, worker_id=second_id, seconds=0)
+            _, status = await call(client, 'subagent_wait', 8, subagent_id=second_id, seconds=0)
             assert status['status'] == 'running'
             worktrees = (first_dir, second_dir, third_dir)
             assert len(set(worktrees)) == len(worktrees)
@@ -78,9 +78,9 @@ async def main():
                 *(fixture_started(path) for path in worktrees))
             assert len(set(first_pids + second_pids + third_pids)) == 6
             assert marker.exists() and all(not (path / marker.name).exists() for path in worktrees)
-            print('Three workers and their children are alive in separate worktrees.', flush=True)
+            print('Three subagents and their children are alive in separate worktrees.', flush=True)
 
-            _, first = await call(client, 'worker_cancel', 9, worker_id=first_id)
+            _, first = await call(client, 'subagent_cancel', 9, subagent_id=first_id)
             assert first['status'] == 'cancelled', first
             await stopped(first_pids)
             stopped_size = (first_dir / 'heartbeat').stat().st_size
@@ -89,7 +89,7 @@ async def main():
             assert (first_dir / 'heartbeat').stat().st_size == stopped_size
             assert (second_dir / 'heartbeat').stat().st_size > live_size
             assert all(process_running(pid) for pid in second_pids + third_pids)
-            print('Cancelling the first worker stopped only its process tree.', flush=True)
+            print('Cancelling the first subagent stopped only its process tree.', flush=True)
 
             process.kill()
             await process.wait()
@@ -98,42 +98,42 @@ async def main():
             assert old_status['status'] == 'running', old_status
 
         async with connection() as fresh:
-            error = await rejected(fresh, 'worker_wait', 2, owner='supervisor-b', worker_id=second_id, seconds=0)
+            error = await rejected(fresh, 'subagent_wait', 2, owner='supervisor-b', subagent_id=second_id, seconds=0)
             assert 'belongs to another supervising chat' in error, error
-            _, inventory = await call(fresh, 'worker_list', 3)
-            recovered = {row['worker_id']: row for row in inventory['workers']}
-            for worker_id in (second_id, third_id):
-                row = recovered[worker_id]
-                assert row['status'] == 'cancelled' and 'Previous bridge exited' in row['reason'], row
-            _, result = await call(fresh, 'worker_result', 4, worker_id=second_id)
+            _, inventory = await call(fresh, 'subagent_list', 3)
+            recovered = {row['subagent_id']: row for row in inventory['subagents']}
+            for subagent_id in (second_id, third_id):
+                row = recovered[subagent_id]
+                assert row['status'] == 'cancelled' and 'Previous Ordo Mentium process exited' in row['reason'], row
+            _, result = await call(fresh, 'subagent_result', 4, subagent_id=second_id)
             assert 'Kept in the worktree if this probe is interrupted.' in result['patch'], result
             current = json.loads((second_dir.parent / 'status.json').read_text(encoding='utf-8'))
             assert current['status'] == 'cancelled' and current['session'] == old_status['session']
             assert marker.read_text(encoding='utf-8') == 'Keep this user file in the source checkout.'
-            print('A fresh bridge recorded the crash, preserved the partial patch, and did not replay the worker.', flush=True)
+            print('A fresh ordo recorded the crash, preserved the partial patch, and did not replay the subagent.', flush=True)
 
-            _, group_a = await call(fresh, 'worker_start', 5, assignment='First group member', backend='stop_probe')
-            _, group_b = await call(fresh, 'worker_start', 6, assignment='Second group member', backend='stop_probe')
-            group_ids = [group_a['worker_id'], group_b['worker_id']]
+            _, group_a = await call(fresh, 'subagent_start', 5, assignment='First group member', backend='stop_probe')
+            _, group_b = await call(fresh, 'subagent_start', 6, assignment='Second group member', backend='stop_probe')
+            group_ids = [group_a['subagent_id'], group_b['subagent_id']]
             group_paths = [RUNTIME / 'runs' / member / 'worktree' for member in group_ids]
             group_pids = await asyncio.gather(*(fixture_started(path) for path in group_paths))
             _, send, _ = fresh
-            await send('tools/call', {'name': 'worker_wait_group',
-                       'arguments': {'worker_ids': [group_ids[0]], 'seconds': 20},
+            await send('tools/call', {'name': 'subagent_wait_group',
+                       'arguments': {'subagent_ids': [group_ids[0]], 'seconds': 20},
                        '_meta': {'threadId': 'supervisor-a'}}, 7)
             await asyncio.sleep(0.2)
             await send('notifications/cancelled', {'requestId': 7, 'reason': 'Supervisor interrupted'})
             await stopped(group_pids[0] + group_pids[1])
             async with asyncio.timeout(8):
                 while True:
-                    _, status = await call(fresh, 'worker_list', 8)
-                    if all(row['status'] == 'cancelled' for row in status['workers']
-                           if row['worker_id'] in group_ids):
+                    _, status = await call(fresh, 'subagent_list', 8)
+                    if all(row['status'] == 'cancelled' for row in status['subagents']
+                           if row['subagent_id'] in group_ids):
                         break
                     await asyncio.sleep(0.15)
-            assert all(row['status'] == 'cancelled' for row in status['workers']
-                       if row['worker_id'] in group_ids), status
-            print('Interrupting one group wait stopped both worker process trees.', flush=True)
+            assert all(row['status'] == 'cancelled' for row in status['subagents']
+                       if row['subagent_id'] in group_ids), status
+            print('Interrupting one group wait stopped both subagent process trees.', flush=True)
     finally:
         marker.unlink(missing_ok=True)
 

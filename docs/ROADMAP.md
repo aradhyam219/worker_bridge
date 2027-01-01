@@ -1,12 +1,12 @@
-# Worker Bridge roadmap
+# Ordo Mentium roadmap
 
-[Worker Bridge](../README.md) · [How it was built](HOW_IT_WAS_BUILT.md) · [Changelog](../CHANGELOG.md)
+[Ordo Mentium](../README.md) · [How it was built](HOW_IT_WAS_BUILT.md) · [Changelog](../CHANGELOG.md)
 
-Worker Bridge [1.2.7](https://github.com/aradhyam219/worker_bridge/releases/tag/v1.2.7) is available for Windows and Linux x64. The next question is when delegation earns back the time, money and supervision it takes.
+Ordo Mentium [1.3.0](https://github.com/aradhyam219/ordo_mentium/releases/tag/v1.3.0) is available for Windows and Linux x64. The next question is when delegation earns back the time, money and supervision it takes.
 
 ## 1 · Maintain the released version
 
-The [release CI run](https://github.com/aradhyam219/worker_bridge/actions/runs/52651428025) covers installation, registration, verification and interrupted requests on Windows and Ubuntu. Ubuntu also exercises isolated execution and Docker daemon restart recovery. See the [upgrade and rollback guidance](SETUP.md#rollback-compatibility).
+The [release CI run](https://github.com/aradhyam219/ordo_mentium/actions/runs/52651428025) covers installation, registration, verification and interrupted requests on Windows and Ubuntu. Ubuntu also exercises isolated execution and Docker daemon restart recovery. See the [upgrade and rollback guidance](SETUP.md#rollback-compatibility).
 
 Keep changes to the MCP server incremental. Start with model catalog filtering and response formatting, which can be tested with recorded inputs. Keep tool schemas, route eligibility and error behavior stable. Separate lifecycle code only after cancellation and recovery tests cover the boundary.
 
@@ -16,7 +16,7 @@ One platform distinction remains important. Windows Docker Desktop lifecycle che
 
 **Status · Proposed evaluation**
 
-Before committing to a 2.0 architecture, measure the cost and quality of the current workflow on representative tasks. The two small paid smoke tests show that delegation completed. They cannot establish savings. Start with the [paired pilot](PAIRED_BENCHMARK.md). Give Codex alone and Codex with workers the same starting revision, task and independent acceptance test. Use fresh sessions. Keep failed attempts and corrections in the results.
+Before committing to a 2.0 architecture, measure the cost and quality of the current workflow on representative tasks. The two small paid smoke tests show that delegation completed. They cannot establish savings. Start with the [paired pilot](PAIRED_BENCHMARK.md). Give Codex alone and Codex with subagents the same starting revision, task and independent acceptance test. Use fresh sessions. Keep failed attempts and corrections in the results.
 
 | Question | Evidence to collect |
 | --- | --- |
@@ -31,7 +31,7 @@ Keep subscription usage and provider charges separate. If either arm has incompl
 
 **Status · Proposed after the baseline**
 
-Compare a single worker with gradually larger groups on independent changes, then on tasks that share interfaces. Record provider throttling, queue time, local CPU and memory pressure, Docker startup, conflicting edits and time spent reviewing results.
+Compare a single subagent with gradually larger groups on independent changes, then on tasks that share interfaces. Record provider throttling, queue time, local CPU and memory pressure, Docker startup, conflicting edits and time spent reviewing results.
 
 Recommend a higher concurrency level only where independently accepted work finishes sooner without increasing missed defects or unresolved charges. If review becomes the bottleneck, test smaller groups and better task boundaries first.
 

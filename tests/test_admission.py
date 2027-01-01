@@ -1,4 +1,4 @@
-"""CPU-aware startup admission (worker_bridge.startup) and its supervise wiring."""
+"""CPU-aware startup admission (ordo_mentium.startup) and its supervise wiring."""
 import asyncio
 import gc
 import os
@@ -12,13 +12,13 @@ from types import SimpleNamespace
 from unittest import mock
 import tempfile
 
-from worker_bridge import server
-from worker_bridge.startup import admitted_startup, startup_gate
+from ordo_mentium import server
+from ordo_mentium.startup import admitted_startup, startup_gate
 
 EXPECTED = 'openrouter/meta/muse-ember-1.1'
 INSTRUCTION = 'Fix the thing in the assigned scope.'
 TIMEOUT = 2
-ENV = 'WORKER_BRIDGE_STARTUP_SLOTS'
+ENV = 'ORDO_MENTIUM_STARTUP_SLOTS'
 
 
 async def available_slots(semaphore):
@@ -134,9 +134,9 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
                 raise session_error
             yield SimpleNamespace(session=f'sess-{name}')
 
-        async with admitted_startup(gate, before, session) as worker:
+        async with admitted_startup(gate, before, session) as subagent:
             calls.append((name, 'body'))
-            return worker
+            return subagent
 
     async def test_slot_released_before_body_so_startups_overlap_prompts(self):
         gate = asyncio.Semaphore(1)
@@ -200,8 +200,8 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
                 pass
         # Exactly one slot is available again (not zero, not inflated).
         self.assertEqual(await available_slots(gate), 1)
-        worker = await asyncio.wait_for(self._run_admitted(gate, calls, 'only'), TIMEOUT)
-        self.assertEqual(worker.session, 'sess-only')
+        subagent = await asyncio.wait_for(self._run_admitted(gate, calls, 'only'), TIMEOUT)
+        self.assertEqual(subagent.session, 'sess-only')
 
     async def test_session_open_error_releases_slot(self):
         gate = asyncio.Semaphore(1)
@@ -271,17 +271,17 @@ class AdmittedStartupTests(unittest.IsolatedAsyncioTestCase):
         before_release.set()
         await asyncio.wait_for(first, TIMEOUT)
         self.assertEqual(await available_slots(gate), 1)
-        worker = await asyncio.wait_for(self._run_admitted(gate, calls, 'next'), TIMEOUT)
-        self.assertEqual(worker.session, 'sess-next')
+        subagent = await asyncio.wait_for(self._run_admitted(gate, calls, 'next'), TIMEOUT)
+        self.assertEqual(subagent.session, 'sess-next')
 
     async def test_disabled_gate_still_runs_startup(self):
         calls = []
-        worker = await self._run_admitted(None, calls, 'only')
-        self.assertEqual(worker.session, 'sess-only')
+        subagent = await self._run_admitted(None, calls, 'only')
+        self.assertEqual(subagent.session, 'sess-only')
         self.assertEqual(calls, [('only', 'before'), ('only', 'open'), ('only', 'body')])
 
 
-class FakeWorker:
+class FakeSubagent:
     def __init__(self, harness, index):
         self.harness = harness
         self.index = index
@@ -304,11 +304,11 @@ class FakeWorker:
 
 
 class FakeContext:
-    def __init__(self, worker):
-        self.worker = worker
+    def __init__(self, subagent):
+        self.subagent = subagent
 
     async def __aenter__(self):
-        return self.worker
+        return self.subagent
 
     async def __aexit__(self, *args):
         return False
@@ -329,13 +329,13 @@ class Harness:
         self.init_gate = asyncio.Event()
         self.init_calls = 0
 
-    def make_worker(self):
-        worker = FakeWorker(self, self.created)
+    def make_subagent(self):
+        subagent = FakeSubagent(self, self.created)
         self.created += 1
-        return worker
+        return subagent
 
     def __call__(self, profile, cwd, on_update):
-        return FakeContext(self.make_worker())
+        return FakeContext(self.make_subagent())
 
 
 class FakeWorkspace:
@@ -357,7 +357,7 @@ class FakeWorkspace:
         return {}
 
     def agent(self, profile, broker_url, broker_token, on_update, request_bytes=None):
-        return FakeContext(self.harness.make_worker())
+        return FakeContext(self.harness.make_subagent())
 
 
 def make_run(root, name, **overrides):
@@ -371,7 +371,7 @@ def make_run(root, name, **overrides):
         'settings': {'model': 'meta/muse-ember-1.1', 'route': 'meta', 'effort': 'high'},
         'limits': {'request_bytes': 111}, 'edit_paths': [], 'checks': [],
         'request_limit': 20, 'usage': [], 'attempts': [{'dispatched_at': 0}],
-        'status': 'running', 'summary': '', 'attention': None, 'worker_test': None,
+        'status': 'running', 'summary': '', 'attention': None, 'subagent_test': None,
         'session': None, 'supervisor': 'owner', 'verification': None,
         'timeout_seconds': 300,
     }
@@ -391,11 +391,11 @@ class SuperviseAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    async def test_cancel_during_open_releases_slot_for_next_worker(self):
+    async def test_cancel_during_open_releases_slot_for_next_subagent(self):
         harness = Harness(block_first_open=True)
         first = make_run(self.root, 'run1')
         second = make_run(self.root, 'run2')
-        with mock.patch.dict('os.environ', {'WORKER_BRIDGE_STARTUP_SLOTS': '1'}), \
+        with mock.patch.dict('os.environ', {'ORDO_MENTIUM_STARTUP_SLOTS': '1'}), \
                 mock.patch.object(server, 'OpenCode', harness):
             task = asyncio.create_task(
                 first.supervise(first.directory / 'profile', INSTRUCTION, EXPECTED))
@@ -416,7 +416,7 @@ class SuperviseAdmissionTests(unittest.IsolatedAsyncioTestCase):
         def make_workspace(directory, image=None, resources=None):
             return FakeWorkspace(directory, harness)
 
-        with mock.patch.dict('os.environ', {'WORKER_BRIDGE_STARTUP_SLOTS': '1'}), \
+        with mock.patch.dict('os.environ', {'ORDO_MENTIUM_STARTUP_SLOTS': '1'}), \
                 mock.patch.object(server, 'make_isolated_workspace', make_workspace):
             first_task = asyncio.create_task(
                 first.supervise(first.directory / 'profile', INSTRUCTION, EXPECTED))

@@ -12,9 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import cli
-from worker_bridge.preflight import PreflightError
-from worker_bridge.preflight import scan_repository
+from ordo_mentium import cli
+from ordo_mentium.preflight import PreflightError
+from ordo_mentium.preflight import scan_repository
 
 FAKE_OPENROUTER = 'sk-or-v1-' + 'a' * 64
 FAKE_PRIVATE_HEADER = '-----BEGIN RSA ' + 'PRIVATE KEY-----'
@@ -58,7 +58,7 @@ class RepositoryPreflightTests(unittest.TestCase):
         return self.git('rev-parse', 'HEAD')
 
     def invoke_cli(self, *extra):
-        argv = ['worker-bridge', 'preflight', str(self.repo), *extra]
+        argv = ['ordo-mentium', 'preflight', str(self.repo), *extra]
         stdout = io.StringIO()
         stderr = io.StringIO()
         with patch.object(sys, 'argv', argv):

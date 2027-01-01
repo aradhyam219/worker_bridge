@@ -1,4 +1,4 @@
-"""Mocked regression tests for the isolated worker export/discard lifecycle."""
+"""Mocked regression tests for the isolated subagent export/discard lifecycle."""
 import asyncio
 from contextlib import nullcontext
 import inspect
@@ -60,11 +60,11 @@ def _stub_mcp_dependencies():
 
 _stub_mcp_dependencies()
 
-from worker_bridge import server
-import worker_bridge.isolation as isolation
+from ordo_mentium import server
+import ordo_mentium.isolation as isolation
 
 
-class FakeWorker:
+class FakeSubagent:
     session = 'sess-1'
 
     async def open(self, session):
@@ -76,7 +76,7 @@ class FakeWorker:
 
 class FakeAgentSession:
     async def __aenter__(self):
-        return FakeWorker()
+        return FakeSubagent()
 
     async def __aexit__(self, *args):
         return False
@@ -150,7 +150,7 @@ def make_run(root, name='run', **overrides):
         'isolated_resources': {'cpu': 1.0, 'memory_mb': 1024, 'tmpfs_mb': 256},
         'edit_paths': ['app.py'], 'checks': [], 'settings': {},
         'limits': {'request_bytes': 111}, 'usage': [], 'attempts': [{'dispatched_at': 0}],
-        'status': 'running', 'summary': '', 'attention': None, 'worker_test': None,
+        'status': 'running', 'summary': '', 'attention': None, 'subagent_test': None,
         'session': None, 'supervisor': 'owner', 'verification': None,
         'isolation_initialized': True, 'export_pending': False,
     }
@@ -209,17 +209,17 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeWorkspace.created[0].image, 'img:1')
         # Actionable evidence is surfaced compactly once the task is done,
         # while the preserved agent outcome remains the observed status.
-        compact = server.compact_worker(run, None)
+        compact = server.compact_subagent(run, None)
         self.assertEqual(compact['status'], 'ready_for_review')
         self.assertTrue(compact['export_pending'])
         self.assertIn('docker unavailable', compact['export_error'])
-        # worker_result retries the export and still blocks review on failure.
+        # subagent_result retries the export and still blocks review on failure.
         patches = self.tool_patches(run)
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
         with self.assertRaisesRegex(ValueError, 'Recover and export'):
-            await server.worker_result(run.worker_id, mock.Mock())
+            await server.subagent_result(run.subagent_id, mock.Mock())
         self.assertTrue(run.state['export_pending'])
         # A later successful export clears the block and syncs the mirror off-loop.
         FakeWorkspace.export_error = None
@@ -249,27 +249,27 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        waited = await server.worker_wait(run.worker_id, mock.Mock(), seconds=1)
+        waited = await server.subagent_wait(run.subagent_id, mock.Mock(), seconds=1)
         self.assertEqual(waited['status'], 'running')
-        group = await server.worker_wait_group(mock.Mock(), worker_ids=[run.worker_id], seconds=1)
-        row = group['workers'][0]
+        group = await server.subagent_wait_group(mock.Mock(), subagent_ids=[run.subagent_id], seconds=1)
+        row = group['subagents'][0]
         self.assertEqual(row['status'], 'running')
         self.assertTrue(row['export_pending'])
         self.assertEqual(row['agent_outcome'], 'ready_for_review')
         self.assertEqual(server.public(run)['status'], 'running')
-        with self.assertRaisesRegex(ValueError, 'Wait for the worker'):
-            await server.worker_result(run.worker_id, mock.Mock())
+        with self.assertRaisesRegex(ValueError, 'Wait for the subagent'):
+            await server.subagent_result(run.subagent_id, mock.Mock())
         gate.set()
         await asyncio.wait_for(task, 5)
         self.assertTrue(task.done())
         self.assertEqual(run.state['status'], 'ready_for_review')
         self.assertNotIn('agent_outcome', run.state)
         self.assertFalse(run.state['export_pending'])
-        group = await server.worker_wait_group(mock.Mock(), worker_ids=[run.worker_id], seconds=1)
-        self.assertEqual(group['workers'][0]['status'], 'ready_for_review')
-        self.assertNotIn('export_pending', group['workers'][0])
+        group = await server.subagent_wait_group(mock.Mock(), subagent_ids=[run.subagent_id], seconds=1)
+        self.assertEqual(group['subagents'][0]['status'], 'ready_for_review')
+        self.assertNotIn('export_pending', group['subagents'][0])
         run.candidate = lambda: (b'+VALUE = 2\n', 'a' * 64)
-        result = await server.worker_result(run.worker_id, mock.Mock())
+        result = await server.subagent_result(run.subagent_id, mock.Mock())
         self.assertEqual(result['status'], 'ready_for_review')
         self.assertIn('+VALUE = 2', result['patch'])
 
@@ -292,7 +292,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         server.active.clear()
         self.addCleanup(lambda: (server.active.clear(), server.active.update(original_active)))
         with mock.patch.object(server, 'RUNS', self.root):
-            reloaded = server.get(run.worker_id, 'owner')
+            reloaded = server.get(run.subagent_id, 'owner')
         self.assertEqual(reloaded.state['status'], 'ready_for_review')
         self.assertNotIn('agent_outcome', reloaded.state)
         self.assertTrue(reloaded.state['export_pending'])  # pending export preserved
@@ -341,7 +341,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 run.save()
                 accounting(run, kind)
                 with mock.patch.object(server, 'RUNS', self.root):
-                    reloaded = server.get(run.worker_id, 'owner')
+                    reloaded = server.get(run.subagent_id, 'owner')
                 self.assertEqual(reloaded.state['status'], expected)
                 self.assertNotIn('agent_outcome', reloaded.state)
                 self.assertTrue(reloaded.state['export_pending'])
@@ -365,7 +365,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 elif outcome == 'cancelled':
                     self.assertEqual(reloaded.state['reason'], 'stop requested')
                 else:  # an invalid saved outcome is no outcome at all
-                    self.assertIn('Previous bridge exited', reloaded.state['reason'])
+                    self.assertIn('Previous Ordo Mentium process exited', reloaded.state['reason'])
 
     async def test_launch_clears_stale_agent_outcome(self):
         run = make_run(self.root, status='ready_for_review', agent_outcome='failed',
@@ -404,7 +404,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        await server.worker_message(run.worker_id, 'remove the symlink and retest', mock.Mock())
+        await server.subagent_message(run.subagent_id, 'remove the symlink and retest', mock.Mock())
         run.export_isolated.assert_not_called()
         run.launch.assert_called_once()
         self.assertIn('remove the symlink', run.launch.call_args.args[0])
@@ -422,10 +422,10 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         with self.assertRaisesRegex(ValueError, 'discarded'):
-            await server.worker_message(run.worker_id, 'try again', mock.Mock())
+            await server.subagent_message(run.subagent_id, 'try again', mock.Mock())
         run.launch.assert_not_called()
         with self.assertRaisesRegex(ValueError, 'discarded'):
-            await server.worker_accept(run.worker_id, 'a' * 64, mock.Mock())
+            await server.subagent_accept(run.subagent_id, 'a' * 64, mock.Mock())
         with self.assertRaisesRegex(ValueError, 'discarded'):
             run.candidate()
 
@@ -475,11 +475,11 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         with self.assertRaisesRegex(ValueError, 'discard_unexported=True'):
-            await server.worker_release_environment(run.worker_id, mock.Mock())
+            await server.subagent_release_environment(run.subagent_id, mock.Mock())
         self.assertFalse(run.state.get('discarded_unexported'))
         self.assertEqual(FakeWorkspace.closed, [])
-        result = await server.worker_release_environment(
-            run.worker_id, mock.Mock(), discard_unexported=True,
+        result = await server.subagent_release_environment(
+            run.subagent_id, mock.Mock(), discard_unexported=True,
             discard_reason='guest created a symlink; unrecoverable')
         self.assertTrue(result['discarded_unexported'])
         self.assertTrue(run.state['environment_released'])
@@ -533,7 +533,7 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('guest export rejected', run.state['discard_evidence']['export_error'])
         self.assertEqual(FakeWorkspace.closed, [run.directory])
 
-    async def test_worker_execution_stores_isolated_resources(self):
+    async def test_subagent_execution_stores_isolated_resources(self):
         saved = {}
         current = {'mode': 'native', 'image': isolation.IMAGE}
         patches = [
@@ -551,12 +551,12 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        policy = await server.worker_execution(mock.Mock(), mode='isolated', image=isolation.IMAGE,
+        policy = await server.subagent_execution(mock.Mock(), mode='isolated', image=isolation.IMAGE,
                                                isolated_resources={'memory_mb': 4096})
         expected = {'cpu': 2.0, 'memory_mb': 4096, 'tmpfs_mb': 512}
         self.assertEqual(policy['isolated_resources'], expected)
         self.assertEqual(saved['isolated_resources'], expected)
-        defaults = await server.worker_execution(mock.Mock(), mode='isolated')
+        defaults = await server.subagent_execution(mock.Mock(), mode='isolated')
         self.assertEqual(defaults['image'], isolation.IMAGE)
         self.assertEqual(defaults['isolated_resources'],
                          {'cpu': 2.0, 'memory_mb': 2048, 'tmpfs_mb': 512})
@@ -564,23 +564,23 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         # (even on first opt-in) and a downgrade from isolated to native.
         saved.clear()
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_execution(mock.Mock(), mode='isolated', image='img:1')
+            await server.subagent_execution(mock.Mock(), mode='isolated', image='img:1')
         current.update(mode='isolated',
                        isolated_resources={'cpu': 2.0, 'memory_mb': 2048, 'tmpfs_mb': 512})
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_execution(mock.Mock(), mode='native')
+            await server.subagent_execution(mock.Mock(), mode='native')
         with self.assertRaisesRegex(ValueError, 'cannot be weakened via MCP'):
-            await server.worker_execution(mock.Mock(), mode='isolated', image='img:1')
+            await server.subagent_execution(mock.Mock(), mode='isolated', image='img:1')
         self.assertEqual(saved, {})
         current.update(mode='native')
         current.pop('isolated_resources', None)
         with self.assertRaisesRegex(ValueError, 'only available for isolated'):
-            await server.worker_execution(mock.Mock(), mode='native',
+            await server.subagent_execution(mock.Mock(), mode='native',
                                           isolated_resources={'memory_mb': 4096})
-        native = await server.worker_execution(mock.Mock(), mode='native')
+        native = await server.subagent_execution(mock.Mock(), mode='native')
         self.assertNotIn('isolated_resources', native)
         with self.assertRaisesRegex(ValueError, 'must be an object'):
-            await server.worker_execution(mock.Mock(), mode='isolated',
+            await server.subagent_execution(mock.Mock(), mode='isolated',
                                           isolated_resources=['memory_mb'])
 
     def test_workspace_and_agent_forwarding_new_contract(self):
@@ -615,12 +615,12 @@ class IsolatedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [99])
 
     def test_tool_signatures_expose_new_options(self):
-        start = inspect.signature(server.worker_start_project).parameters
+        start = inspect.signature(server.subagent_start_project).parameters
         self.assertIn('isolated_resources', start)
         self.assertIsNone(start['isolated_resources'].default)
-        execution = inspect.signature(server.worker_execution).parameters
+        execution = inspect.signature(server.subagent_execution).parameters
         self.assertIn('isolated_resources', execution)
-        release = inspect.signature(server.worker_release_environment).parameters
+        release = inspect.signature(server.subagent_release_environment).parameters
         self.assertIn('discard_unexported', release)
         self.assertFalse(release['discard_unexported'].default)
         close = inspect.signature(server.supervisor_close).parameters

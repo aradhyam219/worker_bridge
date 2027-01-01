@@ -12,9 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from worker_bridge import cli as cli_module, server
-from worker_bridge.approvals import PUBLIC_KEY_ENV, canonical_message
-from worker_bridge.privacy import (assert_monotonic_policy, load_project_policy, merge_policy,
+from ordo_mentium import cli as cli_module, server
+from ordo_mentium.approvals import PUBLIC_KEY_ENV, canonical_message
+from ordo_mentium.privacy import (assert_monotonic_policy, load_project_policy, merge_policy,
                                    normalize_policy, patch_policy, policy_relaxations,
                                    provider_policy, save_project_policy)
 
@@ -90,22 +90,22 @@ class PatchAndRelaxationTests(unittest.TestCase):
 
 
 class MergePolicyTests(unittest.TestCase):
-    def test_worker_cannot_remove_blocks_or_weaken_strict_zdr(self):
+    def test_subagent_cannot_remove_blocks_or_weaken_strict_zdr(self):
         project = normalize_policy({'blocked_models': [OPENROUTER_MODEL]})
-        for worker in ({'blocked_models': []}, {'blocked_models': [OTHER_MODEL]}):
-            with self.subTest(worker=worker), self.assertRaises(ValueError):
-                merge_policy(project, worker)
+        for subagent in ({'blocked_models': []}, {'blocked_models': [OTHER_MODEL]}):
+            with self.subTest(subagent=subagent), self.assertRaises(ValueError):
+                merge_policy(project, subagent)
         with self.assertRaises(ValueError):
             merge_policy(normalize_policy(STRICT), {'mode': 'standard'})
 
-    def test_worker_may_add_blocks(self):
+    def test_subagent_may_add_blocks(self):
         project = normalize_policy({'blocked_models': [OPENROUTER_MODEL]})
         merged = merge_policy(project, {'blocked_models': [OPENROUTER_MODEL, OTHER_MODEL]})
         self.assertEqual(merged['blocked_models'], [OPENROUTER_MODEL, OTHER_MODEL])
         self.assertEqual(merge_policy(project, None), project)
         self.assertEqual(merge_policy(project, {}), project)
 
-    def test_saved_worker_cannot_bypass_new_block(self):
+    def test_saved_subagent_cannot_bypass_new_block(self):
         # Saved before the project blocked OTHER_MODEL: its explicit block list
         # does not cover the new project block, so merging must fail closed.
         saved = normalize_policy({'blocked_models': [OPENROUTER_MODEL]})
@@ -177,7 +177,7 @@ class SignedMcpBlockTests(unittest.IsolatedAsyncioTestCase):
         approval, public_hex = self._approval(current, current)
         with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_hex}):
             with self.assertRaisesRegex(ValueError, 'Unknown privacy policy fields'):
-                await server.worker_privacy(
+                await server.subagent_privacy(
                     mock.Mock(), policy={'surprise': [OPENROUTER_MODEL]}, approval=approval)
         self.assertEqual(load_project_policy(self.runs / 'privacy.json'), normalize_policy())
 
@@ -188,7 +188,7 @@ class SignedMcpBlockTests(unittest.IsolatedAsyncioTestCase):
         candidate = normalize_policy({})
         approval, public_hex = self._approval(current, candidate)
         with mock.patch.dict(os.environ, {PUBLIC_KEY_ENV: public_hex}):
-            result = await server.worker_privacy(
+            result = await server.subagent_privacy(
                 mock.Mock(), policy={'blocked_models': []}, approval=approval)
         self.assertNotIn('blocked_models', result)
         self.assertNotIn('blocked_models', load_project_policy(self.runs / 'privacy.json'))
@@ -197,7 +197,7 @@ class SignedMcpBlockTests(unittest.IsolatedAsyncioTestCase):
         save_project_policy(self.runs / 'privacy.json',
                             {'blocked_models': [OPENROUTER_MODEL]})
         with self.assertRaisesRegex(ValueError, 'blocked_models'):
-            await server.worker_privacy(mock.Mock(), policy={'blocked_models': []})
+            await server.subagent_privacy(mock.Mock(), policy={'blocked_models': []})
         self.assertEqual(load_project_policy(self.runs / 'privacy.json')['blocked_models'],
                          [OPENROUTER_MODEL])
 
@@ -280,7 +280,7 @@ class HumanCliTests(unittest.TestCase):
 
     def test_argparse_wires_block_flags(self):
         captured = {}
-        argv = ['worker-bridge', 'policy', 'privacy', str(self.root),
+        argv = ['ordo-mentium', 'policy', 'privacy', str(self.root),
                 '--blocked-models', OPENROUTER_MODEL]
         with mock.patch.object(cli_module, 'policy',
                                side_effect=lambda args: captured.update(vars(args)) or 0), \

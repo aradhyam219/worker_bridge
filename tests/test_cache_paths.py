@@ -1,4 +1,4 @@
-"""Phase 6 cache-path regressions for worker, verifier and guest runs."""
+"""Phase 6 cache-path regressions for subagent, verifier and guest runs."""
 import asyncio
 import importlib.util
 import os
@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import acp, isolation, python_checks
-from worker_bridge.acp import OpenCode, child_env, tool_cache_env
-from worker_bridge.fixture import verify_command
+from ordo_mentium import acp, isolation, python_checks
+from ordo_mentium.acp import OpenCode, child_env, tool_cache_env
+from ordo_mentium.fixture import verify_command
 
 PY = sys.executable
 try:
@@ -50,21 +50,21 @@ class ToolCacheEnvTests(unittest.TestCase):
         for name in ('PIP_CACHE_DIR', 'UV_CACHE_DIR', 'RUFF_CACHE_DIR', 'MYPY_CACHE_DIR',
                      'HATCH_CACHE_DIR', 'POETRY_CACHE_DIR', 'PYTHONPYCACHEPREFIX',
                      'XDG_CACHE_HOME', 'COVERAGE_FILE', 'TEMP', 'TMP', 'TMPDIR',
-                     'WORKER_BRIDGE_CACHE_DIR'):
+                     'ORDO_MENTIUM_CACHE_DIR'):
             self.assertIn(name, env)
             value = Path(env[name]).resolve()
             self.assertTrue(value.is_relative_to(resolved_root), (name, value))
             self.assertFalse(value.is_relative_to(resolved_candidate), (name, value))
-        self.assertEqual(env['WORKER_BRIDGE_CACHE_DIR'], str(root))
+        self.assertEqual(env['ORDO_MENTIUM_CACHE_DIR'], str(root))
         self.assertEqual(env['XDG_CACHE_HOME'], str(root))
         self.assertEqual(env['PYTHONDONTWRITEBYTECODE'], '1')
         self.assertEqual(env['TEMP'], env['TMP'])
         self.assertEqual(env['TEMP'], env['TMPDIR'])
 
     def test_guest_paths_stay_posix_on_any_host(self):
-        env = tool_cache_env('/tmp/worker-bridge-cache', '/workspace', posix_paths=True)
-        self.assertEqual(env['PIP_CACHE_DIR'], '/tmp/worker-bridge-cache/pip')
-        self.assertEqual(env['PYTHONPYCACHEPREFIX'], '/tmp/worker-bridge-cache/pycache')
+        env = tool_cache_env('/tmp/ordo-mentium-cache', '/workspace', posix_paths=True)
+        self.assertEqual(env['PIP_CACHE_DIR'], '/tmp/ordo-mentium-cache/pip')
+        self.assertEqual(env['PYTHONPYCACHEPREFIX'], '/tmp/ordo-mentium-cache/pycache')
         with self.assertRaisesRegex(ValueError, 'outside the candidate'):
             tool_cache_env('/workspace/cache', '/workspace', posix_paths=True)
 
@@ -104,8 +104,8 @@ class ToolCacheEnvTests(unittest.TestCase):
             cached = child_env(root, self.candidate)
         self.assertNotIn('OPENROUTER_API_KEY', plain)
         self.assertNotIn('OPENROUTER_API_KEY', cached)
-        self.assertNotIn('WORKER_BRIDGE_CACHE_DIR', plain)
-        self.assertEqual(cached['WORKER_BRIDGE_CACHE_DIR'], str(root))
+        self.assertNotIn('ORDO_MENTIUM_CACHE_DIR', plain)
+        self.assertEqual(cached['ORDO_MENTIUM_CACHE_DIR'], str(root))
         self.assertEqual(cached['PYTHONDONTWRITEBYTECODE'], '1')
 
 
@@ -165,7 +165,7 @@ class ProjectCase(unittest.IsolatedAsyncioTestCase):
 
 class NativeVerifierCacheTests(ProjectCase):
     async def test_script_runs_get_fresh_ephemeral_cache_roots(self):
-        script = "import os\nprint(os.environ['WORKER_BRIDGE_CACHE_DIR'])\nprint('key-present' if 'OPENROUTER_API_KEY' in os.environ else 'key-absent')"
+        script = "import os\nprint(os.environ['ORDO_MENTIUM_CACHE_DIR'])\nprint('key-present' if 'OPENROUTER_API_KEY' in os.environ else 'key-absent')"
         roots = []
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'secret-value'}):
             for _ in range(2):
@@ -192,7 +192,7 @@ class NativeVerifierCacheTests(ProjectCase):
         self.write('tests/test_cache_env.py',
                    'import os\nfrom pathlib import Path\n\n'
                    'def test_cache_env_is_outside_candidate():\n'
-                   '    root = Path(os.environ["WORKER_BRIDGE_CACHE_DIR"])\n'
+                   '    root = Path(os.environ["ORDO_MENTIUM_CACHE_DIR"])\n'
                    '    assert root.is_absolute()\n'
                    '    assert not root.resolve().is_relative_to(Path.cwd().resolve())\n')
         result = await verify_command(self.root, [PY, '-m', 'pytest', '-q', 'tests'], timeout=60)
@@ -232,14 +232,14 @@ class FakeJob:
         pass
 
 
-class NativeWorkerCacheTests(ProjectCase):
-    async def test_native_worker_gets_ephemeral_caches_for_one_session(self):
+class NativeSubagentCacheTests(ProjectCase):
+    async def test_native_subagent_gets_ephemeral_caches_for_one_session(self):
         profile = self.base / 'profile'
         FakeJob.captured = {}
         with patch.object(acp, 'ManagedProcess', FakeJob):
-            async with OpenCode(profile, self.root) as worker:
+            async with OpenCode(profile, self.root) as subagent:
                 env = FakeJob.captured['env']
-                root = Path(env['WORKER_BRIDGE_CACHE_DIR'])
+                root = Path(env['ORDO_MENTIUM_CACHE_DIR'])
                 self.assertTrue(root.is_dir())
                 self.assertFalse(root.resolve().is_relative_to(self.root.resolve()))
                 self.assertEqual(env['XDG_CACHE_HOME'], str(root))
@@ -250,7 +250,7 @@ class NativeWorkerCacheTests(ProjectCase):
                 if os.name == 'posix':
                     self.assertEqual(env['HOME'], str(profile))
         self.assertFalse(root.exists())
-        self.assertIsNone(worker._cache_directory)
+        self.assertIsNone(subagent._cache_directory)
 
 
 class IsolationCommandCacheTests(ProjectCase):
@@ -265,15 +265,15 @@ class IsolationCommandCacheTests(ProjectCase):
         workspace = isolation.IsolatedWorkspace(self.base)
         with patch.object(isolation, 'docker_executable', lambda **kwargs: 'docker'), \
                 patch.object(asyncio, 'create_subprocess_exec', fake_exec):
-            await workspace.command('worker-bridge-test', workspace.volume, 'agent', profile=True)
+            await workspace.command('ordo-mentium-test', workspace.volume, 'agent', profile=True)
             self.assertIn('OPENCODE_DISABLE_FREE_MODELS=1', captured['args'])
             self.assertIn('OPENCODE_DISABLE_MODELS_FETCH=1', captured['args'])
-            await workspace.command('worker-bridge-test', workspace.volume, 'verify')
+            await workspace.command('ordo-mentium-test', workspace.volume, 'verify')
             self.assertNotIn('OPENCODE_DISABLE_FREE_MODELS=1', captured['args'])
         args = captured['args']
         pairs = [args[index + 1] for index, item in enumerate(args) if item == '--env']
         values = dict(pair.split('=', 1) for pair in pairs)
-        self.assertEqual(values['WORKER_BRIDGE_CACHE_DIR'], isolation.GUEST_CACHE_DIR)
+        self.assertEqual(values['ORDO_MENTIUM_CACHE_DIR'], isolation.GUEST_CACHE_DIR)
         self.assertEqual(values['XDG_CACHE_HOME'], isolation.GUEST_CACHE_DIR)
         self.assertEqual(values['PYTHONPYCACHEPREFIX'], isolation.GUEST_CACHE_DIR + '/pycache')
         self.assertEqual(values['TMPDIR'], isolation.GUEST_CACHE_DIR + '/tmp')
@@ -293,7 +293,7 @@ class GuestRunnerCacheTests(ProjectCase):
         self.assertIsNotNone(module)
         self.flat_project()
         cache = self.base / 'guest-cache'
-        env = {'WORKER_BRIDGE_CACHE_DIR': str(cache),
+        env = {'ORDO_MENTIUM_CACHE_DIR': str(cache),
                'PYTHONPYCACHEPREFIX': str(cache / 'pycache'),
                'PYTHONDONTWRITEBYTECODE': '1'}
         with patch.dict(os.environ, env):
@@ -310,7 +310,7 @@ class GuestRunnerCacheTests(ProjectCase):
         self.assertIsNotNone(module)
         self.flat_project()
         cache = self.base / 'guest-cache'
-        env = {'WORKER_BRIDGE_CACHE_DIR': str(cache),
+        env = {'ORDO_MENTIUM_CACHE_DIR': str(cache),
                'PYTHONPYCACHEPREFIX': str(cache / 'pycache'),
                'PYTHONDONTWRITEBYTECODE': '1'}
         with patch.dict(os.environ, env):

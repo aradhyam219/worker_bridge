@@ -1,6 +1,6 @@
 # Isolation dependency image example
 
-This example derives a small image from the prepared Worker Bridge isolation image.
+This example derives a small image from the prepared Ordo Mentium isolation image.
 It installs one pinned pure Python package during the image build.
 It changes nothing in the default isolation image.
 
@@ -16,14 +16,14 @@ The example files are listed below.
 Run build-isolation from the installed launcher before building the example.
 
 ```bash
-worker-bridge build-isolation
+ordo-mentium build-isolation
 ```
 
 The command prints the resolved local image ID for the default isolation image.
 Tag that printed ID locally when a build pinned by local ID is preferred.
 
 ```bash
-docker tag <image-id> worker-bridge-isolated:local-pinned
+docker tag <image-id> ordo-mentium-isolated:local-pinned
 ```
 
 ## Stage the wheel
@@ -44,19 +44,19 @@ The build runs with networking disabled and installs from the staged wheel with 
 Build with the default tag.
 
 ```bash
-docker build --network=none --platform linux/amd64 --build-arg BASE_IMAGE=worker-bridge-isolated:2.4.5-verifier1 -t worker-bridge-six:1.17.0 -f examples/isolation/Dockerfile examples/isolation
+docker build --network=none --platform linux/amd64 --build-arg BASE_IMAGE=ordo-mentium-isolated:2.4.5-verifier1 -t ordo-mentium-six:1.17.0 -f examples/isolation/Dockerfile examples/isolation
 ```
 
 Build with the locally tagged pinned ID.
 
 ```bash
-docker build --network=none --platform linux/amd64 --build-arg BASE_IMAGE=worker-bridge-isolated:local-pinned -t worker-bridge-six:1.17.0 -f examples/isolation/Dockerfile examples/isolation
+docker build --network=none --platform linux/amd64 --build-arg BASE_IMAGE=ordo-mentium-isolated:local-pinned -t ordo-mentium-six:1.17.0 -f examples/isolation/Dockerfile examples/isolation
 ```
 
 Build with a digest reference when the base image has one.
 
 ```bash
-docker build --network=none --platform linux/amd64 --build-arg BASE_IMAGE=worker-bridge-isolated@sha256:<digest> -t worker-bridge-six:1.17.0 -f examples/isolation/Dockerfile examples/isolation
+docker build --network=none --platform linux/amd64 --build-arg BASE_IMAGE=ordo-mentium-isolated@sha256:<digest> -t ordo-mentium-six:1.17.0 -f examples/isolation/Dockerfile examples/isolation
 ```
 
 ## Verify the derived image
@@ -65,14 +65,14 @@ Inspect the derived image and confirm the Linux AMD64 platform and the resolved 
 The inherited verifier label and guest startup behaviour stay intact because the example Dockerfile adds no startup override.
 
 ```bash
-docker image inspect worker-bridge-six:1.17.0
+docker image inspect ordo-mentium-six:1.17.0
 ```
 
 Run the baked example test with no container network and the nonroot guest user.
 This direct run overrides the startup command for the smoke check only.
 
 ```bash
-docker run --rm --network none --platform linux/amd64 --user 65532:65532 --entrypoint python worker-bridge-six:1.17.0 -B /opt/worker-bridge-example/test_dependency.py
+docker run --rm --network none --platform linux/amd64 --user 65532:65532 --entrypoint python ordo-mentium-six:1.17.0 -B /opt/ordo-mentium-example/test_dependency.py
 ```
 
 ## Pin the derived image for a project
@@ -82,14 +82,14 @@ The CLI resolves the tag or ID and stores the resolved image ID in project polic
 Custom image selection belongs in this CLI path rather than the MCP execution tool.
 
 ```bash
-worker-bridge policy execution /absolute/path/to/project --mode isolated --image worker-bridge-six:1.17.0
+ordo-mentium policy execution /absolute/path/to/project --mode isolated --image ordo-mentium-six:1.17.0
 ```
 
 Protected mode may require approval.
 Add the approval file option when the project uses protected mode.
 
 ```bash
-worker-bridge policy execution /absolute/path/to/project --mode isolated --image worker-bridge-six:1.17.0 --approval-file /absolute/path/outside/project/approval.json
+ordo-mentium policy execution /absolute/path/to/project --mode isolated --image ordo-mentium-six:1.17.0 --approval-file /absolute/path/outside/project/approval.json
 ```
 
 ## Run the example in an isolated project
@@ -121,7 +121,7 @@ python -B -m unittest discover -s tests -p test_dependency.py
 - The Docker build and runtime checks need no package index access.
 - A missing staged wheel or base image fails the build.
 - A missing or stale base image fails later image validation.
-- Rebuild the base image after a Worker Bridge upgrade.
+- Rebuild the base image after a Ordo Mentium upgrade.
 - Restage the wheel and rebuild the example image after a base rebuild.
 - Pin the example image again for the project after a rebuild.
 - Replace the example requirement with project requirements while keeping hash pinning.

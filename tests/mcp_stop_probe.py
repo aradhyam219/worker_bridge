@@ -1,18 +1,18 @@
-"""Verify that cancelling a pending MCP wait stops the actual worker tree."""
+"""Verify that cancelling a pending MCP wait stops the actual subagent tree."""
 import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
 import sys
 
-from worker_bridge.acp import ROOT, RUNTIME
-from worker_bridge.host import process_running
+from ordo_mentium.acp import ROOT, RUNTIME
+from ordo_mentium.host import process_running
 
 
 @asynccontextmanager
 async def connection(server=None):
     if server is None:
-        server = {'command': sys.executable, 'args': ['-m', 'worker_bridge.server'], 'cwd': str(ROOT)}
+        server = {'command': sys.executable, 'args': ['-m', 'ordo_mentium.server'], 'cwd': str(ROOT)}
     process = await asyncio.create_subprocess_exec(
         server['command'], *server['args'], cwd=server['cwd'], stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -34,7 +34,7 @@ async def connection(server=None):
                     if 'error' in message:
                         raise RuntimeError(message['error'])
                     return message['result']
-            raise RuntimeError('The MCP bridge exited before replying')
+            raise RuntimeError('The MCP ordo exited before replying')
 
     try:
         await send('initialize', {'protocolVersion': '2025-03-26', 'capabilities': {},
@@ -53,22 +53,22 @@ async def connection(server=None):
 
 async def main():
     async with connection() as (_, send, receive):
-        await send('tools/call', {'name': 'worker_start', 'arguments': {
+        await send('tools/call', {'name': 'subagent_start', 'arguments': {
             'assignment': 'Run the cancellation fixture.', 'backend': 'stop_probe'}}, 2)
         result = await receive(2)
         assert not result.get('isError'), result
-        worker = result.get('structuredContent') or json.loads(result['content'][0]['text'])
-        run = RUNTIME / 'runs' / worker['worker_id']
+        subagent = result.get('structuredContent') or json.loads(result['content'][0]['text'])
+        run = RUNTIME / 'runs' / subagent['subagent_id']
         checkout = run / 'worktree'
-        await send('tools/call', {'name': 'worker_wait', 'arguments': {
-            'worker_id': worker['worker_id'], 'seconds': 20}}, 3)
+        await send('tools/call', {'name': 'subagent_wait', 'arguments': {
+            'subagent_id': subagent['subagent_id'], 'seconds': 20}}, 3)
 
         async with asyncio.timeout(45):
             while not (checkout / 'heartbeat').exists():
                 await asyncio.sleep(0.15)
         # Start a fresh pending wait so the signal cannot target an expired request.
-        await send('tools/call', {'name': 'worker_wait', 'arguments': {
-            'worker_id': worker['worker_id'], 'seconds': 20}}, 4)
+        await send('tools/call', {'name': 'subagent_wait', 'arguments': {
+            'subagent_id': subagent['subagent_id'], 'seconds': 20}}, 4)
         pids = [int((checkout / name).read_text()) for name in ('parent.pid', 'child.pid')]
         assert all(process_running(pid) for pid in pids)
         await asyncio.sleep(0.5)
@@ -88,6 +88,6 @@ async def main():
         heartbeat = (checkout / 'heartbeat').stat().st_size
         await asyncio.sleep(0.5)
         assert (checkout / 'heartbeat').stat().st_size == heartbeat
-        print('MCP cancellation stopped the worker command and its child. Heartbeat stopped.')
+        print('MCP cancellation stopped the subagent command and its child. Heartbeat stopped.')
 if __name__ == '__main__':
     asyncio.run(main())

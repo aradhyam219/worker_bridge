@@ -50,7 +50,7 @@ def _stub_mcp_dependencies():
 
 _stub_mcp_dependencies()
 
-from worker_bridge import server  # noqa: E402
+from ordo_mentium import server  # noqa: E402
 
 
 class SlowCounter:
@@ -149,7 +149,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
                  'checks': [['python', '-m', 'unittest']], 'settings': {'privacy': {}},
                  'limits': {'request_bytes': 100000}, 'usage': [],
                  'attempts': [{'dispatched_at': 0}], 'status': 'accepted', 'summary': '',
-                 'attention': None, 'reason': None, 'worker_test': None, 'session': 'sess-1',
+                 'attention': None, 'reason': None, 'subagent_test': None, 'session': 'sess-1',
                  'supervisor': 'owner', 'workspace': None, 'verification': None}
         return server.Run('0' * 32, directory, state), digest
 
@@ -206,7 +206,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
             try:
                 time.sleep(self.delay['value'])
                 staged_run.state['status'] = 'mutated_in_thread'
-                state['pending'] = {'worker_id': staged_run.worker_id, 'sha256': value,
+                state['pending'] = {'subagent_id': staged_run.subagent_id, 'sha256': value,
                                     'base': expected_head, 'commands': commands,
                                     'verification': None, 'status': 'staged'}
             finally:
@@ -221,7 +221,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
-        operation = server.supervisor_integrate(run.worker_id, digest, 'b' * 40, mock.Mock())
+        operation = server.supervisor_integrate(run.subagent_id, digest, 'b' * 40, mock.Mock())
         start_task = asyncio.create_task(server.supervisor_start(mock.Mock()))
         result, started = await asyncio.wait_for(
             asyncio.gather(self.run_with_heartbeat(operation), start_task), 5)
@@ -234,7 +234,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_supervisor_commit_heartbeat(self):
         revision = 'c' * 40
-        self.record['pending'] = {'worker_id': '0' * 32, 'sha256': 'a' * 64,
+        self.record['pending'] = {'subagent_id': '0' * 32, 'sha256': 'a' * 64,
                                   'base': 'b' * 40, 'commands': [], 'verification': None}
 
         def slow_commit(file, state, sha256, subject, body):
@@ -256,7 +256,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['head'], revision)
         self.assertIsNone(result['pending'])
 
-    async def test_worker_verification_fingerprint_heartbeat(self):
+    async def test_subagent_verification_fingerprint_heartbeat(self):
         run, digest = self.make_run('e' * 64)
         run.state['status'] = 'ready_for_review'
         run.state['edit_paths'] = []
@@ -309,7 +309,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
                 self.kwargs = kwargs
                 made.append(self)
 
-        self.record['pending'] = {'worker_id': '0' * 32, 'sha256': 'a' * 64,
+        self.record['pending'] = {'subagent_id': '0' * 32, 'sha256': 'a' * 64,
                                   'base': 'b' * 40, 'commands': [], 'verification': None,
                                   'status': 'staged'}
 
@@ -364,7 +364,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.counter.maximum, 1)
         self.assertGreaterEqual(len(ticks), 8)
 
-    async def test_worker_accept_heartbeat(self):
+    async def test_subagent_accept_heartbeat(self):
         run, digest = self.make_run('b' * 64)
         run.state['status'] = 'ready_for_review'
         run.state['verification'] = {'passed': True, 'sha256': digest}
@@ -386,11 +386,11 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         result = await self.run_with_heartbeat(
-            server.worker_accept(run.worker_id, digest, mock.Mock()))
+            server.subagent_accept(run.subagent_id, digest, mock.Mock()))
         self.assertEqual(result['status'], 'accepted')
         self.assertEqual(self.counter.maximum, 1)
 
-    async def test_worker_accept_rejects_candidate_changed_during_thread(self):
+    async def test_subagent_accept_rejects_candidate_changed_during_thread(self):
         run, digest = self.make_run('c' * 64)
         run.state['status'] = 'ready_for_review'
         run.state['verification'] = {'passed': True, 'sha256': digest}
@@ -409,7 +409,7 @@ class SupervisorResponsiveTests(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         with self.assertRaisesRegex(ValueError, 'stale'):
-            await server.worker_accept(run.worker_id, digest, mock.Mock())
+            await server.subagent_accept(run.subagent_id, digest, mock.Mock())
         self.assertEqual(run.state['status'], 'ready_for_review')
 
     async def test_supervisor_close_releases_gate_during_export(self):

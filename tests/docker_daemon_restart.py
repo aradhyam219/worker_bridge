@@ -1,6 +1,6 @@
 """Manual real-Docker daemon-restart recovery probe (Phase 6).
 
-Run only as the final bridge.yml step on a disposable GitHub-hosted Linux
+Run only as the final ordo.yml step on a disposable GitHub-hosted Linux
 runner, which passes the explicit opt-in and runner.environment values this
 probe checks before touching Docker:
 
@@ -25,14 +25,14 @@ import tempfile
 import time
 import uuid
 
-import worker_bridge.isolation as iso
+import ordo_mentium.isolation as iso
 from tests.docker_recovery import (_candidate_digests, _child_main, _container_ids,
                                    _terminate_child, _volume_labels, _volume_users,
                                    _wait_active)
 
 REPO = Path(__file__).resolve().parents[1]
-OPT_IN_ENV = 'WORKER_BRIDGE_DAEMON_RESTART_PROBE'
-RUNNER_ENVIRONMENT_ENV = 'WORKER_BRIDGE_RUNNER_ENVIRONMENT'
+OPT_IN_ENV = 'ORDO_MENTIUM_DAEMON_RESTART_PROBE'
+RUNNER_ENVIRONMENT_ENV = 'ORDO_MENTIUM_RUNNER_ENVIRONMENT'
 HOLD_SECONDS = 120
 
 
@@ -162,7 +162,7 @@ async def main():
         old_pid = _daemon_pid()
     except Exception as error:
         raise SystemExit(f'cannot read docker.service MainPID: {error}') from error
-    with tempfile.TemporaryDirectory(prefix='worker-bridge-docker-daemon-restart-') as temp:
+    with tempfile.TemporaryDirectory(prefix='ordo-mentium-docker-daemon-restart-') as temp:
         root = Path(temp)
         runs = root / 'runs'
         child_dir, recovery_dir = runs / uuid.uuid4().hex, runs / uuid.uuid4().hex
@@ -175,14 +175,14 @@ async def main():
             'from app import VALUE\nassert VALUE == 2\nprint("candidate ok")\n',
             encoding='utf-8')
         hold_token = uuid.uuid4().hex
-        guest_marker = f'worker-bridge-daemon-restart-hold-{hold_token}'
+        guest_marker = f'ordo-mentium-daemon-restart-hold-{hold_token}'
         (candidate / 'hold.py').write_text(
             'import time\nfrom app import VALUE\n'
             f'print({guest_marker!r}, flush=True)\n'
             f'time.sleep({HOLD_SECONDS})\nassert VALUE == 2\n', encoding='utf-8')
         unrelated_file = root / 'unrelated.txt'
         unrelated_file.write_text('unrelated host file\n', encoding='utf-8')
-        unrelated_volume = f'worker-bridge-probe-unrelated-{uuid.uuid4().hex}'
+        unrelated_volume = f'ordo-mentium-probe-unrelated-{uuid.uuid4().hex}'
         before = _candidate_digests(candidate)
         child_ws = iso.IsolatedWorkspace(child_dir)
         recovery = iso.IsolatedWorkspace(recovery_dir)

@@ -4,7 +4,7 @@ The Windows ``credentials set``/``remove`` guard must refuse to rotate or
 drop the credential while any generation charge is unreconciled -- in a
 project run ledger (``projects/*/runs/*/usage.json``) or in the standalone
 live gateway ledger (``live/usage.json``, written by
-``worker_bridge.live_gateway`` outside any project). Damaged ledgers fail
+``ordo_mentium.live_gateway`` outside any project). Damaged ledgers fail
 closed. Every credential action is mocked and ledgers live in a temporary
 runtime, so no real credential or network is touched.
 """
@@ -18,12 +18,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from worker_bridge import cli, host, live_gateway, state_store
+from ordo_mentium import cli, host, live_gateway, state_store
 
 FAKE_KEY = 'sk-or-v1-' + '0' * 64
 UNRESOLVED = 'Unreconciled generation charges'
 STANDALONE = Path('live') / 'usage.json'
-PROJECT = Path('projects') / 'proj' / 'runs' / 'worker-1' / 'usage.json'
+PROJECT = Path('projects') / 'proj' / 'runs' / 'subagent-1' / 'usage.json'
 
 
 class CredentialLedgerTests(unittest.TestCase):
@@ -47,12 +47,12 @@ class CredentialLedgerTests(unittest.TestCase):
         return path
 
     def _invoke(self, action, *, allow_unresolved=False):
-        windows = types.ModuleType('worker_bridge.windows')
+        windows = types.ModuleType('ordo_mentium.windows')
         windows.save_key = self.save_key
         windows.remove_key = self.remove_key
         windows.LEGACY_TARGET = 'codex-muse-ember-pilot'
         stdin = types.SimpleNamespace(isatty=lambda: True)
-        with mock.patch.dict(sys.modules, {'worker_bridge.windows': windows}), \
+        with mock.patch.dict(sys.modules, {'ordo_mentium.windows': windows}), \
                 mock.patch.object(sys, 'platform', 'win32'), \
                 mock.patch.object(sys, 'stdin', stdin), \
                 mock.patch.object(cli, 'RUNTIME', self.runtime), \
@@ -139,7 +139,7 @@ class CredentialLedgerTests(unittest.TestCase):
 
     def test_counter_only_does_not_block(self):
         # The counter alone does not block here: this guard only checks the
-        # cost of recorded generations. worker_accounting still counts a
+        # cost of recorded generations. subagent_accounting still counts a
         # request with no generation ID as unresolved, so review it separately.
         counter = self.runtime / PROJECT.parent / 'request-count.txt'
         counter.parent.mkdir(parents=True, exist_ok=True)

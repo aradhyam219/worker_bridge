@@ -27,7 +27,7 @@ import tempfile
 import time
 import uuid
 
-import worker_bridge.isolation as iso
+import ordo_mentium.isolation as iso
 
 REPO = Path(__file__).resolve().parents[1]
 HOLD_SECONDS = 20
@@ -116,7 +116,7 @@ async def main():
         raise SystemExit(
             'Docker recovery probe requires a running local Docker engine and '
             f'the prepared image {iso.IMAGE!r} (it builds/starts neither): {error}')
-    with tempfile.TemporaryDirectory(prefix='worker-bridge-docker-recovery-') as temp:
+    with tempfile.TemporaryDirectory(prefix='ordo-mentium-docker-recovery-') as temp:
         root = Path(temp)
         runs = root / 'runs'
         child_dir, recovery_dir = runs / uuid.uuid4().hex, runs / uuid.uuid4().hex
@@ -133,7 +133,7 @@ async def main():
             f'time.sleep({HOLD_SECONDS})\nassert VALUE == 2\n', encoding='utf-8')
         unrelated_file = root / 'unrelated.txt'
         unrelated_file.write_text('unrelated host file\n', encoding='utf-8')
-        unrelated_volume = f'worker-bridge-probe-unrelated-{uuid.uuid4().hex}'
+        unrelated_volume = f'ordo-mentium-probe-unrelated-{uuid.uuid4().hex}'
         before = _candidate_digests(candidate)
         child_ws = iso.IsolatedWorkspace(child_dir)
         recovery = iso.IsolatedWorkspace(recovery_dir)

@@ -11,10 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from worker_bridge import python_checks
-from worker_bridge.fixture import git, verify_command
-from worker_bridge.project import candidate as project_candidate
-from worker_bridge.verification import Verification, read_only_report
+from ordo_mentium import python_checks
+from ordo_mentium.fixture import git, verify_command
+from ordo_mentium.project import candidate as project_candidate
+from ordo_mentium.verification import Verification, read_only_report
 
 PY = sys.executable
 try:
@@ -54,16 +54,16 @@ class ProjectCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ModuleImportTests(unittest.TestCase):
-    def test_bridge_modules_import(self):
-        import worker_bridge.integration  # noqa: F401
-        import worker_bridge.isolation  # noqa: F401
-        import worker_bridge.server  # noqa: F401
+    def test_ordo_modules_import(self):
+        import ordo_mentium.integration  # noqa: F401
+        import ordo_mentium.isolation  # noqa: F401
+        import ordo_mentium.server  # noqa: F401
 
     def test_default_image_tag_and_freshness_label(self):
-        import worker_bridge.isolation as isolation
-        self.assertEqual(isolation.IMAGE, 'worker-bridge-isolated:2.4.5-verifier1')
+        import ordo_mentium.isolation as isolation
+        self.assertEqual(isolation.IMAGE, 'ordo-mentium-isolated:2.4.5-verifier1')
         dockerfile = (Path(isolation.ASSETS) / 'Dockerfile').read_text(encoding='utf-8')
-        self.assertIn('LABEL worker-bridge-verifier="3"', dockerfile)
+        self.assertIn('LABEL ordo-mentium-verifier="3"', dockerfile)
         self.assertNotIn('pip install', dockerfile)  # no pytest in the default image
 
 
@@ -260,7 +260,7 @@ class ClassifyAndRootsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Ambiguous'):
             python_checks.detect_import_roots(self.root)
         self.write('pyproject.toml',
-                   '[tool.worker_bridge]\npython_import_roots = ["src"]\n')
+                   '[tool.ordo_mentium]\npython_import_roots = ["src"]\n')
         roots = python_checks.detect_import_roots(self.root)
         self.assertEqual(roots, [(self.root / 'src').resolve()])
 
@@ -355,7 +355,7 @@ class NativeRunnerTests(ProjectCase):
         self.write('libs/a/src/pkga/__init__.py', 'VALUE = 1\n')
         self.write('libs/b/src/pkgb/__init__.py', 'VALUE = 2\n')
         self.write('pyproject.toml',
-                   '[tool.worker_bridge]\npython_import_roots = ["libs/a/src", "libs/b/src"]\n')
+                   '[tool.ordo_mentium]\npython_import_roots = ["libs/a/src", "libs/b/src"]\n')
         self.write('tests/test_multi.py',
                    'import unittest\nfrom pkga import VALUE as A\nfrom pkgb import VALUE as B\n'
                    'class T(unittest.TestCase):\n    def test_v(self): self.assertEqual((A, B), (1, 2))\n')
@@ -596,7 +596,7 @@ class GuestSharingTests(ProjectCase):
     def test_trailer_takes_last_line_from_bounded_tail(self):
         log = Path(self.directory.name) / 'big.log'
         real = {'passed': True, 'kind': 'unittest', 'runner_version': python_checks.RUNNER_VERSION}
-        log.write_text('x' * 100000 + '\nnoise\nWORKER_BRIDGE_CHECK_RESULT '
+        log.write_text('x' * 100000 + '\nnoise\nORDO_MENTIUM_CHECK_RESULT '
                        + json.dumps(real) + '\n', encoding='utf-8')
         trailer = python_checks.parse_trailer_file(log, limit=4096)
         self.assertEqual(trailer, real)
@@ -661,7 +661,7 @@ class BindingTests(ProjectCase):
     def test_verifier_config_changes_with_explicit_roots(self):
         self.write('src/mypkg/__init__.py')
         before = python_checks.verifier_config(self.root, [[PY, '-m', 'unittest']])
-        self.write('pyproject.toml', '[tool.worker_bridge]\npython_import_roots = ["src"]\n')
+        self.write('pyproject.toml', '[tool.ordo_mentium]\npython_import_roots = ["src"]\n')
         after = python_checks.verifier_config(self.root, [[PY, '-m', 'unittest']])
         self.assertNotEqual(python_checks.config_digest(before), python_checks.config_digest(after))
         self.assertTrue(after['explicit_roots'])
@@ -723,7 +723,7 @@ class IntegrityOnlyTests(ProjectCase):
 
 class AbandonedVerifyVolumeTests(unittest.TestCase):
     def setUp(self):
-        import worker_bridge.isolation as isolation
+        import ordo_mentium.isolation as isolation
         self.isolation = isolation
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -731,7 +731,7 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
         self.owner = 'a' * 32
 
     def volume_name(self, number=1):
-        return f'worker-bridge-verify-{number:032x}'
+        return f'ordo-mentium-verify-{number:032x}'
 
     def labels(self, volume, owner=None):
         return {self.isolation.VERIFY_LABEL_OWNER: self.owner if owner is None else owner,
@@ -780,7 +780,7 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
         self.assertIn(('volume', 'rm', volume), calls)
         self.assertFalse(path.exists())
 
-    def test_later_worker_can_reclaim_only_dead_scratch_in_its_project(self):
+    def test_later_subagent_can_reclaim_only_dead_scratch_in_its_project(self):
         runs = self.root / 'runs'
         old, new = [self.isolation.IsolatedWorkspace(runs / (name * 32)) for name in 'ab']
         self.assertNotEqual(old.volume, new.volume)
@@ -827,14 +827,14 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
         marker_dir.mkdir()
         unrelated = self.root / 'unrelated.txt'
         unrelated.write_bytes(b'unrelated host file\n')
-        persistent = marker_dir / f'worker-bridge-{self.owner}-workspace'
+        persistent = marker_dir / f'ordo-mentium-{self.owner}-workspace'
         persistent.write_bytes(b'persistent workspace marker\n')
         fake, calls = self.make_fake(labels=lambda name: self.labels(name))
         ready = self.root / 'ready'
         script = dedent('''
             import sys
             from pathlib import Path
-            from worker_bridge.isolation import _VerifyMarker
+            from ordo_mentium.isolation import _VerifyMarker
             registry, owner, volume, ready = sys.argv[1:5]
             marker = _VerifyMarker.create(registry, owner, volume)
             try:
@@ -844,7 +844,7 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
                 marker.finish(remove_file=False)
             ''')
         # cwd puts this checkout first for `-c`, so the child imports
-        # the repo's worker_bridge rather than an installed copy.
+        # the repo's ordo_mentium rather than an installed copy.
         repo = Path(__file__).resolve().parents[1]
         child = subprocess.Popen(
             [PY, '-B', '-c', script, str(self.root), self.owner, volume,
@@ -934,7 +934,7 @@ class AbandonedVerifyVolumeTests(unittest.TestCase):
         self.assertEqual(self.cleanup(fake), 0)
 
     def test_persistent_volume_names_are_excluded(self):
-        persistent = f'worker-bridge-{self.owner}-workspace'
+        persistent = f'ordo-mentium-{self.owner}-workspace'
         self.assertFalse(self.isolation._verify_labels_ok(
             persistent, self.labels(self.volume_name()), self.owner))
         marker_dir = self.root / self.isolation.VERIFY_MARKER_DIRNAME
@@ -1016,7 +1016,7 @@ class _FakeProcess:
 
 class IsolatedVerifyRetryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        import worker_bridge.isolation as isolation
+        import ordo_mentium.isolation as isolation
         self.isolation = isolation
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

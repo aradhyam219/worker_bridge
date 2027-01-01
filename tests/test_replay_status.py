@@ -1,4 +1,4 @@
-"""LiveGateway.replay_blocked in the project worker lifecycle (via Run.execute)."""
+"""LiveGateway.replay_blocked in the project subagent lifecycle (via Run.execute)."""
 import asyncio
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from worker_bridge import server
+from ordo_mentium import server
 
 
 class FakeGateway:
@@ -142,12 +142,12 @@ class ReplayBlockedTests(unittest.IsolatedAsyncioTestCase):
         elif kind != 'ahead':
             raise AssertionError(kind)
 
-    def persisted(self, kind, worker_id='b' * 32, **overrides):
-        """A saved run directory as a hard-killed bridge would leave it."""
+    def persisted(self, kind, subagent_id='b' * 32, **overrides):
+        """A saved run directory as a hard-killed ordo would leave it."""
         run = make_run(self.root, **overrides)
         run.save()
         runs = self.root / 'runs'
-        destination = runs / worker_id
+        destination = runs / subagent_id
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
             shutil.rmtree(destination)
@@ -201,7 +201,7 @@ class ReplayBlockedTests(unittest.IsolatedAsyncioTestCase):
     async def test_get_hard_kill_settled_or_no_send_recovers_and_launches(self):
         for kind in ('settled', 'none'):
             with self.subTest(kind=kind):
-                self.persisted(kind, worker_id='c' * 32)
+                self.persisted(kind, subagent_id='c' * 32)
                 run = server.get('c' * 32, 'owner')
                 self.assertEqual(run.state['status'], 'cancelled')
                 self.assertNotIn('replay_blocked', run.state)
@@ -210,7 +210,7 @@ class ReplayBlockedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('replay_blocked', seen[0])
 
     async def test_claim_refuses_unresolved_running_and_leaves_record_untouched(self):
-        destination, _ = self.persisted('ahead', worker_id='d' * 32)
+        destination, _ = self.persisted('ahead', subagent_id='d' * 32)
         with self.assertRaisesRegex(ValueError, 'unsettled billing'):
             server.claim_project_work('owner')
         on_disk = json.loads((destination / 'status.json').read_text(encoding='utf-8'))
@@ -218,7 +218,7 @@ class ReplayBlockedTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('replay_blocked', on_disk)
 
     async def test_claim_settled_running_recovers_as_plain_cancelled(self):
-        destination, _ = self.persisted('settled', worker_id='e' * 32)
+        destination, _ = self.persisted('settled', subagent_id='e' * 32)
         server.claim_project_work('owner')
         on_disk = json.loads((destination / 'status.json').read_text(encoding='utf-8'))
         self.assertEqual(on_disk['status'], 'cancelled')
@@ -253,7 +253,7 @@ class ReplayBlockedTests(unittest.IsolatedAsyncioTestCase):
     async def test_active_cancellation_after_known_refusal_does_not_block(self):
         async def fake_supervise(profile, instruction, expected):
             self.gateway.provider_error = (
-                'OpenRouter rejected the worker request (HTTP 429)')
+                'OpenRouter rejected the subagent request (HTTP 429)')
             raise asyncio.CancelledError
 
         directory = self.root / 'run'

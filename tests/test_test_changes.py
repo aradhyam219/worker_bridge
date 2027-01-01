@@ -1,4 +1,4 @@
-"""Test-change advisory for worker_result, built from exact git candidates."""
+"""Test-change advisory for subagent_result, built from exact git candidates."""
 import sys
 import tempfile
 import unittest
@@ -6,8 +6,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
-from worker_bridge import project as git_project, server
-from worker_bridge.fixture import git
+from ordo_mentium import project as git_project, server
+from ordo_mentium.fixture import git
 
 
 EDIT_PATHS = ['app.py', 'unrelated.py', 'tests/', 'pyproject.toml', 'pytest.ini',
@@ -152,7 +152,7 @@ class RealGitCandidateTests(GitRepoCase, unittest.TestCase):
             'src/testing/helper.py']))
 
 
-class WorkerResultAdvisoryTests(GitRepoCase, unittest.IsolatedAsyncioTestCase):
+class SubagentResultAdvisoryTests(GitRepoCase, unittest.IsolatedAsyncioTestCase):
     def make_run(self, execution, name):
         directory = self.base_dir / f'run-{name}'
         directory.mkdir()
@@ -165,7 +165,7 @@ class WorkerResultAdvisoryTests(GitRepoCase, unittest.IsolatedAsyncioTestCase):
                  'verification': None,
                  'summary': '', 'attention': None, 'attempts': [{'dispatched_at': 0}]}
         if execution == 'isolated':
-            state['image'] = 'worker-test:1'
+            state['image'] = 'subagent-test:1'
             state['export_pending'] = False
         return server.Run('a' * 32 if name == 'native' else 'b' * 32, directory, state)
 
@@ -178,9 +178,9 @@ class WorkerResultAdvisoryTests(GitRepoCase, unittest.IsolatedAsyncioTestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        return await server.worker_result(run.worker_id, mock.Mock())
+        return await server.subagent_result(run.subagent_id, mock.Mock())
 
-    async def test_worker_result_advisory_native_and_isolated(self):
+    async def test_subagent_result_advisory_native_and_isolated(self):
         write(self.root, 'tests/test_app.py', 'VALUE = 2\n')
         write(self.root, 'app.py', 'VALUE = 2\n')
         for execution in ('native', 'isolated'):
@@ -194,7 +194,7 @@ class WorkerResultAdvisoryTests(GitRepoCase, unittest.IsolatedAsyncioTestCase):
                 self.assertIn('tests/test_app.py', result['patch'])
                 self.assertEqual(result['sha256'], run.candidate()[1])
 
-    async def test_worker_result_omits_advisory_without_test_changes(self):
+    async def test_subagent_result_omits_advisory_without_test_changes(self):
         write(self.root, 'app.py', 'VALUE = 2\n')
         run = self.make_run('native', 'clean')
         result = await self.result_for(run)

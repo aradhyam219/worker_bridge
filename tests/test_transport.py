@@ -10,9 +10,9 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-from worker_bridge import live_gateway as gateway
+from ordo_mentium import live_gateway as gateway
 
-MODEL = 'example/worker'
+MODEL = 'example/subagent'
 ROUTE = 'approved/global'
 SECRET = 'SECRET_MARKER_9f27'
 

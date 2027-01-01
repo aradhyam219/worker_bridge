@@ -46,7 +46,7 @@ def _stub_mcp_dependencies():
 
 _stub_mcp_dependencies()
 
-from worker_bridge import server  # noqa: E402
+from ordo_mentium import server  # noqa: E402
 
 
 class FakeVerification:
@@ -69,10 +69,10 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
         self.repo.mkdir()
         self.runs = self.root / 'runs'
         self.runs.mkdir()
-        self.worker_base = 'b' * 40
+        self.subagent_base = 'b' * 40
         self.expected_head = 'e' * 40
         self.digest = 'a' * 64
-        self.worker_id = '0' * 32
+        self.subagent_id = '0' * 32
         self.stage_status = 'staged'
         self.stage_calls = 0
         self.drift_after_stage = False
@@ -82,7 +82,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
                        'branch': 'refs/heads/codex/supervisor-test',
                        'destination': str(self.repo),
                        'destination_branch': 'refs/heads/main',
-                       'base': self.worker_base, 'head': self.expected_head,
+                       'base': self.subagent_base, 'head': self.expected_head,
                        'pending': None, 'integrated': []}
         FakeVerification.made.clear()
 
@@ -100,7 +100,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
 
         def fake_stage(file, state, staged_run, patch, value, expected_head, commands):
             self.stage_calls += 1
-            state['pending'] = {'worker_id': staged_run.worker_id, 'sha256': value,
+            state['pending'] = {'subagent_id': staged_run.subagent_id, 'sha256': value,
                                 'base': expected_head, 'commands': commands,
                                 'verification': None, 'status': self.stage_status}
 
@@ -138,15 +138,15 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
         cwd = self.root / 'checkout'
         cwd.mkdir(parents=True, exist_ok=True)
         state = {'target': 'project', 'backend': 'live', 'execution': 'native',
-                 'image': None, 'base': base or self.worker_base,
+                 'image': None, 'base': base or self.subagent_base,
                  'checkout': str(cwd), 'edit_paths': ['app.py'], 'checks': [],
                  'settings': {'privacy': {}}, 'limits': {'request_bytes': 100000},
                  'usage': [], 'attempts': [{'dispatched_at': 0}], 'status': 'accepted',
                  'summary': '', 'attention': None, 'reason': None,
-                 'worker_test': None, 'session': 'sess-1', 'supervisor': 'owner',
+                 'subagent_test': None, 'session': 'sess-1', 'supervisor': 'owner',
                  'workspace': None,
                  'verification': {'passed': True, 'sha256': self.digest}}
-        run = server.Run(self.worker_id, directory, state)
+        run = server.Run(self.subagent_id, directory, state)
         run.candidate = lambda: (b'patch', self.digest)
         return run
 
@@ -156,10 +156,10 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_positive_changed_base_auto_verifies(self):
         result = await server.supervisor_integrate(
-            self.worker_id, self.digest, self.expected_head, mock.Mock(),
+            self.subagent_id, self.digest, self.expected_head, mock.Mock(),
             auto_revalidate=True)
         self.assertEqual(len(FakeVerification.made), 1)
-        self.assertEqual(result['pending']['worker_id'], self.worker_id)
+        self.assertEqual(result['pending']['subagent_id'], self.subagent_id)
         self.assertEqual(result['pending']['sha256'], self.digest)
         self.assertEqual(result['pending']['base'], self.expected_head)
         self.assertEqual(result['pending']['status'], 'staged')
@@ -168,7 +168,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_opt_in_does_not_verify(self):
         result = await server.supervisor_integrate(
-            self.worker_id, self.digest, self.expected_head, mock.Mock())
+            self.subagent_id, self.digest, self.expected_head, mock.Mock())
         self.assertEqual(FakeVerification.made, [])
         self.assertEqual(result['pending']['status'], 'staged')
         self.assertIsNone(result['pending']['verification'])
@@ -176,7 +176,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_base_opt_in_does_not_verify(self):
         self.run.state['base'] = self.expected_head
         result = await server.supervisor_integrate(
-            self.worker_id, self.digest, self.expected_head, mock.Mock(),
+            self.subagent_id, self.digest, self.expected_head, mock.Mock(),
             auto_revalidate=True)
         self.assertEqual(FakeVerification.made, [])
         self.assertEqual(result['pending']['status'], 'staged')
@@ -184,7 +184,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
     async def test_conflict_does_not_verify_or_raise(self):
         self.stage_status = 'needs_resolution'
         result = await server.supervisor_integrate(
-            self.worker_id, self.digest, self.expected_head, mock.Mock(),
+            self.subagent_id, self.digest, self.expected_head, mock.Mock(),
             auto_revalidate=True)
         self.assertEqual(FakeVerification.made, [])
         self.assertEqual(result['pending']['status'], 'needs_resolution')
@@ -194,7 +194,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
         self.drift_after_stage = True
         with self.assertRaisesRegex(ValueError, 'before verification'):
             await server.supervisor_integrate(
-                self.worker_id, self.digest, self.expected_head, mock.Mock(),
+                self.subagent_id, self.digest, self.expected_head, mock.Mock(),
                 auto_revalidate=True)
         self.assertEqual(FakeVerification.made, [])
 
@@ -204,11 +204,11 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parameters['timeout_seconds'].default, 120)
 
     async def test_private_helper_expected_stage_rejects_mismatch(self):
-        self.record['pending'] = {'worker_id': self.worker_id, 'sha256': self.digest,
+        self.record['pending'] = {'subagent_id': self.subagent_id, 'sha256': self.digest,
                                   'base': self.expected_head, 'commands': [],
                                   'verification': None, 'status': 'staged'}
         server.integration_check = None
-        bound = (self.worker_id, 'd' * 64, self.expected_head, ('f' * 64, 'tree'))
+        bound = (self.subagent_id, 'd' * 64, self.expected_head, ('f' * 64, 'tree'))
         with self.assertRaisesRegex(ValueError, 'before verification'):
             await server._start_supervisor_verification(mock.Mock(), 120, bound)
         self.assertEqual(FakeVerification.made, [])
@@ -220,7 +220,7 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(server.integration, 'fingerprint', changed):
             with self.assertRaisesRegex(ValueError, 'before verification'):
                 await server.supervisor_integrate(
-                    self.worker_id, self.digest, self.expected_head, mock.Mock(),
+                    self.subagent_id, self.digest, self.expected_head, mock.Mock(),
                     auto_revalidate=True)
         self.assertEqual(changed.call_count, 2)
         self.assertEqual(FakeVerification.made, [])
@@ -229,13 +229,13 @@ class AutoRevalidateTests(unittest.IsolatedAsyncioTestCase):
         self.drift_status_after_stage = True
         with self.assertRaisesRegex(ValueError, 'before verification'):
             await server.supervisor_integrate(
-                self.worker_id, self.digest, self.expected_head, mock.Mock(),
+                self.subagent_id, self.digest, self.expected_head, mock.Mock(),
                 auto_revalidate=True)
         self.assertEqual(FakeVerification.made, [])
 
     async def test_manual_verify_start_unchanged(self):
         await server.supervisor_integrate(
-            self.worker_id, self.digest, self.expected_head, mock.Mock())
+            self.subagent_id, self.digest, self.expected_head, mock.Mock())
         self.assertEqual(FakeVerification.made, [])
         result = await server.supervisor_verify_start(mock.Mock())
         self.assertEqual(len(FakeVerification.made), 1)

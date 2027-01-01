@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from worker_bridge.fixture import git
-from worker_bridge.project import candidate, cleanup_generated_artifacts
-from worker_bridge.telemetry import combine_token_accounting, prompt_diagnostics, token_accounting
+from ordo_mentium.fixture import git
+from ordo_mentium.project import candidate, cleanup_generated_artifacts
+from ordo_mentium.telemetry import combine_token_accounting, prompt_diagnostics, token_accounting
 
 
 class ArtifactTests(unittest.TestCase):

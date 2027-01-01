@@ -29,7 +29,7 @@ async def verify(home):
     run('git', '-C', source, 'init', '-q')
     (source / 'app.py').write_text('VALUE = 1\n')
     run('git', '-C', source, 'add', 'app.py')
-    run('git', '-C', source, '-c', 'user.name=Bridge Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Fixture')
+    run('git', '-C', source, '-c', 'user.name=Ordo Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Fixture')
     directory = source / '.codex'
     directory.mkdir()
     config = directory / 'config.toml'
@@ -42,13 +42,13 @@ async def verify(home):
     assert first == config.read_bytes()
     data = tomllib.loads(first.decode())
     assert data['mcp_servers']['another'] == {'command': 'example'}
-    entry = data['mcp_servers']['openrouter_workers']
-    assert entry['cwd'] == home.as_posix() and entry['env']['WORKER_BRIDGE_HOME'] == home.as_posix()
-    assert entry['args'][:3] == ['-I', '-m', 'worker_bridge.server']
+    entry = data['mcp_servers']['ordo_mentium']
+    assert entry['cwd'] == home.as_posix() and entry['env']['ORDO_MENTIUM_HOME'] == home.as_posix()
+    assert entry['args'][:3] == ['-I', '-m', 'ordo_mentium.server']
     config.write_bytes(first.replace(b'startup_timeout_sec = 20', b'startup_timeout_sec = 11') + b'\n[unrelated]\nvalue = 3\n')
     run(*command, '--replace')
     updated = tomllib.loads(config.read_text(encoding='utf-8'))
-    assert updated['mcp_servers']['openrouter_workers'] == entry and updated['unrelated']['value'] == 3
+    assert updated['mcp_servers']['ordo_mentium'] == entry and updated['unrelated']['value'] == 3
     async with connection(entry) as client:
         error, status = await call(client, 'project_status', 2)
         installed_version = run(sys.executable, launcher, 'version').strip()
@@ -58,9 +58,9 @@ async def verify(home):
             f'plugin.json={plugin_version!r} pyproject.toml={project_version!r} '
             f'launcher={installed_version!r} project_status={status.get("version")!r}')
         _, send, receive = client
-        await send('tools/call', {'name': 'worker_protocol', 'arguments': {}}, 3)
+        await send('tools/call', {'name': 'subagent_protocol', 'arguments': {}}, 3)
         protocol = await receive(3)
-        assert not protocol.get('isError') and 'Worker Bridge operating protocol' in protocol['content'][0]['text']
+        assert not protocol.get('isError') and 'Ordo Mentium operating protocol' in protocol['content'][0]['text']
         error, state = await call(client, 'supervisor_start', 4)
         assert not error and state['destination'] == str(source), state
         error, closed = await call(client, 'supervisor_close', 5)

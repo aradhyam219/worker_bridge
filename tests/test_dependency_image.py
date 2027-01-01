@@ -21,8 +21,8 @@ class DependencyImageExampleTests(unittest.TestCase):
         cls.requirements = read(EXAMPLE / "requirements.txt")
         cls.example_test = read(EXAMPLE / "test_dependency.py")
         cls.doc = read(ROOT / "docs" / "ISOLATION.md")
-        cls.workflow = read(ROOT / ".github" / "workflows" / "bridge.yml")
-        isolation = read(ROOT / "worker_bridge" / "isolation.py")
+        cls.workflow = read(ROOT / ".github" / "workflows" / "ordo.yml")
+        isolation = read(ROOT / "ordo_mentium" / "isolation.py")
         match = re.search(r"IMAGE = '([^']+)'", isolation)
         cls.default_image = match.group(1) if match else ""
 
@@ -44,7 +44,7 @@ class DependencyImageExampleTests(unittest.TestCase):
         self.assertLess(root_at, install_at)
         self.assertLess(install_at, restored_at)
         self.assertLess(copied_at, restored_at)
-        self.assertIn("chmod 0755 /opt/worker-bridge-example", self.dockerfile[copied_at:restored_at])
+        self.assertIn("chmod 0755 /opt/ordo-mentium-example", self.dockerfile[copied_at:restored_at])
         self.assertEqual(self.dockerfile.count("USER 65532:65532"), 1)
         self.assertGreater(restored_at, root_at)
         for token in ("docker.sock", "--privileged"):
@@ -64,7 +64,7 @@ class DependencyImageExampleTests(unittest.TestCase):
         self.assertIn("--require-hashes", self.dockerfile)
         self.assertIn("--only-binary=:all:", self.dockerfile)
         self.assertIn("--no-index", self.dockerfile)
-        self.assertIn("--find-links=/opt/worker-bridge-example/wheels", self.dockerfile)
+        self.assertIn("--find-links=/opt/ordo-mentium-example/wheels", self.dockerfile)
         self.assertIn(SIX_WHEEL, self.dockerfile)
         self.assertIn("python -m pip install", self.dockerfile)
 
@@ -79,11 +79,11 @@ class DependencyImageExampleTests(unittest.TestCase):
         workflow = self.workflow
         step_at = workflow.index("Test offline dependency image example")
         step = workflow[step_at:]
-        build_isolation_at = workflow.index("python -m worker_bridge.cli build-isolation")
+        build_isolation_at = workflow.index("python -m ordo_mentium.cli build-isolation")
         download_at = step.index("python -m pip download")
         build_at = step.index("docker build --network=none")
         uid_at = step.index("os.geteuid() == 65532")
-        run_at = step.index("/opt/worker-bridge-example/test_dependency.py")
+        run_at = step.index("/opt/ordo-mentium-example/test_dependency.py")
         self.assertLess(build_isolation_at, step_at)
         self.assertLess(download_at, build_at)
         self.assertLess(build_at, uid_at)
@@ -91,7 +91,7 @@ class DependencyImageExampleTests(unittest.TestCase):
         self.assertIn("if: runner.os == 'Linux'", step)
         self.assertIn("python -m tests.isolated_backend", workflow[:step_at])
         self.assertIn("python -m tests.isolated_project", workflow[:step_at])
-        self.assertIn("$RUNNER_TEMP/worker-bridge-example", step)
+        self.assertIn("$RUNNER_TEMP/ordo-mentium-example", step)
         self.assertIn('--require-hashes', step)
         self.assertIn("-r examples/isolation/requirements.txt", step)
         self.assertIn('-d "$example_context/wheels"', step)
@@ -101,14 +101,14 @@ class DependencyImageExampleTests(unittest.TestCase):
         self.assertNotIn("--user", step)
 
     def test_docs_describe_offline_staging_and_cli_flow(self):
-        self.assertIn("worker-bridge build-isolation", self.doc)
+        self.assertIn("ordo-mentium build-isolation", self.doc)
         self.assertIn("python -m pip download --only-binary=:all: --require-hashes", self.doc)
         self.assertIn("-d examples/isolation/wheels", self.doc)
-        self.assertIn("docker tag <image-id> worker-bridge-isolated:local-pinned", self.doc)
+        self.assertIn("docker tag <image-id> ordo-mentium-isolated:local-pinned", self.doc)
         self.assertIn("docker build --network=none", self.doc)
         self.assertIn("--build-arg BASE_IMAGE=", self.doc)
         self.assertNotIn("BASE_IMAGE=sha256:", self.doc)
-        self.assertIn("worker-bridge policy execution", self.doc)
+        self.assertIn("ordo-mentium policy execution", self.doc)
         self.assertIn("--mode isolated", self.doc)
         self.assertIn("--network none", self.doc)
         self.assertIn("65532", self.doc)

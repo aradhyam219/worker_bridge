@@ -56,7 +56,7 @@ def _stub_mcp_dependencies():
 
 _stub_mcp_dependencies()
 
-from worker_bridge import project as git_project, server  # noqa: E402
+from ordo_mentium import project as git_project, server  # noqa: E402
 
 
 def supervisor_record(root, **overrides):
@@ -110,11 +110,11 @@ class SlowDispatchTests(unittest.IsolatedAsyncioTestCase):
         server.active.clear()
         self.addCleanup(server.active.clear)
 
-    def destination(self, worker_id):
-        return self.worktrees / f'worker-{worker_id}' / self.repo.name
+    def destination(self, subagent_id):
+        return self.worktrees / f'subagent-{subagent_id}' / self.repo.name
 
     def install_checkout(self, delay=0.0, error=None):
-        def checkout(root, worker_id, base=None, isolated=False):
+        def checkout(root, subagent_id, base=None, isolated=False):
             with self.checkout_lock:
                 self.checkout_state['current'] += 1
                 self.checkout_state['calls'] += 1
@@ -124,7 +124,7 @@ class SlowDispatchTests(unittest.IsolatedAsyncioTestCase):
             try:
                 if delay:
                     time.sleep(delay)
-                destination = self.worktrees / f'worker-{worker_id}' / Path(root).name
+                destination = self.worktrees / f'subagent-{subagent_id}' / Path(root).name
                 destination.mkdir(parents=True)
                 (destination / 'work.txt').write_text('partial\n', encoding='utf-8')
                 if error is not None:
@@ -140,7 +140,7 @@ class SlowDispatchTests(unittest.IsolatedAsyncioTestCase):
         return checkout
 
     async def dispatch(self):
-        return await server.worker_start_project(
+        return await server.subagent_start_project(
             'do it', 'm', 'r', mock.Mock(), edit_paths=['app.py'],
             checks=[['python', '-m', 'unittest']])
 
@@ -243,9 +243,9 @@ class SlowDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.repo / 'keep.txt').is_file())
         # The failure released serialization so a later dispatch can run.
         patcher = mock.patch.object(git_project, 'checkout_project',
-                                    lambda root, worker_id, base=None, isolated=False: (
+                                    lambda root, subagent_id, base=None, isolated=False: (
                                         'b' * 40,
-                                        self.worktrees / f'worker-{worker_id}' / Path(root).name))
+                                        self.worktrees / f'subagent-{subagent_id}' / Path(root).name))
         patcher.start()
         self.addCleanup(patcher.stop)
         result = await asyncio.wait_for(self.dispatch(), 5)

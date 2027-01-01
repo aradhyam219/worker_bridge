@@ -15,7 +15,7 @@ from contextlib import ExitStack
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_HOME = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'WorkerBridge'
+DEFAULT_HOME = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'OrdoMentium'
 
 
 def lock_stream(stream):
@@ -45,7 +45,7 @@ def active_locks(data, stack):
         try:
             lock_stream(stream)
         except OSError:
-            raise ValueError('A Worker Bridge server has active work. Finish or cancel it before updating.') from None
+            raise ValueError('A Ordo Mentium server has active work. Finish or cancel it before updating.') from None
 
 
 def setup(home, legacy=None):
@@ -69,7 +69,7 @@ def setup(home, legacy=None):
         if current and legacy and Path(current['data']).resolve() != legacy:
             raise ValueError('This install already owns a different data directory')
         if legacy and not (legacy / 'projects').is_dir():
-            raise ValueError('Expected the original bridge .runtime directory')
+            raise ValueError('Expected the original ordo .runtime directory')
         data = Path(current.get('data', legacy or home / 'data')).resolve()
         data.mkdir(parents=True, exist_ok=True)
         version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
@@ -77,9 +77,9 @@ def setup(home, legacy=None):
             ROOT / 'pyproject.toml',
             ROOT / 'setup.py',
             ROOT / 'requirements-windows.txt',
-            *sorted((ROOT / 'worker_bridge').rglob('*.py')),
-            ROOT / 'worker_bridge/protocol.md',
-            ROOT / 'worker_bridge/isolation_assets/Dockerfile',
+            *sorted((ROOT / 'ordo_mentium').rglob('*.py')),
+            ROOT / 'ordo_mentium/protocol.md',
+            ROOT / 'ordo_mentium/isolation_assets/Dockerfile',
         ]
         digest = hashlib.sha256()
         if not windows:
@@ -106,7 +106,7 @@ def setup(home, legacy=None):
                                    for name in ('cache', 'config', 'data', 'state')}}
             env.pop('OPENROUTER_API_KEY', None)
             subprocess.run([str(executable), '--version'], env=env, check=True)
-            run(python, '-I', '-c', 'import worker_bridge.server; import importlib.resources as r; assert (r.files("worker_bridge") / "fixtures/filter_lines.py").is_file()')
+            run(python, '-I', '-c', 'import ordo_mentium.server; import importlib.resources as r; assert (r.files("ordo_mentium") / "fixtures/filter_lines.py").is_file()')
             ready.touch()
         active_locks(data, stack)
         previous = current.get('active') if current.get('active') != release else current.get('previous')

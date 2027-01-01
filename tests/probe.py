@@ -2,10 +2,10 @@ import asyncio
 import json
 import uuid
 
-from worker_bridge.acp import OpenCode, RUNTIME
-from worker_bridge.fixture import checkout, verify
-from worker_bridge.fixture_script import steps, tool_call
-from worker_bridge.provider import ScriptedProvider, config
+from ordo_mentium.acp import OpenCode, RUNTIME
+from ordo_mentium.fixture import checkout, verify
+from ordo_mentium.fixture_script import steps, tool_call
+from ordo_mentium.provider import ScriptedProvider, config
 
 
 def finish():
@@ -38,20 +38,20 @@ async def main():
 
     with ScriptedProvider(answer) as fake:
         config(profile, fake.url, 'fake', stop_probe=True)
-        async with OpenCode(profile, cwd, update) as worker:
-            await asyncio.wait_for(worker.open(), 20)
-            assert (await asyncio.wait_for(worker.prompt('Implement ignore case and run tests'), 30))['stopReason'] == 'end_turn'
+        async with OpenCode(profile, cwd, update) as subagent:
+            await asyncio.wait_for(subagent.open(), 20)
+            assert (await asyncio.wait_for(subagent.prompt('Implement ignore case and run tests'), 30))['stopReason'] == 'end_turn'
             assert b'needle.casefold()' in (cwd / 'filter_lines.py').read_bytes(), results
             assert not (await verify(cwd, base))['passed']
             print('First edit and independent negative check passed', flush=True)
-            session = worker.session
-            assert (await asyncio.wait_for(worker.prompt('Implement invert match and rerun the tests'), 30))['stopReason'] == 'end_turn'
-            assert worker.session == session
+            session = subagent.session
+            assert (await asyncio.wait_for(subagent.prompt('Implement invert match and rerun the tests'), 30))['stopReason'] == 'end_turn'
+            assert subagent.session == session
             check = await verify(cwd, base)
             assert check['passed'], (check, results)
             assert any('Ran 4 tests' in json.dumps(event) and r'\nOK' in json.dumps(event) for event in results), results
-            print('Same-session correction and worker + independent tests passed', flush=True)
-            prompt = asyncio.create_task(worker.prompt('Run the harmless cancellation fixture'))
+            print('Same-session correction and subagent + independent tests passed', flush=True)
+            prompt = asyncio.create_task(subagent.prompt('Run the harmless cancellation fixture'))
             try:
                 for _ in range(260):
                     if (cwd / 'heartbeat').exists():
@@ -59,14 +59,14 @@ async def main():
                     await asyncio.sleep(0.15)
                 else:
                     raise AssertionError(f'Cancellation fixture never started: {results[-5:]}')
-                await worker.cancel()
+                await subagent.cancel()
                 assert (await asyncio.wait_for(prompt, 8))['stopReason'] == 'cancelled'
             finally:
                 if not prompt.done():
                     prompt.cancel()
                     await asyncio.gather(prompt, return_exceptions=True)
         pids = [int((cwd / name).read_text()) for name in ('parent.pid', 'child.pid')]
-        from worker_bridge.host import process_running
+        from ordo_mentium.host import process_running
         for _ in range(30):
             if not any(process_running(pid) for pid in pids):
                 break

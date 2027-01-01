@@ -8,10 +8,10 @@ import tarfile
 import io
 import subprocess
 
-from worker_bridge.fixture import git
-from worker_bridge.fixture_script import tool_call
-from worker_bridge.isolation import IsolatedWorkspace, docker, extract_snapshot, sync_mirror
-from worker_bridge.provider import ScriptedProvider, config
+from ordo_mentium.fixture import git
+from ordo_mentium.fixture_script import tool_call
+from ordo_mentium.isolation import IsolatedWorkspace, docker, extract_snapshot, sync_mirror
+from ordo_mentium.provider import ScriptedProvider, config
 
 
 def rejects_bad_archive(root):
@@ -74,10 +74,10 @@ print('containment verified')
             with ScriptedProvider(answer) as upstream:
                 profile = run / 'local_profile'
                 config(profile, upstream.url, 'isolated-fake-token', project_scope=(['app.py'], ['python -B verify.py']))
-                async with workspace.agent(profile, upstream.url, 'isolated-fake-token') as worker:
-                    response = await worker.open()
+                async with workspace.agent(profile, upstream.url, 'isolated-fake-token') as subagent:
+                    response = await subagent.open()
                     assert response['sessionId']
-                    result = await worker.prompt('Change app.py to VALUE = 2 and run python -B verify.py')
+                    result = await subagent.prompt('Change app.py to VALUE = 2 and run python -B verify.py')
                     assert result['stopReason'] == 'end_turn', result
                     assert docker('ps', '-q', '--filter', f'name=^/?{workspace.actor_name}$')
                 assert upstream.requests
@@ -142,7 +142,7 @@ print('containment verified')
             raise
         else:
             await workspace.close()
-    print('Isolated fake worker, broker relay, export, host mirror, and independent verifier passed.')
+    print('Isolated fake subagent, broker relay, export, host mirror, and independent verifier passed.')
 
 
 if __name__ == '__main__':

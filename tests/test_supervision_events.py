@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from worker_bridge import server
+from ordo_mentium import server
 
 
 class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
@@ -23,7 +23,7 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.stop)
         for name, value in {
             'RUNS': Path(self.temp.name), 'PROJECT_ROOT': None,
-            'active': {self.run.worker_id: self.run},
+            'active': {self.run.subagent_id: self.run},
             'project': server.Project(), 'group_observations': {},
             'integration_check': None,
             'selected_runs': lambda owner, ids: [self.run],
@@ -43,16 +43,16 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
             self.run.state['progress'] = 'Reading file'
         task = asyncio.create_task(progress())
         start = time.monotonic()
-        result = await server.worker_wait_group(self.ctx, seconds=1)
+        result = await server.subagent_wait_group(self.ctx, seconds=1)
         await task
         self.assertGreaterEqual(time.monotonic() - start, 0.8)
         self.assertGreater(self.run.lease_until, time.monotonic())
         self.assertEqual(result['events'], [])
-        self.assertEqual(result['workers'][0]['progress'], 'Reading file')
+        self.assertEqual(result['subagents'][0]['progress'], 'Reading file')
 
     async def test_ready_event_and_review_window(self):
-        await server.worker_wait_group(self.ctx, seconds=0)
-        await server.worker_review_window(self.ctx, seconds=180)
+        await server.subagent_wait_group(self.ctx, seconds=0)
+        await server.subagent_review_window(self.ctx, seconds=180)
         self.assertGreater(self.run.lease_until - time.monotonic(), 170)
         async def finish():
             await asyncio.sleep(0.1)
@@ -60,7 +60,7 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
             self.run.task.cancel()
         task = asyncio.create_task(finish())
         start = time.monotonic()
-        result = await server.worker_wait_group(self.ctx, seconds=5)
+        result = await server.subagent_wait_group(self.ctx, seconds=5)
         await task
         self.assertLess(time.monotonic() - start, 2)
         self.assertEqual(result['events'][0]['status'], 'ready_for_review')
@@ -82,9 +82,9 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
             {'generation': 'gen-paid', 'route': 'meta', 'usage': {'cost': 0.25}},
         ]
 
-    async def test_worker_accounting_preserves_mixed_totals(self):
+    async def test_subagent_accounting_preserves_mixed_totals(self):
         self.write_accounting(self.mixed_rows())
-        account = server.worker_accounting(self.run)
+        account = server.subagent_accounting(self.run)
         # Exact key set proves no extra counter field is present.
         self.assertEqual(set(account), {
             'requests', 'generations_with_usage', 'requests_without_usage',
@@ -102,24 +102,24 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
             records={row['generation']: row for row in self.mixed_rows()},
             requests=4)
         self.assertAlmostEqual(
-            server.worker_accounting(self.run)['reported_cost_usd'], 0.26)
+            server.subagent_accounting(self.run)['reported_cost_usd'], 0.26)
 
-    async def test_worker_accounting_paid_only_totals(self):
+    async def test_subagent_accounting_paid_only_totals(self):
         self.write_accounting([
             {'generation': 'gen-paid-1', 'route': 'meta', 'usage': {'cost': 0.1}},
             {'generation': 'gen-paid-2', 'route': 'meta',
              'cost_source': 'generation', 'usage': {'cost': 0.2}},
         ])
-        account = server.worker_accounting(self.run)
+        account = server.subagent_accounting(self.run)
         self.assertAlmostEqual(account['reported_cost_usd'], 0.3)
         self.assertEqual(account['unresolved_charges'], 0)
 
-    async def test_worker_costs_total_preserves_paid_totals(self):
+    async def test_subagent_costs_total_preserves_paid_totals(self):
         self.write_accounting(self.mixed_rows())
         self.run.state.update(target='project', settings={
             'model': 'meta/muse-ember-1.1', 'route': 'meta', 'effort': 'high'})
         with patch.object(server, 'PROJECT_ROOT', Path(self.temp.name)):
-            result = await server.worker_costs(self.ctx)
+            result = await server.subagent_costs(self.ctx)
         self.assertEqual(set(result['total']), {
             'requests', 'generations_with_usage', 'requests_without_usage',
             'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
@@ -132,7 +132,7 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
         self.write_accounting(self.mixed_rows())
         self.run.state['target'] = 'project'
         with patch.object(server, 'PROJECT_ROOT', Path(self.temp.name)):
-            result = await server.worker_wait_group(self.ctx, seconds=0)
+            result = await server.subagent_wait_group(self.ctx, seconds=0)
         self.assertEqual(set(result['costs']['total']), {
             'requests', 'generations_with_usage', 'requests_without_usage',
             'requests_without_generation_id', 'unresolved_charges', 'missing_cost',
@@ -146,25 +146,25 @@ class SupervisionEvents(unittest.IsolatedAsyncioTestCase):
             {'generation': 'gen-foreign-missing', 'route': 'opencode-foreign',
              'usage': {'cost': None}},
         ])
-        run = SimpleNamespace(directory=self.run.directory, worker_id='f' * 32,
+        run = SimpleNamespace(directory=self.run.directory, subagent_id='f' * 32,
                               running=False)
         with patch.object(server, 'generation_costs') as lookup:
-            server.reconcile_worker_costs('reconcile-owner', [run])
+            server.reconcile_subagent_costs('reconcile-owner', [run])
         lookup.assert_not_called()
         self.assertNotIn('reconcile-owner', server.reconciliation_tasks)
 
-    async def test_worker_models_rejects_reserved_model_before_network(self):
+    async def test_subagent_models_rejects_reserved_model_before_network(self):
         with patch.object(server, 'catalog') as lookup, \
                 patch.object(server, 'model_settings') as settings:
             with self.assertRaises(ValueError):
-                await server.worker_models(model='opencode/some-model')
+                await server.subagent_models(model='opencode/some-model')
         lookup.assert_not_called()
         settings.assert_not_called()
 
     async def test_expired_lease_cannot_be_revived(self):
         self.run.lease_until = time.monotonic() - 1
         expired = self.run.lease_until
-        await server.worker_review_window(self.ctx, seconds=120)
+        await server.subagent_review_window(self.ctx, seconds=120)
         self.assertEqual(self.run.lease_until, expired)
 
 

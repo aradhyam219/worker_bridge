@@ -1,7 +1,7 @@
-"""Standalone evaluator for a matched solo and Worker Bridge pilot.
+"""Standalone evaluator for a matched solo and Ordo Mentium pilot.
 
 This module is not imported by the runtime. It never launches Codex or a
-worker. It builds one synthetic fixture, prints the exact paired prompts,
+subagent. It builds one synthetic fixture, prints the exact paired prompts,
 runs hidden acceptance tests against a candidate copy, and validates pilot
 records without inventing missing measurements.
 """
@@ -48,7 +48,7 @@ RECORD_FIELDS = (
     "corrections",
     "failures",
     "codex",
-    "worker",
+    "subagent",
     "provider_cost_usd",
     "cost_source",
     "missing_metrics",
@@ -85,16 +85,16 @@ Explain briefly what you changed when you finish."""
 
 DELEGATION_SOLO = """Delegation
 Do the work yourself in this session.
-Do not use native subagents or Worker Bridge workers."""
+Do not use native subagents or Ordo Mentium subagents."""
 
-DELEGATION_BRIDGE = """Delegation
-Delegate the implementation to one Worker Bridge worker through the bridge tools.
+DELEGATION_ORDO = """Delegation
+Delegate the implementation to one Ordo Mentium subagent through the ordo tools.
 Do not use native subagents.
 Review the returned candidate yourself in this session before finishing."""
 
 PROMPTS = {
     "solo": COMMON_PROMPT + "\n\n" + DELEGATION_SOLO + "\n",
-    "bridge": COMMON_PROMPT + "\n\n" + DELEGATION_BRIDGE + "\n",
+    "ordo": COMMON_PROMPT + "\n\n" + DELEGATION_ORDO + "\n",
 }
 
 ACCEPTANCE_SOURCE = '''import unittest
@@ -232,14 +232,14 @@ def _derived_missing(record):
     codex = record.get("codex")
     if isinstance(codex, dict):
         missing.update(codex.get("missing_or_incomplete_fields") or [])
-    worker = record.get("worker")
-    if isinstance(worker, dict):
-        tokens = worker.get("tokens")
+    subagent = record.get("subagent")
+    if isinstance(subagent, dict):
+        tokens = subagent.get("tokens")
         if isinstance(tokens, dict):
             counts = tokens.get("missing")
             if isinstance(counts, dict):
-                missing.update("worker_" + field for field, count in counts.items() if count)
-        if worker.get("unresolved_charges"):
+                missing.update("subagent_" + field for field, count in counts.items() if count)
+        if subagent.get("unresolved_charges"):
             missing.add("provider_cost_usd")
     return missing
 
@@ -255,7 +255,7 @@ def validate_record(record):
             issues.append(field + " is absent")
     arm = record.get("arm")
     if arm not in PROMPTS:
-        issues.append("arm must be solo or bridge")
+        issues.append("arm must be solo or ordo")
     elif record.get("prompt_sha256") != sha256_text(PROMPTS[arm]):
         issues.append("prompt_sha256 does not match the exact arm prompt")
     if record.get("common_prompt_sha256") != sha256_text(COMMON_PROMPT):
@@ -289,12 +289,12 @@ def validate_record(record):
     return {"valid": not issues, "issues": issues, "missing_metrics": sorted(missing)}
 
 
-def _delta(solo, bridge, field, missing):
+def _delta(solo, ordo, field, missing):
     if field in missing:
         return None
-    if solo.get(field) is None or bridge.get(field) is None:
+    if solo.get(field) is None or ordo.get(field) is None:
         return None
-    return bridge[field] - solo[field]
+    return ordo[field] - solo[field]
 
 
 def _decimal(value):
@@ -343,25 +343,25 @@ def _api_cost(record, rates, missing):
     return (uncached * rates[RATE_FIELDS[0]] + Decimal(cached) * rates[RATE_FIELDS[1]]
             + Decimal(output) * rates[RATE_FIELDS[2]]) / Decimal(1000000)
 
-def _settled_bridge_cost(bridge):
-    """Require explicit settlement and worker reported cost matching provider cost."""
+def _settled_ordo_cost(ordo):
+    """Require explicit settlement and subagent reported cost matching provider cost."""
     issues = []
-    worker = bridge.get("worker") if isinstance(bridge, dict) else None
-    provider = _decimal(bridge.get("provider_cost_usd")) if isinstance(bridge, dict) else None
-    if not isinstance(worker, dict):
-        return None, ["Bridge worker spend is missing"]
+    subagent = ordo.get("subagent") if isinstance(ordo, dict) else None
+    provider = _decimal(ordo.get("provider_cost_usd")) if isinstance(ordo, dict) else None
+    if not isinstance(subagent, dict):
+        return None, ["Ordo subagent spend is missing"]
     for field in ("unresolved_charges", "missing_cost"):
-        if type(worker.get(field)) is not int or worker[field] != 0: issues.append("Bridge worker " + field + " must be explicitly 0")
-    if _decimal(worker.get("reported_cost_usd")) != provider or provider is None:
-        issues.append("Bridge worker reported_cost_usd must match provider_cost_usd")
-    if str(bridge.get("cost_source") or "").lower() != "openrouter":
-        issues.append("Bridge cost_source must be openrouter")
+        if type(subagent.get(field)) is not int or subagent[field] != 0: issues.append("Ordo subagent " + field + " must be explicitly 0")
+    if _decimal(subagent.get("reported_cost_usd")) != provider or provider is None:
+        issues.append("Ordo subagent reported_cost_usd must match provider_cost_usd")
+    if str(ordo.get("cost_source") or "").lower() != "openrouter":
+        issues.append("Ordo cost_source must be openrouter")
     return (None, issues) if issues else (provider, [])
 
-def _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, prompt_parity):
-    fields = ("status", "valid", "savings_claim_valid", "issues", "pricing", "solo_model", "bridge_supervisor_model",
-              "solo_api_equivalent_usd", "bridge_supervisor_api_equivalent_usd", "gross_codex_savings_usd",
-              "bridge_settled_openrouter_usd", "bridge_combined_usd", "net_savings_usd", "net_savings_percent_vs_solo")
+def _api_block(solo, ordo, pricing, solo_check, ordo_check, both_accepted, prompt_parity):
+    fields = ("status", "valid", "savings_claim_valid", "issues", "pricing", "solo_model", "ordo_supervisor_model",
+              "solo_api_equivalent_usd", "ordo_supervisor_api_equivalent_usd", "gross_codex_savings_usd",
+              "ordo_settled_openrouter_usd", "ordo_combined_usd", "net_savings_usd", "net_savings_percent_vs_solo")
     block = dict.fromkeys(fields)
     block.update({"status": "not_supplied", "valid": False, "savings_claim_valid": False, "issues": []})
     if pricing is None:
@@ -370,15 +370,15 @@ def _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, p
     def model(record):
         codex = record.get("codex")
         return codex.get("model") if isinstance(codex, dict) else None
-    solo_model, bridge_model = model(solo), model(bridge)
+    solo_model, ordo_model = model(solo), model(ordo)
     issues = []
-    if solo.get("arm") != "solo" or bridge.get("arm") != "bridge":
-        issues.append("Records must be supplied as solo then bridge")
+    if solo.get("arm") != "solo" or ordo.get("arm") != "ordo":
+        issues.append("Records must be supplied as solo then ordo")
     normalized, found = validate_pricing(pricing)
     issues.extend(found)
     rates = {field: Decimal(normalized[field]) for field in RATE_FIELDS} if normalized else None
-    solo_cost = bridge_cost = None
-    arms = (("Solo", solo, solo_check, solo_model), ("Bridge", bridge, bridge_check, bridge_model))
+    solo_cost = ordo_cost = None
+    arms = (("Solo", solo, solo_check, solo_model), ("Ordo", ordo, ordo_check, ordo_model))
     for label, record, check, model_value in arms:
         if not normalized: break
         if model_value != normalized["model"]:
@@ -387,16 +387,16 @@ def _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, p
         cost = _api_cost(record, rates, check["missing_metrics"])
         if cost is None: issues.append(label + " codex tokens are incomplete or impossible for pricing")
         if label == "Solo": solo_cost = cost
-        else: bridge_cost = cost
-    if "provider_cost_usd" in bridge_check["missing_metrics"]:
-        issues.append("Bridge provider cost is marked incomplete")
-    settled, found = _settled_bridge_cost(bridge)
+        else: ordo_cost = cost
+    if "provider_cost_usd" in ordo_check["missing_metrics"]:
+        issues.append("Ordo provider cost is marked incomplete")
+    settled, found = _settled_ordo_cost(ordo)
     issues.extend(found)
-    if not solo_check["valid"] or not bridge_check["valid"]: issues.append("A record is invalid for a saving claim")
+    if not solo_check["valid"] or not ordo_check["valid"]: issues.append("A record is invalid for a saving claim")
     if not prompt_parity: issues.append("Prompt parity is required for a saving claim")
     if not both_accepted: issues.append("Both arms must pass acceptance for a saving claim")
-    gross = solo_cost - bridge_cost if solo_cost is not None and bridge_cost is not None else None
-    combined = bridge_cost + settled if bridge_cost is not None and settled is not None else None
+    gross = solo_cost - ordo_cost if solo_cost is not None and ordo_cost is not None else None
+    combined = ordo_cost + settled if ordo_cost is not None and settled is not None else None
     net = percent = None
     if not issues and solo_cost is not None and combined is not None:
         if solo_cost > 0:
@@ -409,60 +409,60 @@ def _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, p
         "status": "valid" if claim else "invalid", "valid": claim, "savings_claim_valid": claim,
         "issues": list(dict.fromkeys(issues)), "pricing": normalized,
         "solo_model": solo_model if isinstance(solo_model, str) else None,
-        "bridge_supervisor_model": bridge_model if isinstance(bridge_model, str) else None,
-        "solo_api_equivalent_usd": fmt(solo_cost), "bridge_supervisor_api_equivalent_usd": fmt(bridge_cost),
-        "gross_codex_savings_usd": fmt(gross), "bridge_settled_openrouter_usd": fmt(settled),
-        "bridge_combined_usd": fmt(combined), "net_savings_usd": fmt(net), "net_savings_percent_vs_solo": fmt(percent),
+        "ordo_supervisor_model": ordo_model if isinstance(ordo_model, str) else None,
+        "solo_api_equivalent_usd": fmt(solo_cost), "ordo_supervisor_api_equivalent_usd": fmt(ordo_cost),
+        "gross_codex_savings_usd": fmt(gross), "ordo_settled_openrouter_usd": fmt(settled),
+        "ordo_combined_usd": fmt(combined), "net_savings_usd": fmt(net), "net_savings_percent_vs_solo": fmt(percent),
     })
     return block
 
 
-def summarize_pair(solo, bridge, pricing=None):
+def summarize_pair(solo, ordo, pricing=None):
     """Summarize one paired pilot while keeping unlike costs separate."""
     solo_check = validate_record(solo)
-    bridge_check = validate_record(bridge)
-    missing = set(solo_check["missing_metrics"]) | set(bridge_check["missing_metrics"])
+    ordo_check = validate_record(ordo)
+    missing = set(solo_check["missing_metrics"]) | set(ordo_check["missing_metrics"])
     comparisons = {}
     for field in NUMERIC_RECORD_FIELDS:
-        comparisons[field] = _delta(solo, bridge, field, missing)
-    if solo.get("cost_source") != bridge.get("cost_source") or not solo.get("cost_source"):
+        comparisons[field] = _delta(solo, ordo, field, missing)
+    if solo.get("cost_source") != ordo.get("cost_source") or not solo.get("cost_source"):
         comparisons["provider_cost_usd"] = None
     comparisons["codex_tokens"] = {}
     solo_codex = solo.get("codex") if isinstance(solo.get("codex"), dict) else {}
-    bridge_codex = bridge.get("codex") if isinstance(bridge.get("codex"), dict) else {}
+    ordo_codex = ordo.get("codex") if isinstance(ordo.get("codex"), dict) else {}
     for field in CODEX_TOKEN_FIELDS:
         comparisons["codex_tokens"][field] = _delta(
-            solo_codex, bridge_codex, field, missing | {"codex_tokens"}
-        ) if solo_codex and bridge_codex else None
+            solo_codex, ordo_codex, field, missing | {"codex_tokens"}
+        ) if solo_codex and ordo_codex else None
     notes = []
-    if not solo.get("acceptance_passed") or not bridge.get("acceptance_passed"):
+    if not solo.get("acceptance_passed") or not ordo.get("acceptance_passed"):
         notes.append("A failed or unverified arm cannot support a saving claim")
     if missing:
         notes.append("Missing metrics remain missing and comparisons using them stay null")
     notes.append("One pair is a pilot result only and has no statistical power")
-    notes.append("Supervisor Codex tokens and worker tokens stay separate because overlap is unverified")
+    notes.append("Supervisor Codex tokens and subagent tokens stay separate because overlap is unverified")
     prompt_parity = bool(
         solo.get("common_prompt_sha256") == sha256_text(COMMON_PROMPT)
-        and bridge.get("common_prompt_sha256") == sha256_text(COMMON_PROMPT)
+        and ordo.get("common_prompt_sha256") == sha256_text(COMMON_PROMPT)
     )
-    both_accepted = bool(solo.get("acceptance_passed") and bridge.get("acceptance_passed"))
-    api_equivalent = _api_block(solo, bridge, pricing, solo_check, bridge_check, both_accepted, prompt_parity)
+    both_accepted = bool(solo.get("acceptance_passed") and ordo.get("acceptance_passed"))
+    api_equivalent = _api_block(solo, ordo, pricing, solo_check, ordo_check, both_accepted, prompt_parity)
     if pricing is not None:
         notes.append("API equivalent saving is claimed only when savings_claim_valid is true")
     return {
         "task_id": TASK_ID,
         "base_revision": BASE_REVISION,
         "prompt_parity": prompt_parity,
-        "records_valid": bool(solo_check["valid"] and bridge_check["valid"]),
-        "validation_issues": {"solo": solo_check["issues"], "bridge": bridge_check["issues"]},
+        "records_valid": bool(solo_check["valid"] and ordo_check["valid"]),
+        "validation_issues": {"solo": solo_check["issues"], "ordo": ordo_check["issues"]},
         "both_accepted": both_accepted,
         "api_equivalent": api_equivalent,
-        "comparisons_bridge_minus_solo": comparisons,
+        "comparisons_ordo_minus_solo": comparisons,
         "solo_provider_cost_usd": solo.get("provider_cost_usd"),
-        "bridge_provider_cost_usd": bridge.get("provider_cost_usd"),
+        "ordo_provider_cost_usd": ordo.get("provider_cost_usd"),
         "solo_codex_tokens": solo.get("codex"),
-        "bridge_supervisor_codex_tokens": bridge.get("codex"),
-        "bridge_worker": bridge.get("worker"),
+        "ordo_supervisor_codex_tokens": ordo.get("codex"),
+        "ordo_subagent": ordo.get("subagent"),
         "missing_metrics": sorted(missing),
         "notes": notes,
     }
@@ -477,15 +477,15 @@ def main(argv=None):
     evaluate.add_argument("candidate", type=Path)
     summarize = commands.add_parser("summarize", help="Summarize two pilot record files")
     summarize.add_argument("solo", type=Path)
-    summarize.add_argument("bridge", type=Path)
+    summarize.add_argument("ordo", type=Path)
     summarize.add_argument("--pricing", type=Path, default=None)
-    commands.add_parser("prompts", help="Print the exact solo and bridge prompts")
+    commands.add_parser("prompts", help="Print the exact solo and ordo prompts")
     args = parser.parse_args(argv)
     if args.command == "prompts":
         print("SOLO")
         print(PROMPTS["solo"], end="")
-        print("BRIDGE")
-        print(PROMPTS["bridge"], end="")
+        print("ORDO")
+        print(PROMPTS["ordo"], end="")
         return 0
     if args.command == "make-fixture":
         make_fixture(args.destination)
@@ -493,14 +493,14 @@ def main(argv=None):
         return 0
     if args.command == "summarize":
         solo = json.loads(args.solo.read_text(encoding="utf-8"))
-        bridge = json.loads(args.bridge.read_text(encoding="utf-8"))
+        ordo = json.loads(args.ordo.read_text(encoding="utf-8"))
         pricing = None
         if args.pricing is not None:
             try:
                 pricing = json.loads(args.pricing.read_text(encoding="utf-8"))
             except (OSError, ValueError) as error:
                 parser.exit(2, "Pricing snapshot could not be read as JSON\n")
-        print(json.dumps(summarize_pair(solo, bridge, pricing), indent=2, sort_keys=True))
+        print(json.dumps(summarize_pair(solo, ordo, pricing), indent=2, sort_keys=True))
         return 0
     print(json.dumps(evaluate_candidate(args.candidate), indent=2, sort_keys=True))
     return 0

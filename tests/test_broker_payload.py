@@ -8,11 +8,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from worker_bridge import live_gateway as gateway
-from worker_bridge.broker_payload import PayloadRejected, validate_chat_payload
-from worker_bridge.provider import ScriptedProvider
+from ordo_mentium import live_gateway as gateway
+from ordo_mentium.broker_payload import PayloadRejected, validate_chat_payload
+from ordo_mentium.provider import ScriptedProvider
 
-MODEL = 'example/worker'
+MODEL = 'example/subagent'
 ROUTE = 'approved/global'
 SECRET = 'SECRET_MARKER_9f27'
 
@@ -311,15 +311,15 @@ class ReservedNamespaceTests(unittest.TestCase):
 
     def test_invalid_saved_ids_rejected_before_lookups_or_credentials(self):
         cases = [
-            ('example/worker-batch', ROUTE),
-            ('example/worker:batch', ROUTE),
-            ('example/worker:online', ROUTE),
-            ('example/worker/batch', ROUTE),
-            ('EXAMPLE/worker', ROUTE),
-            ('worker', ROUTE),
+            ('example/subagent-batch', ROUTE),
+            ('example/subagent:batch', ROUTE),
+            ('example/subagent:online', ROUTE),
+            ('example/subagent/batch', ROUTE),
+            ('EXAMPLE/subagent', ROUTE),
+            ('subagent', ROUTE),
             (None, ROUTE),
             (MODEL, 'approved/batch'),
-            (MODEL, 'approved/worker-batch'),
+            (MODEL, 'approved/subagent-batch'),
             (MODEL, 'approved/global:batch'),
             (MODEL, 'approved/global:online'),
             (MODEL, 'approved/global/extra'),
@@ -346,9 +346,9 @@ class ReservedNamespaceTests(unittest.TestCase):
 
     def test_openrouter_settings_use_real_policy(self):
         settings = gateway.model_settings(
-            'example/worker', 'meta', 'high',
+            'example/subagent', 'meta', 'high',
             privacy={'blocked_models': ['other/model']})
-        self.assertEqual(settings['model'], 'example/worker')
+        self.assertEqual(settings['model'], 'example/subagent')
         self.assertEqual(settings['privacy']['blocked_models'], ['other/model'])
 
     def test_blocked_paid_model_cannot_dispatch(self):

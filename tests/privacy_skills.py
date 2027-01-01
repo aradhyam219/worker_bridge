@@ -8,14 +8,14 @@ from unittest.mock import patch
 import urllib.error
 import urllib.request
 
-from worker_bridge import live_gateway as gateway
-from worker_bridge.privacy import (assert_route_privacy, load_project_policy, merge_policy,
+from ordo_mentium import live_gateway as gateway
+from ordo_mentium.privacy import (assert_route_privacy, load_project_policy, merge_policy,
                                    normalize_policy, provider_policy, save_project_policy)
-from worker_bridge.provider import ScriptedProvider
-from worker_bridge.skills import resolve_skill_guidance
+from ordo_mentium.provider import ScriptedProvider
+from ordo_mentium.skills import resolve_skill_guidance
 
 
-MODEL = 'example/worker'
+MODEL = 'example/subagent'
 ROUTE = 'approved/global'
 FIXTURE_KEY = 'fixture-key'
 STRICT = {'mode': 'strict_zdr', 'allowed_routes': [ROUTE], 'strict_account_confirmed': True,
@@ -78,7 +78,7 @@ class PrivacyTests(unittest.TestCase):
                           'data_collection': 'deny'})
         self.assertNotIn('zdr', provider_policy(ROUTE, {'mode': 'standard'}))
 
-    def test_project_and_worker_policy_cannot_weaken(self):
+    def test_project_and_subagent_policy_cannot_weaken(self):
         self.assertEqual(merge_policy(STRICT, None), normalize_policy(STRICT))
         with self.assertRaisesRegex(ValueError, 'weaken'):
             merge_policy(STRICT, {'mode': 'standard'})

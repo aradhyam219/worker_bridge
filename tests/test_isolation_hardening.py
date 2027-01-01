@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest import mock
 
-from worker_bridge import isolation as iso
+from ordo_mentium import isolation as iso
 
 
 def load_guest():
@@ -118,7 +118,7 @@ class DockerCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(value('--memory-swap'), '2048m')
             tmpfs = [args[i + 1] for i, arg in enumerate(args) if arg == '--tmpfs']
             self.assertTrue(any(item.startswith('/tmp:') and 'size=512m' in item for item in tmpfs), tmpfs)
-            self.assertTrue(any(item.startswith('/home/worker:') and 'size=' in item for item in tmpfs), tmpfs)
+            self.assertTrue(any(item.startswith('/home/subagent:') and 'size=' in item for item in tmpfs), tmpfs)
 
     async def test_custom_limits_on_command(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -573,7 +573,7 @@ class OffloadLifetimeTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
-            self.assertTrue(tree.exists(), 'temp tree deleted while worker thread still running')
+            self.assertTrue(tree.exists(), 'temp tree deleted while subagent thread still running')
             release.set()
             for _ in range(200):
                 if not tree.exists():
