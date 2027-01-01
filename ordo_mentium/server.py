@@ -255,9 +255,16 @@ def normalized_isolated_resources(value):
     return normalize_resources(validated_isolated_resources(value))
 
 
-def make_isolated_workspace(directory, image, resources=None):
-    """Build an isolated workspace through the authoritative backend API."""
+def make_isolated_workspace(directory, image, resources=None, legacy_naming=False):
+    """Build an isolated workspace through the authoritative backend API.
+
+    The legacy selection exists only for a precise persisted v1.2.7 run (see
+    ``Run.isolated_workspace``); fresh runs keep the exact current call.
+    """
     from ordo_mentium.isolation import IsolatedWorkspace
+    if legacy_naming:
+        return IsolatedWorkspace(directory, image, resources=resources,
+                                 legacy_naming=legacy_naming)
     return IsolatedWorkspace(directory, image, resources=resources)
 
 
@@ -313,6 +320,14 @@ class Run:
                 image = 'ordo-mentium-isolated:2.4.5-verifier1'
         # Old saved runs have no isolated_resources entry; .get() yields the
         # backend default (None) for those.
+        # A persisted v1.2.7 checkout sits under worker-<run_id>/ whereas a
+        # fresh checkout sits under subagent-<run_id>/.  Only that exact
+        # parent for this run selects the previous worker-bridge names (same
+        # identity hash, same close() gates); every other run is untouched.
+        if self.cwd.parent.name == f'worker-{self.subagent_id}':
+            return make_isolated_workspace(self.directory, image,
+                                           self.state.get('isolated_resources'),
+                                           legacy_naming=True)
         return make_isolated_workspace(self.directory, image,
                                        self.state.get('isolated_resources'))
 

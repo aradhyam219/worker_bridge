@@ -909,7 +909,12 @@ def _check_verification_export(exported, original, expected_modes, modes):
 class IsolatedWorkspace:
     """An independently stored Git checkout and saved OpenCode profile per subagent."""
 
-    def __init__(self, directory, image=IMAGE, resources=None):
+    def __init__(self, directory, image=IMAGE, resources=None, legacy_naming=False):
+        # Closed naming selection only: a boolean picks the previous
+        # worker-bridge prefix or the current ordo-mentium prefix.  Arbitrary
+        # names are never accepted, so callers cannot inject volume/actor names.
+        if type(legacy_naming) is not bool:
+            raise ValueError('Isolated workspace naming must be the current or legacy selection')
         self.directory = Path(directory).resolve()
         self.image = image
         self.resources = normalize_resources(resources)
@@ -922,9 +927,10 @@ class IsolatedWorkspace:
         self.registry = (parent if parent.name == 'runs' and
                          re.fullmatch('[a-f0-9]{32}', self.directory.name) else self.directory)
         self.identity = hashlib.sha256(os.fsencode(str(self.registry))).hexdigest()[:32]
-        self.volume = f'ordo-mentium-{identity}-workspace'
-        self.profile_volume = f'ordo-mentium-{identity}-profile'
-        self.actor_name = f'ordo-mentium-{identity}-agent'
+        prefix = 'worker-bridge' if legacy_naming else 'ordo-mentium'
+        self.volume = f'{prefix}-{identity}-workspace'
+        self.profile_volume = f'{prefix}-{identity}-profile'
+        self.actor_name = f'{prefix}-{identity}-agent'
         self.active = None
 
     async def prepare(self):
