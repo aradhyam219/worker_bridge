@@ -14,6 +14,12 @@ from ordo_mentium.project import identify
 
 
 NAME = 'ordo_mentium'
+LEGACY_NAME = 'openrouter_workers'
+LEGACY_MODULE = 'worker_bridge.server'
+LEGACY_HOME_ENV = 'WORKER_BRIDGE_HOME'
+LEGACY_SLOTS_ENV = 'WORKER_BRIDGE_STARTUP_SLOTS'
+REQUIRED_FIELDS = ('command', 'args', 'cwd', 'startup_timeout_sec',
+                   'tool_timeout_sec')
 
 
 def register(path, *, replace=False):
@@ -50,30 +56,73 @@ def register(path, *, replace=False):
                         else base_env_vars)
     if current_env_vars:
         settings['env_vars'] = current_env_vars
-    configured = tomllib.loads(existing).get('mcp_servers', {}).get(NAME)
-    if isinstance(configured, dict) and 'enabled' in configured:
+    document = tomllib.loads(existing)
+    servers = document.get('mcp_servers', {})
+    if not isinstance(servers, dict):
+        raise ValueError('Existing MCP registration is not a recognized Ordo Mentium table')
+    configured = servers.get(NAME)
+    legacy = servers.get(LEGACY_NAME)
+    if configured is not None and legacy is not None:
+        raise ValueError('Existing MCP registrations conflict. '
+                         'Review them before replacing either.')
+    # One recognized-shape path serves both table names; only the emitted
+    # module and environment names differ between them.
+    previous = legacy if legacy is not None else configured
+    previous_name = LEGACY_NAME if legacy is not None else NAME
+    expected_module = LEGACY_MODULE if legacy is not None else 'ordo_mentium.server'
+    home_env = LEGACY_HOME_ENV if legacy is not None else 'ORDO_MENTIUM_HOME'
+    recognized_slots_env_vars = (
+        [*base_env_vars, LEGACY_SLOTS_ENV] if legacy is not None else slots_env_vars)
+    if previous is not None and not isinstance(previous, dict):
+        raise ValueError('Existing registration is not a recognized Ordo Mentium table')
+    if previous is not None and 'enabled' in previous:
         # Codex may add enabled; preserve a boolean value exactly.
-        if not isinstance(configured['enabled'], bool):
+        if not isinstance(previous['enabled'], bool):
             raise ValueError('Existing registration is not a recognized Ordo Mentium table')
-        settings['enabled'] = configured['enabled']
+        settings['enabled'] = previous['enabled']
     if configured == settings:
         return destination
-    if configured is not None and not replace:
-        raise ValueError(f'Existing {NAME} registration differs. Review it before replacing it.')
-    if configured is not None:
-        # Only replace the exact table shape emitted by this ordo. Preserve other configuration.
-        args = configured.get('args', [])
+    if previous is not None and not replace:
+        raise ValueError('Existing registration differs. Review it before replacing it.')
+    if previous is not None:
+        # Only replace the exact recognized shape emitted for this project.
+        # Preserve other configuration, including unrelated trust tables.
+        args = previous.get('args', [])
         if isinstance(args, list) and args[:1] == ['-I']:
             args = args[1:]
-        known_env_vars = tuple(value for value in (base_env_vars, slots_env_vars) if value)
-        existing_env_vars = configured.get('env_vars')
+        known_env_vars = tuple(
+            value for value in (base_env_vars, recognized_slots_env_vars) if value)
+        existing_env_vars = previous.get('env_vars')
         env_vars_recognized = existing_env_vars in known_env_vars or (
             existing_env_vars is None and not base_env_vars)
-        if (not isinstance(args, list) or args[:3] != ['-m', 'ordo_mentium.server', '--project']
-                or len(args) != 4 or set(configured) - set(settings) - {'env', 'env_vars'}
-                or not env_vars_recognized):
+        existing_env = previous.get('env')
+        env_recognized = (
+            (SOURCE and 'env' not in previous)
+            or (isinstance(existing_env, dict)
+                and set(existing_env) == {home_env}
+                and isinstance(existing_env.get(home_env), str)
+                and bool(existing_env.get(home_env))))
+        required_fields = set(REQUIRED_FIELDS)
+        if not SOURCE:
+            required_fields.add('env')
+        text_fields_recognized = all(
+            isinstance(previous.get(key), str) and bool(previous.get(key))
+            for key in ('command', 'cwd'))
+        timeouts_recognized = all(
+            isinstance(previous.get(key), (int, float))
+            and not isinstance(previous.get(key), bool)
+            for key in ('startup_timeout_sec', 'tool_timeout_sec'))
+        args_recognized = args == [
+            '-m', expected_module, '--project', project.as_posix()]
+        if (not required_fields <= set(previous)
+                or not text_fields_recognized
+                or not timeouts_recognized
+                or not args_recognized
+                or set(previous) - set(settings) - {'env', 'env_vars'}
+                or not env_vars_recognized or not env_recognized):
             raise ValueError('Existing registration is not a recognized Ordo Mentium table')
-        matches = list(re.finditer(r'(?m)^\[mcp_servers\.ordo_mentium\][ \t]*\r?$', existing))
+        matches = list(re.finditer(
+            rf'(?m)^\[mcp_servers\.{re.escape(previous_name)}\][ \t]*\r?$', existing))
         if len(matches) != 1:
             raise ValueError('Review the existing registration manually')
         start = matches[0].start()
@@ -90,7 +139,10 @@ def register(path, *, replace=False):
                        *(f'{key} = {literal(value)}' for key, value in settings.items())])
     updated = prefix + block + '\n' + suffix
     expected = tomllib.loads(existing)
-    expected.setdefault('mcp_servers', {})[NAME] = settings
+    expected_servers = expected.setdefault('mcp_servers', {})
+    expected_servers[NAME] = settings
+    if legacy is not None:
+        expected_servers.pop(LEGACY_NAME, None)
     if tomllib.loads(updated) != expected:
         raise ValueError('Registration would change unrelated configuration')
     directory.mkdir(exist_ok=True)

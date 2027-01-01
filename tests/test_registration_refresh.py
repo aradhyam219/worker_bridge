@@ -1,4 +1,5 @@
 """Refresh behaviour for a v1.1.0 registration that gained ``enabled``."""
+import json
 import os
 import re
 import sys
@@ -74,6 +75,48 @@ class RegistrationRefreshTests(unittest.TestCase):
     def _entry(self):
         return tomllib.loads(self.destination.read_text(encoding='utf-8'))[
             'mcp_servers']['ordo_mentium']
+
+    def _servers(self):
+        return tomllib.loads(self.destination.read_text(encoding='utf-8'))[
+            'mcp_servers']
+
+    def _write_legacy(self, *, enabled=None, stale=True, args=None,
+                      env_toml=None, env_vars='["WORKER_BRIDGE_STARTUP_SLOTS"]',
+                      extra='', include_new=False, omit=()):
+        # A recognized v1.2.7 installed-mode shape, unless overridden.
+        # env_toml=None emits the old WORKER_BRIDGE_HOME entry; '' omits env.
+        if args is None:
+            args = ['-I', '-m', 'worker_bridge.server', '--project',
+                    self.project.as_posix()]
+        fields = [
+            ('command', f'command = {json.dumps("C:/stale/python.exe" if stale else Path(sys.executable).as_posix())}'),
+            ('args', f'args = {json.dumps(args)}'),
+            ('cwd', f'cwd = {json.dumps("C:/stale" if stale else self.home.as_posix())}'),
+            ('startup_timeout_sec', 'startup_timeout_sec = 20'),
+            ('tool_timeout_sec', 'tool_timeout_sec = 150'),
+        ]
+        if env_toml is None:
+            fields.append(
+                ('env', f'env = {{ WORKER_BRIDGE_HOME = {json.dumps(self.home.as_posix())} }}'))
+        elif env_toml:
+            fields.append(('env', f'env = {env_toml}'))
+        if env_vars is not None:
+            fields.append(('env_vars', f'env_vars = {env_vars}'))
+        if enabled is not None:
+            fields.append(('enabled', f'enabled = {enabled}'))
+        if extra:
+            fields.append(('extra', extra.rstrip('\n')))
+        lines = ['[mcp_servers.openrouter_workers]',
+                 *(line for key, line in fields if key not in omit)]
+        text = '\n'.join(lines) + '\n'
+        if include_new:
+            text += ('\n[mcp_servers.ordo_mentium]\n'
+                     'command = "C:/other/python.exe"\n'
+                     'args = ["-m", "ordo_mentium.server"]\n')
+        text += '\n[unrelated]\nkeep = true\n'
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        self.destination.write_text(text, encoding='utf-8')
+        return self.destination.read_bytes()
 
     def _set_env_vars(self, toml_value):
         text = self.destination.read_text(encoding='utf-8')
@@ -218,6 +261,168 @@ class RegistrationRefreshTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self._register(platform=platform, replace=True)
                 self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_legacy_migration_via_replace_renames_server_name_and_env(self):
+        self._write_legacy(enabled='false')
+        # Another server and a project trust section must survive untouched.
+        text = self.destination.read_text(encoding='utf-8')
+        text += ('\n[mcp_servers.other]\ncommand = "C:/other/python.exe"\n'
+                 f'\n[projects.{json.dumps(self.project.as_posix())}]\n'
+                 'trust_level = "trusted"\n')
+        self.destination.write_text(text, encoding='utf-8')
+        self._register(platform='win32', replace=True)
+        entry = self._entry()
+        self.assertIs(entry['enabled'], False)
+        self.assertEqual(entry['command'], Path(sys.executable).as_posix())
+        self.assertEqual(entry['args'], ['-I', '-m', 'ordo_mentium.server',
+                                         '--project', self.project.as_posix()])
+        self.assertEqual(entry['cwd'], self.home.as_posix())
+        self.assertEqual(entry['env'], {'ORDO_MENTIUM_HOME': self.home.as_posix()})
+        self.assertNotIn('env_vars', entry)
+        self.assertEqual(entry['startup_timeout_sec'], 20)
+        self.assertEqual(entry['tool_timeout_sec'], 150)
+        text = self.destination.read_text(encoding='utf-8')
+        self.assertNotIn('openrouter_workers', text)
+        self.assertNotIn('worker_bridge.server', text)
+        self.assertNotIn('WORKER_BRIDGE', text)
+        data = tomllib.loads(text)
+        self.assertNotIn('openrouter_workers', data['mcp_servers'])
+        self.assertEqual(data['mcp_servers']['other']['command'],
+                         'C:/other/python.exe')
+        self.assertIs(data['unrelated']['keep'], True)
+        self.assertEqual(
+            data['projects'][self.project.as_posix()]['trust_level'], 'trusted')
+        self.assertIn(
+            f'[projects.{json.dumps(self.project.as_posix())}]\n'
+            'trust_level = "trusted"\n', text)
+
+    def test_legacy_migration_rejects_unknown_trust_field(self):
+        # Trust belongs in unrelated project tables, not as a server field.
+        before = self._write_legacy(enabled='true', extra='trust = true\n')
+        with self.assertRaises(ValueError) as caught:
+            self._register(platform='win32', replace=True)
+        self.assertNotIn('openrouter_workers', str(caught.exception))
+        self.assertNotIn('worker_bridge', str(caught.exception))
+        self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_legacy_migration_requires_replace(self):
+        before = self._write_legacy(enabled='true')
+        with self.assertRaises(ValueError):
+            self._register(platform='win32')
+        self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_legacy_collision_with_new_registration_is_rejected(self):
+        before = self._write_legacy(enabled='true', include_new=True)
+        with self.assertRaises(ValueError):
+            self._register(platform='win32', replace=True)
+        self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_legacy_migration_is_idempotent(self):
+        self._write_legacy(enabled='false')
+        self._register(platform='win32', replace=True)
+        after_first = self.destination.read_bytes()
+        self._register(platform='win32')
+        self.assertEqual(self.destination.read_bytes(), after_first)
+        self._register(platform='win32', replace=True)
+        self.assertEqual(self.destination.read_bytes(), after_first)
+        self.assertNotIn('openrouter_workers', self._servers())
+
+    def test_legacy_migration_source_mode(self):
+        self._write_legacy(
+            enabled='false', env_toml='', env_vars=None,
+            args=['-m', 'worker_bridge.server', '--project',
+                  self.project.as_posix()])
+        self._register(source=True, platform='win32', replace=True)
+        entry = self._entry()
+        self.assertIs(entry['enabled'], False)
+        self.assertEqual(entry['args'], ['-m', 'ordo_mentium.server',
+                                         '--project', self.project.as_posix()])
+        self.assertEqual(entry['cwd'], self.source_root.as_posix())
+        self.assertNotIn('env', entry)
+        self.assertNotIn('env_vars', entry)
+
+    def test_legacy_migration_translates_linux_env_vars(self):
+        cases = [
+            (True, ['OPENROUTER_API_KEY', 'ORDO_MENTIUM_STARTUP_SLOTS']),
+            (False, ['OPENROUTER_API_KEY']),
+        ]
+        for slots_after, expected in cases:
+            with self.subTest(slots_after=slots_after):
+                os.environ.pop('ORDO_MENTIUM_STARTUP_SLOTS', None)
+                self._write_legacy(
+                    enabled='true',
+                    env_vars='["OPENROUTER_API_KEY", "WORKER_BRIDGE_STARTUP_SLOTS"]')
+                if slots_after:
+                    os.environ['ORDO_MENTIUM_STARTUP_SLOTS'] = '4'
+                self._register(platform='linux', replace=True)
+                entry = self._entry()
+                self.assertEqual(entry['env_vars'], expected)
+                self.assertIs(entry['enabled'], True)
+                self.assertEqual(entry['env'],
+                                 {'ORDO_MENTIUM_HOME': self.home.as_posix()})
+
+    def test_replace_rejects_unrecognized_legacy_shapes_without_writing(self):
+        project = self.project.as_posix()
+        home = self.home.as_posix()
+        cases = [
+            ('bogus key', dict(extra='bogus = 1')),
+            ('wrong module', dict(
+                args=['-I', '-m', 'worker_bridge.other', '--project', project])),
+            ('missing project value', dict(
+                args=['-I', '-m', 'worker_bridge.server', '--project'])),
+            ('extra arg', dict(
+                args=['-I', '-m', 'worker_bridge.server', '--project',
+                      project, 'extra'])),
+            ('other project', dict(
+                args=['-I', '-m', 'worker_bridge.server', '--project',
+                      'C:/other/project'])),
+            ('missing command', dict(omit=('command',))),
+            ('missing args', dict(omit=('args',))),
+            ('missing cwd', dict(omit=('cwd',))),
+            ('missing startup timeout', dict(omit=('startup_timeout_sec',))),
+            ('missing tool timeout', dict(omit=('tool_timeout_sec',))),
+            ('missing env', dict(omit=('env',))),
+            ('custom env_vars', dict(env_vars='["CUSTOM_PASSTHROUGH"]')),
+            ('mixed env_vars', dict(
+                env_vars='["WORKER_BRIDGE_STARTUP_SLOTS", '
+                         '"ORDO_MENTIUM_STARTUP_SLOTS"]')),
+            ('new env_vars only', dict(
+                env_vars='["ORDO_MENTIUM_STARTUP_SLOTS"]')),
+            ('both home envs', dict(
+                env_toml=(f'{{ WORKER_BRIDGE_HOME = {json.dumps(home)}, '
+                          f'ORDO_MENTIUM_HOME = {json.dumps(home)} }}'))),
+            ('custom env', dict(env_toml='{ CUSTOM = "x" }')),
+            ('env not a table', dict(env_toml='"WORKER_BRIDGE_HOME"')),
+            ('non-string home', dict(env_toml='{ WORKER_BRIDGE_HOME = 1 }')),
+            ('invalid enabled', dict(enabled='"true"')),
+            ('unknown trust field', dict(extra='trust = true')),
+            ('unknown trust_level field', dict(extra='trust_level = "trusted"')),
+        ]
+        for label, kwargs in cases:
+            with self.subTest(shape=label):
+                before = self._write_legacy(**kwargs)
+                with self.assertRaises(ValueError):
+                    self._register(platform='win32', replace=True)
+                self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_legacy_migration_rejects_inline_table_shape(self):
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        args = json.dumps(['-I', '-m', 'worker_bridge.server', '--project',
+                           self.project.as_posix()])
+        entry = ('{ '
+                 f'command = {json.dumps(Path(sys.executable).as_posix())}, '
+                 f'args = {args}, '
+                 f'cwd = {json.dumps(self.home.as_posix())}, '
+                 'startup_timeout_sec = 20, tool_timeout_sec = 150, '
+                 f'env = {{ WORKER_BRIDGE_HOME = {json.dumps(self.home.as_posix())} }}'
+                 ' }')
+        self.destination.write_text(
+            f'[mcp_servers]\nopenrouter_workers = {entry}\n',
+            encoding='utf-8')
+        before = self.destination.read_bytes()
+        with self.assertRaises(ValueError):
+            self._register(platform='win32', replace=True)
+        self.assertEqual(self.destination.read_bytes(), before)
 
 
 if __name__ == '__main__':
