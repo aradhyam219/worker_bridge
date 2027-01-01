@@ -1,4 +1,4 @@
-# Ordo Mentium
+<h1 align="center"><img src="docs/diagrams/ordo-mentium-logo.png" alt="Ordo Mentium" width="100%"></h1>
 
 **Intelligence Coordination and Delegation Engine**
 
