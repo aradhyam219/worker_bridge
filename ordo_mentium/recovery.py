@@ -4,6 +4,10 @@ A transfer/restart writes a validated journal under the project lock, updates
 subagent records, flips/closes the supervisor record, then removes the journal.
 While any journal file is present, normal MCP ownership writes are blocked
 (server.Project.acquire) until the journaled operation is resumed here.
+v1.2.7 journals naming the list ``workers`` are normalized to ``subagents``
+on read (conflicting forms fail closed); supervisor/subagent legacy fields
+are normalized by state_store at their own read boundaries.  Reads never
+rewrite files.
 Drifted supervisor HEADs are never adopted or trusted: archive-restart keeps
 the old branch, checkout, dirty and pending work untouched and reports the
 exact retained branch/checkout/SHA.
@@ -89,6 +93,15 @@ def _validate_journal(raw):
     kind = raw.get('kind')
     if kind not in ('transfer', 'archive-restart'):
         return None, f'transfer journal kind {kind!r} is not recognized'
+    if 'workers' in raw:
+        # v1.2.7 journals named the transferred-subagent list ``workers``.
+        # Normalize on read (in memory only; the journal file is untouched
+        # until a journaled operation explicitly rewrites/removes it).
+        # Both forms present must agree, otherwise fail closed.
+        if 'subagents' in raw and raw['subagents'] != raw['workers']:
+            return None, 'transfer journal has conflicting workers and subagents fields'
+        raw = dict(raw)
+        raw['subagents'] = raw.pop('workers')
     for field in ('from', 'to'):
         value = raw.get(field)
         if not isinstance(value, str) or not value.strip() or value != value.strip():

@@ -10,6 +10,14 @@ are preserved, and overwriting them requires an explicit recovery flag.
 Hot/noncritical progress should pass ``durable=False`` (still atomic, but no
 fsync and no backup churn); ownership, policy and billing records are
 critical and use the default ``durable=True``.
+
+Read normalization is narrow and kind-scoped: v1.2.7 supervisor
+pending/integrated rows may carry ``worker_id`` and subagent status may
+carry ``worker_test``; loads expose them as ``subagent_id`` /
+``subagent_test`` in memory only (files are never rewritten on read).
+When both forms are present they must agree, otherwise validation fails
+closed.  No other payloads (usages, approvals, nested records or unknown
+kinds) are renamed.
 """
 import json
 import os
@@ -74,9 +82,26 @@ def _str_field(value, where, field, required=True):
         raise ValueError(f'{where}.{field} must be a non-empty string')
 
 
+def _normalize_legacy_field(row, where, legacy, current):
+    """Rename a v1.2.7 field to its current name on this row only.
+
+    Both forms present with different values is a conflict and fails
+    closed; equal duplicates collapse to the current name.
+    """
+    if legacy not in row:
+        return
+    if current in row:
+        if row[current] != row[legacy]:
+            raise ValueError(f'{where} has conflicting {legacy!r} and {current!r} fields')
+        row.pop(legacy)
+        return
+    row[current] = row.pop(legacy)
+
+
 def _validate_subagent(value):
     if not isinstance(value, dict):
         raise ValueError('subagent status must be a JSON object')
+    _normalize_legacy_field(value, 'subagent status', 'worker_test', 'subagent_test')
     missing = {'status', 'backend', 'supervisor', 'usage'} - set(value)
     if missing:
         raise ValueError(f"subagent status is missing record fields: {', '.join(sorted(missing))}")
@@ -111,11 +136,15 @@ def _validate_supervisor(value):
     for row in value['integrated']:
         if not isinstance(row, dict):
             raise ValueError('supervisor state.integrated rows must be objects')
+        _normalize_legacy_field(row, 'integrated row', 'worker_id', 'subagent_id')
         _str_field(row, 'integrated row', 'commit')
+        if 'subagent_id' in row:
+            _str_field(row, 'integrated row', 'subagent_id')
     pending = value['pending']
     if pending is not None:
         if not isinstance(pending, dict):
             raise ValueError('supervisor state.pending must be an object or null')
+        _normalize_legacy_field(pending, 'pending integration', 'worker_id', 'subagent_id')
         for field in ('subagent_id', 'base', 'sha256', 'status'):
             if field in pending:
                 _str_field(pending, 'pending integration', field)
