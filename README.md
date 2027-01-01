@@ -2,7 +2,7 @@
 
 **Intelligence Coordination and Delegation Engine**
 
-![Codex delegates to three parallel subagents and verifies their results.](docs/diagrams/overview.svg)
+![Ordo Mentium demo showing Codex delegating a request to parallel subagents and verifying their work.](docs/diagrams/ordo-mentium-v1.3.0.gif)
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20x64-0078D4)](docs/SETUP.md)
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB)](docs/SETUP.md)
