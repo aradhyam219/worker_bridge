@@ -45,7 +45,62 @@ def active_locks(data, stack):
         try:
             lock_stream(stream)
         except OSError:
-            raise ValueError('A Ordo Mentium server has active work. Finish or cancel it before updating.') from None
+            raise ValueError('An Ordo Mentium server has active work. Finish or cancel it before updating.') from None
+
+
+def _acquire_lock(path, stack):
+    stream = stack.enter_context(Path(path).open('a+b'))
+    try:
+        lock_stream(stream)
+    except OSError:
+        raise ValueError('Another setup is already running') from None
+    return stream
+
+
+def _old_data(old_home):
+    config_path = old_home / 'installation.json'
+    if not config_path.is_file():
+        raise ValueError('Previous installation has no installation.json; refusing to start with empty data')
+    try:
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError('Previous installation.json is invalid; refusing to start with empty data') from exc
+    if not isinstance(config, dict):
+        raise ValueError('Previous installation.json is invalid; refusing to start with empty data')
+    raw = config.get('data')
+    if not isinstance(raw, str) or not raw:
+        raise ValueError('Previous installation has no data directory; refusing to start with empty data')
+    # Stored paths are absolute; never resolve a relative one against the cwd.
+    data = Path(raw)
+    if not data.is_absolute():
+        raise ValueError('Previous installation data directory is not absolute; refusing to start with empty data')
+    data = data.resolve()
+    if not data.is_dir():
+        raise ValueError('Previous installation data directory does not exist; refusing to start with empty data')
+    return data
+
+
+def discover_old_data(home, stack):
+    """Return the v1.2.7 previous installation data path for the default home only.
+
+    The caller holds the new home's setup.lock; this locks the old
+    sibling's setup.lock on ``stack`` (held until the caller finishes) so
+    the old config cannot change under us during handoff. Returns None
+    for a custom home or when no old sibling exists. Raises ValueError
+    when an old sibling is present but its config/data is missing or
+    invalid, or its setup is already running. Never writes the old
+    installation.json and never moves data.
+    """
+    home = Path(home).resolve()
+    if home != DEFAULT_HOME.resolve():
+        return None
+    old_home = home.parent / 'WorkerBridge'
+    if not old_home.exists():
+        return None
+    if not old_home.is_dir():
+        raise ValueError('Previous installation is invalid; refusing to start with empty data')
+    _acquire_lock(old_home / 'setup.lock', stack)
+    return _old_data(old_home)
 
 
 def setup(home, legacy=None):
@@ -59,18 +114,24 @@ def setup(home, legacy=None):
     if not npm or not shutil.which('git'):
         raise ValueError('Install Node.js/npm and Git first')
     home.mkdir(parents=True, exist_ok=True)
-    with (home / 'setup.lock').open('a+b') as lock, ExitStack() as stack:
-        try:
-            lock_stream(lock)
-        except OSError:
-            raise ValueError('Another setup is already running') from None
+    with ExitStack() as stack:
+        _acquire_lock(home / 'setup.lock', stack)
         config_path = home / 'installation.json'
         current = json.loads(config_path.read_text(encoding='utf-8')) if config_path.is_file() else {}
         if current and legacy and Path(current['data']).resolve() != legacy:
             raise ValueError('This install already owns a different data directory')
         if legacy and not (legacy / 'projects').is_dir():
             raise ValueError('Expected the original ordo .runtime directory')
-        data = Path(current.get('data', legacy or home / 'data')).resolve()
+        # First setup in the default home only: adopt the previous
+        # installation's data in place. An existing new installation and an
+        # explicit --adopt-data take precedence and skip discovery, so a
+        # custom --home never auto-adopts and a stale old config cannot
+        # override the new home. The old lock stays on stack until the
+        # new installation.json below is written.
+        old_data = None
+        if not current and not legacy:
+            old_data = discover_old_data(home, stack)
+        data = Path(current.get('data', legacy or old_data or home / 'data')).resolve()
         data.mkdir(parents=True, exist_ok=True)
         version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
         sources = [
