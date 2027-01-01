@@ -61,6 +61,36 @@ class CleanupTest(unittest.TestCase):
         (directory / 'request-count.txt').write_text('1', encoding='utf-8')
         return subagent_id, checkout
 
+    def _recorded_worktree(self, parent_name, record_id, status='accepted', **extra):
+        checkout = self.worktrees / parent_name / self.root.name
+        checkout.parent.mkdir(parents=True)
+        git(self.root, 'worktree', 'add', '--detach', str(checkout), self.head)
+        directory = self.runs / record_id
+        directory.mkdir(parents=True, exist_ok=True)
+        ledger = [{'generation': 'gen-1', 'usage': {'cost': 0.5}}]
+        state = {'target': 'project', 'status': status, 'supervisor': 'owner-1',
+                 'backend': 'live', 'base': self.head, 'checkout': str(checkout), 'edit_paths': [],
+                 'checks': [], 'settings': {'model': 'example/model'}, 'usage': ledger,
+                 'request_limit': 20, 'assignment': 'fixture', 'timeout_seconds': 300,
+                 'execution': 'native', 'reason': None, 'verification': {'status': 'passed'}}
+        state.update(extra)
+        integration.save(directory / 'status.json', state)
+        (directory / 'usage.json').write_text(json.dumps(ledger), encoding='utf-8')
+        (directory / 'request-count.txt').write_text('1', encoding='utf-8')
+        return record_id, checkout
+
+    def legacy_worker_subagent(self, status='accepted', **extra):
+        self._seq += 1
+        subagent_id = f'{self._seq:032x}'
+        return self._recorded_worktree(f'worker-{subagent_id}', subagent_id, status=status, **extra)
+
+    def blocked_by_path(self, checkout, plan):
+        target = str(Path(checkout).resolve())
+        for row in plan['blocked']:
+            if row['path'] == target:
+                return row
+        return None
+
     def plan(self):
         return cleanup.preview(self.root, runs_dir=self.runs, worktrees_root=self.worktrees)
 
@@ -310,6 +340,130 @@ class CleanupTest(unittest.TestCase):
         row = self.blocked(f'subagent-{orphan_id}')
         self.assertIsNotNone(row)
         self.assertTrue(orphan.is_dir())
+
+    def test_legacy_worker_preview_then_apply_alongside_subagent(self):
+        subagent_id, subagent_checkout = self.subagent()
+        worker_id, worker_checkout = self.legacy_worker_subagent()
+        worker_candidate = f'worker-{worker_id}'
+        plan = self.plan()
+        self.assertEqual(set(self.eligible_ids(plan)),
+                         {self.supervisor_id, f'subagent-{subagent_id}', worker_candidate})
+        self.assertEqual(self.eligible_ids(plan),
+                         [self.supervisor_id, f'subagent-{subagent_id}', worker_candidate])
+        row = next(item for item in plan['eligible'] if item['id'] == worker_candidate)
+        self.assertEqual(row['kind'], 'subagent')
+        self.assertEqual(row['path'], str(worker_checkout.resolve()))
+        ids = sorted(self.eligible_ids(plan))
+        result = self.apply(ids=ids)
+        self.assertEqual(sorted(result['removed']), ids)
+        self.assertFalse(worker_checkout.exists())
+        self.assertFalse(subagent_checkout.exists())
+        self.assertFalse(Path(self.supervisor['checkout']).exists())
+        self.assertTrue((self.runs / worker_id / 'status.json').is_file())
+        self.assertTrue((self.runs / worker_id / 'usage.json').is_file())
+        self.assertTrue(self.root.is_dir())
+
+    def test_legacy_worker_lookalike_parents_blocked(self):
+        cases = [
+            (f'worker-{"b" * 31}', 'b' * 31),
+            (f'worker-{"c" * 33}', 'c' * 33),
+            (f'workers-{"d" * 32}', 'd' * 32),
+            (f'work-{"e" * 32}', 'e' * 32),
+            (f'worker_{"f" * 32}', 'f' * 32),
+            (f'worker-{"1" * 32}-extra', '1' * 32),
+            (f'xworker-{"2" * 32}', '2' * 32),
+            (f'worker-{"g" * 32}', 'g' * 32),
+        ]
+        checkouts = []
+        plan = None
+        for parent_name, record_id in cases:
+            with self.subTest(parent=parent_name):
+                _, checkout = self._recorded_worktree(parent_name, record_id)
+                checkouts.append(checkout)
+                plan = self.plan()
+                row = self.blocked_by_path(checkout, plan)
+                self.assertIsNotNone(row, plan)
+                self.assertIsNone(row['id'])
+                self.assertTrue(any('not a direct Ordo Mentium-owned worktree path' in item
+                                    for item in row['blockers']))
+                self.assertTrue(checkout.is_dir())
+        self.assertEqual(self.eligible_ids(plan), [self.supervisor_id])
+        result = self.apply(digest=plan['digest'])
+        self.assertEqual(result['removed'], [self.supervisor_id])
+        for checkout in checkouts:
+            self.assertTrue(checkout.is_dir())
+
+    def test_legacy_worker_uppercase_parent_blocked(self):
+        record_id, checkout = self._recorded_worktree(f'worker-{"A" * 32}', 'A' * 32)
+        plan = self.plan()
+        self.assertNotIn(f'worker-{record_id.lower()}', self.eligible_ids(plan))
+        row = self.blocked_by_path(checkout, plan)
+        self.assertIsNotNone(row, plan)
+        self.assertIsNone(row['id'])
+        self.assertTrue(checkout.is_dir())
+
+    def test_worker_parent_wrong_owners_blocked(self):
+        # Record directory does not match the worker- suffix.
+        _, checkout = self._recorded_worktree(f'worker-{"a" * 32}', 'b' * 32)
+        row = self.blocked(f'worker-{"a" * 32}')
+        self.assertIsNotNone(row)
+        self.assertTrue(any('record directory does not match' in item for item in row['blockers']))
+        self.assertTrue(checkout.is_dir())
+        # Orphan worker- worktree with no owning record.
+        orphan = self.worktrees / f'worker-{"c" * 32}' / self.root.name
+        orphan.parent.mkdir(parents=True)
+        git(self.root, 'worktree', 'add', '--detach', str(orphan), self.head)
+        row = self.blocked(f'worker-{"c" * 32}')
+        self.assertIsNotNone(row)
+        self.assertTrue(any('ownership is missing or ambiguous' in item for item in row['blockers']))
+        self.assertTrue(orphan.is_dir())
+        # Subagent record claiming a supervisor- parent (inverse prefix).
+        _, claimed = self._recorded_worktree(f'supervisor-{"d" * 32}', 'd' * 32)
+        row = self.blocked(f'supervisor-{"d" * 32}')
+        self.assertIsNotNone(row)
+        self.assertTrue(any('subagent checkout path is inconsistent' in item for item in row['blockers']))
+        self.assertTrue(claimed.is_dir())
+        # Supervisor record claiming a worker- checkout.
+        claimed_worker = self.worktrees / f'worker-{"e" * 32}' / self.root.name
+        claimed_worker.parent.mkdir(parents=True)
+        git(self.root, 'worktree', 'add', '--detach', str(claimed_worker), self.head)
+        supervisor_state = integration.load(self.supervisor_file)
+        supervisor_state['checkout'] = str(claimed_worker)
+        integration.save(self.supervisor_file, supervisor_state)
+        row = self.blocked(f'worker-{"e" * 32}')
+        self.assertIsNotNone(row)
+        self.assertTrue(any('supervisor checkout path is inconsistent' in item for item in row['blockers']))
+        self.assertTrue(claimed_worker.is_dir())
+
+    def test_legacy_worker_traversal_record_path_blocked(self):
+        worker_id, checkout = self.legacy_worker_subagent()
+        state_file = self.runs / worker_id / 'status.json'
+        state = json.loads(state_file.read_text(encoding='utf-8'))
+        state['checkout'] = str(self.worktrees / 'x' / '..' / f'worker-{worker_id}' / self.root.name)
+        integration.save(state_file, state)
+        plan = self.plan()
+        self.assertNotIn(f'worker-{worker_id}', self.eligible_ids(plan))
+        row = self.blocked(f'worker-{worker_id}', plan)
+        self.assertIsNotNone(row)
+        self.assertTrue(any('canonical' in item or 'traversal' in item for item in row['blockers']))
+        self.assertTrue(checkout.is_dir())
+
+    def test_legacy_worker_nonfinal_and_dirty_blocked(self):
+        worker_id, checkout = self.legacy_worker_subagent(status='running')
+        candidate = f'worker-{worker_id}'
+        row = self.blocked(candidate)
+        self.assertIsNotNone(row)
+        self.assertTrue(any('not final' in item for item in row['blockers']))
+        state_file = self.runs / worker_id / 'status.json'
+        state = json.loads(state_file.read_text(encoding='utf-8'))
+        state['status'] = 'accepted'
+        integration.save(state_file, state)
+        (checkout / 'new.txt').write_text('x\n', encoding='utf-8')
+        row = self.blocked(candidate)
+        self.assertIsNotNone(row)
+        self.assertTrue(any('dirty' in item for item in row['blockers']))
+        (checkout / 'new.txt').unlink()
+        self.assertIn(candidate, self.eligible_ids())
 
     def test_damaged_record_fails_closed(self):
         subagent_id, checkout = self.subagent()

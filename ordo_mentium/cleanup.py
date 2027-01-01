@@ -16,7 +16,7 @@ from ordo_mentium.host import lock
 from ordo_mentium.installation import HOME, RUNTIME, SOURCE, require_active_release
 
 FINAL_SUBAGENT = frozenset(('accepted', 'cancelled', 'failed'))
-PARENT = re.compile(r'(subagent|supervisor)-([0-9a-f]{32})')
+PARENT = re.compile(r'(subagent|supervisor|worker)-([0-9a-f]{32})')
 SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 
 
@@ -256,6 +256,7 @@ def _build(root, key, runs, worktrees):
     for marker in sorted(candidates):
         item = candidates[marker]
         results.append(_assess(root, key, runs, worktrees, worktrees_resolved, common, listed, item, damaged, global_blockers, pending_subagents))
+    results.sort(key=lambda row: (not (row['id'] or '').startswith('supervisor-'), row['id'] or '', row['path'] or ''))
     eligible = [row for row in results if not row['blockers']]
     blocked = [row for row in results if row['blockers']]
     digest = hashlib.sha256(json.dumps({
@@ -308,7 +309,7 @@ def _assess(root, key, runs, worktrees, worktrees_resolved, common, listed, item
         blockers.append('checkout is not a direct Ordo Mentium-owned worktree path')
     elif relative.parts[1] != root.name:
         blockers.append('checkout leaf does not match the project name')
-    if kind == 'subagent' and parent_kind != 'subagent':
+    if kind == 'subagent' and parent_kind not in ('subagent', 'worker'):
         blockers.append('subagent checkout path is inconsistent with its record')
     if kind == 'supervisor' and parent_kind != 'supervisor':
         blockers.append('supervisor checkout path is inconsistent with its record')
