@@ -14,7 +14,7 @@ from ordo_mentium.installation import HOME, RUNTIME, EXE
 def credential(action, *, allow_unresolved=False):
     from ordo_mentium.host import read_key
     if sys.platform == 'win32':
-        from ordo_mentium.windows import save_key, remove_key, LEGACY_TARGET
+        from ordo_mentium.windows import save_key, remove_key, LEGACY_TARGET, PREVIOUS_TARGET
     elif action != 'check':
         raise ValueError('Manage OPENROUTER_API_KEY in the Linux supervisor environment')
     from ordo_mentium.live_gateway import key_metadata
@@ -34,11 +34,22 @@ def credential(action, *, allow_unresolved=False):
             try:
                 read_key()
             except OSError as error:
-                if error.winerror != 1168:
+                if getattr(error, 'winerror', None) != 1168:  # ERROR_NOT_FOUND
                     raise
             else:
-                raise ValueError('A Ordo Mentium credential already exists. Use credentials check or set.')
-        key = getpass('OpenRouter API key: ') if action == 'set' else read_key(LEGACY_TARGET)
+                raise ValueError('An Ordo Mentium credential already exists. Use credentials check or set.')
+            # Prefer the v1.2.7 credential over the older pilot credential.
+            # Fall back only when the previous entry is absent; any other
+            # failure (including a malformed saved key) propagates without
+            # touching the pilot entry, overwriting, or deleting anything.
+            try:
+                key = read_key(PREVIOUS_TARGET)
+            except OSError as error:
+                if getattr(error, 'winerror', None) != 1168:
+                    raise
+                key = read_key(LEGACY_TARGET)
+        else:
+            key = getpass('OpenRouter API key: ')
         print(json.dumps(key_metadata(key)))
         save_key(key)
         print('Ordo Mentium credential saved.')

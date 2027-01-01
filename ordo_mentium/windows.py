@@ -16,6 +16,9 @@ class Credential(c.Structure):
 
 
 TARGET = 'ordo-mentium-openrouter'
+# v1.2.7 credential name. Migration-only source: pilot_key() intentionally
+# does not fall back to it at runtime, so installed use stays strict.
+PREVIOUS_TARGET = 'worker-bridge-openrouter'
 LEGACY_TARGET = 'codex-muse-ember-pilot'
 KEY_PATTERN = re.compile(r'sk-or-v1-[0-9a-fA-F]{64}')
 advapi.CredReadW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, c.POINTER(c.POINTER(Credential)))
