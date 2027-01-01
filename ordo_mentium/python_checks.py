@@ -262,8 +262,11 @@ def explicit_import_roots(cwd):
 
     Priority: ``[tool.ordo_mentium] python_import_roots``, pytest
     ``pythonpath`` (pyproject/pytest.ini/setup.cfg/tox.ini), setuptools
-    ``package-dir`` ``""``.  Declared roots outside the candidate or
-    missing on disk are an error, never a silent fallback.
+    ``package-dir`` ``""``.  For projects written before the rename, the
+    v1.2.7 ``[tool.worker_bridge] python_import_roots`` is read instead
+    only when ``[tool.ordo_mentium]`` is absent; when the new section is
+    present the legacy key is ignored entirely.  Declared roots outside
+    the candidate or missing on disk are an error, never a silent fallback.
     """
     cwd = Path(cwd).resolve()
     declared = None
@@ -278,11 +281,15 @@ def explicit_import_roots(cwd):
         tool = data.get('tool', {}) if isinstance(data, dict) else {}
         if isinstance(tool, dict):
             ordo = tool.get('ordo_mentium', {})
+            worker_bridge = tool.get('worker_bridge', {})
+            legacy_roots = worker_bridge.get('python_import_roots') \
+                if 'ordo_mentium' not in tool and isinstance(worker_bridge, dict) else None
             pytest_options = tool.get('pytest', {}).get('ini_options', {}) \
                 if isinstance(tool.get('pytest'), dict) else {}
             setuptools = tool.get('setuptools', {})
             package_dir = setuptools.get('package-dir') if isinstance(setuptools, dict) else None
             for raw in (ordo.get('python_import_roots') if isinstance(ordo, dict) else None,
+                        legacy_roots,
                         pytest_options.get('pythonpath') if isinstance(pytest_options, dict) else None,
                         [package_dir['']] if isinstance(package_dir, dict) and package_dir.get('') else None):
                 if raw is not None:
