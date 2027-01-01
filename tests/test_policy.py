@@ -12,7 +12,8 @@ from unittest import mock
 
 from ordo_mentium import cli as cli_module
 from ordo_mentium import host, integration, project as project_module, server
-from ordo_mentium.approvals import (PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV, PINNED_KEY_FILENAME,
+from ordo_mentium.approvals import (LEGACY_PUBLIC_KEY_ENV, LEGACY_PUBLIC_KEY_FILE_ENV,
+                                     PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV, PINNED_KEY_FILENAME,
                                      canonical_message, load_pinned_public_key,
                                      require_approval_when_protected, verify_approval)
 from ordo_mentium.fixture import git
@@ -111,6 +112,103 @@ class ApprovalTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(ValueError):  # corrupt pin: fail closed, no fallback
                     load_pinned_public_key(runs_dir=runs)
+
+    def test_previous_key_protects_and_pins_when_no_pin(self):
+        # Missing durable pin: a previous key alone must enter protected
+        # mode (never ordinary mode) and create the pin.
+        _, other_raw = make_keypair()
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory) / 'runs'
+            approval = {'expires_at': self.expiry,
+                        'signature': sign(self.private, PROJECT, 'privacy', self.old, self.new, self.expiry)}
+            with mock.patch.dict(os.environ, {LEGACY_PUBLIC_KEY_ENV: self.public_raw.hex()}, clear=True):
+                self.assertIsNotNone(load_pinned_public_key(runs_dir=runs))
+                self.assertEqual((runs / PINNED_KEY_FILENAME).read_text(encoding='utf-8').strip(),
+                                 self.public_raw.hex())
+                self.assertTrue(require_approval_when_protected(
+                    PROJECT, 'privacy', self.old, self.new, approval, runs_dir=runs))
+                with self.assertRaises(ValueError):
+                    require_approval_when_protected(PROJECT, 'privacy', self.old, self.new, None,
+                                                    runs_dir=runs)
+            # The pin created from the previous key survives a missing env var.
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertTrue(require_approval_when_protected(
+                    PROJECT, 'privacy', self.old, self.new, approval, runs_dir=runs))
+            # A different key under either name conflicts with that pin.
+            for env in ({PUBLIC_KEY_ENV: other_raw.hex()}, {LEGACY_PUBLIC_KEY_ENV: other_raw.hex()}):
+                with self.subTest(env=next(iter(env))):
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        with self.assertRaisesRegex(ValueError, 'differs from the durable'):
+                            load_pinned_public_key(runs_dir=runs)
+
+    def test_previous_key_file_protects_and_pins_when_no_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for index, payload in enumerate((f'{self.public_raw.hex()}\n'.encode('utf-8'),
+                                             self.public_raw)):
+                with self.subTest(payload=index):
+                    key_file = base / f'previous-{index}.hex'
+                    key_file.write_bytes(payload)
+                    runs = base / f'runs-{index}'
+                    with mock.patch.dict(os.environ,
+                                         {LEGACY_PUBLIC_KEY_FILE_ENV: str(key_file)}, clear=True):
+                        self.assertIsNotNone(load_pinned_public_key(runs_dir=runs))
+                    self.assertEqual((runs / PINNED_KEY_FILENAME).read_text(encoding='utf-8').strip(),
+                                     self.public_raw.hex())
+
+    def test_conflicting_configuration_fails_closed(self):
+        _, other_raw = make_keypair()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            other_file = base / 'other.hex'
+            other_file.write_text(other_raw.hex(), encoding='utf-8')
+            same_file = base / 'same.hex'
+            same_file.write_text(self.public_raw.hex(), encoding='utf-8')
+            runs = base / 'runs'
+            conflicts = [
+                {PUBLIC_KEY_ENV: self.public_raw.hex(), LEGACY_PUBLIC_KEY_ENV: other_raw.hex()},
+                {PUBLIC_KEY_ENV: self.public_raw.hex(), LEGACY_PUBLIC_KEY_FILE_ENV: str(other_file)},
+                {LEGACY_PUBLIC_KEY_ENV: self.public_raw.hex(), PUBLIC_KEY_FILE_ENV: str(other_file)},
+                {PUBLIC_KEY_FILE_ENV: str(same_file),
+                 LEGACY_PUBLIC_KEY_FILE_ENV: str(other_file)},
+            ]
+            for env in conflicts:
+                with self.subTest(env=sorted(env)):
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        with self.assertRaisesRegex(ValueError, 'Conflicting approval public key'):
+                            load_pinned_public_key(runs_dir=runs)
+                    self.assertFalse((runs / PINNED_KEY_FILENAME).exists())
+            # The same key via both names is not a conflict.
+            with mock.patch.dict(os.environ,
+                                 {PUBLIC_KEY_ENV: self.public_raw.hex(),
+                                  LEGACY_PUBLIC_KEY_ENV: self.public_raw.hex(),
+                                  LEGACY_PUBLIC_KEY_FILE_ENV: str(same_file)}, clear=True):
+                self.assertIsNotNone(load_pinned_public_key(runs_dir=runs))
+            self.assertEqual((runs / PINNED_KEY_FILENAME).read_text(encoding='utf-8').strip(),
+                             self.public_raw.hex())
+
+    def test_invalid_previous_configuration_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            project = base / 'project'
+            project.mkdir()
+            inside = project / 'key.hex'
+            inside.write_text(self.public_raw.hex(), encoding='utf-8')
+            runs = base / 'runs'
+            cases = [
+                ({LEGACY_PUBLIC_KEY_ENV: 'not-hex'}, {}),
+                ({LEGACY_PUBLIC_KEY_FILE_ENV: 'relative/key.hex'}, {}),
+                ({LEGACY_PUBLIC_KEY_FILE_ENV: str(inside)}, {'project_root': project}),
+                # An invalid previous key is not silently ignored when a valid
+                # current key is also present.
+                ({PUBLIC_KEY_ENV: self.public_raw.hex(), LEGACY_PUBLIC_KEY_ENV: 'not-hex'}, {}),
+            ]
+            for env, kwargs in cases:
+                with self.subTest(env=sorted(env)):
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        with self.assertRaises(ValueError):
+                            load_pinned_public_key(runs_dir=runs, **kwargs)
+                    self.assertFalse((runs / PINNED_KEY_FILENAME).exists())
 
 
 class PatchPolicyTests(unittest.TestCase):
@@ -572,6 +670,8 @@ class PromoteApprovalTests(unittest.TestCase):
         with mock.patch.dict(os.environ) as env:
             env.pop(PUBLIC_KEY_ENV, None)
             env.pop(PUBLIC_KEY_FILE_ENV, None)
+            env.pop(LEGACY_PUBLIC_KEY_ENV, None)
+            env.pop(LEGACY_PUBLIC_KEY_FILE_ENV, None)
             result = integration.promote(self.file, dict(self.state), self.head, self.head)
             self.assertEqual(result['commit'], self.head)
 

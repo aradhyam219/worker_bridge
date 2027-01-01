@@ -39,6 +39,10 @@ from pathlib import Path
 
 PUBLIC_KEY_ENV = 'ORDO_MENTIUM_APPROVAL_PUBLIC_KEY'
 PUBLIC_KEY_FILE_ENV = 'ORDO_MENTIUM_APPROVAL_PUBLIC_KEY_FILE'
+LEGACY_PUBLIC_KEY_ENV = 'WORKER_BRIDGE_APPROVAL_PUBLIC_KEY'
+LEGACY_PUBLIC_KEY_FILE_ENV = 'WORKER_BRIDGE_APPROVAL_PUBLIC_KEY_FILE'
+_PUBLIC_KEY_ENV_PAIRS = ((PUBLIC_KEY_ENV, PUBLIC_KEY_FILE_ENV),
+                        (LEGACY_PUBLIC_KEY_ENV, LEGACY_PUBLIC_KEY_FILE_ENV))
 PINNED_KEY_FILENAME = 'approval-public-key.txt'
 
 
@@ -72,11 +76,13 @@ def _decode_key_bytes(value):
     return raw
 
 
-def _configured_key_bytes(project_root=None):
-    configured = os.environ.get(PUBLIC_KEY_ENV)
+def _key_from_env_pair(key_env, file_env, project_root=None):
+    # Within a pair a direct key takes precedence over its file (existing
+    # behaviour); the same key/file checks apply to either pair.
+    configured = os.environ.get(key_env)
     if configured:
         return _decode_key_bytes(configured)
-    configured_file = os.environ.get(PUBLIC_KEY_FILE_ENV)
+    configured_file = os.environ.get(file_env)
     if not configured_file:
         return None
     path = Path(configured_file)
@@ -86,6 +92,21 @@ def _configured_key_bytes(project_root=None):
     if project_root is not None and resolved.is_relative_to(Path(project_root).resolve()):
         raise ValueError('The pinned approval public key must be configured outside the project')
     return _decode_key_bytes(resolved.read_bytes())
+
+
+def _configured_key_bytes(project_root=None):
+    candidates = []
+    for key_env, file_env in _PUBLIC_KEY_ENV_PAIRS:
+        candidate = _key_from_env_pair(key_env, file_env, project_root)
+        if candidate is not None:
+            candidates.append(candidate)
+    if not candidates:
+        return None
+    if any(candidate != candidates[0] for candidate in candidates[1:]):
+        raise ValueError('Conflicting approval public key configuration: configured '
+                         'approval public keys differ; refusing to pick one silently '
+                         'or drop to ordinary mode')
+    return candidates[0]
 
 
 def _pin_path(runs_dir, project_root=None):
