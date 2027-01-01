@@ -91,6 +91,15 @@ class UpgradeHomeTests(unittest.TestCase):
         self.assertEqual((data / 'marker.txt').read_text(encoding='utf-8'), 'keep-me')
         self.assertTrue(data.is_dir())
 
+    def test_custom_data_requires_an_existing_project_store(self):
+        data = self.make_old(data=self.base / 'adopted')
+        with contextlib.ExitStack() as stack:
+            with self.assertRaisesRegex(ValueError, 'projects directory'):
+                setup_module.discover_old_data(self.default_home, stack)
+        (data / 'projects').mkdir()
+        with contextlib.ExitStack() as stack:
+            self.assertEqual(setup_module.discover_old_data(self.default_home, stack), data.resolve())
+
     def test_no_old_sibling_returns_none_for_fresh_default_home(self):
         with contextlib.ExitStack() as stack:
             self.assertIsNone(setup_module.discover_old_data(self.default_home, stack))

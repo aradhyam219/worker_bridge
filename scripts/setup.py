@@ -77,6 +77,8 @@ def _old_data(old_home):
     data = data.resolve()
     if not data.is_dir():
         raise ValueError('Previous installation data directory does not exist; refusing to start with empty data')
+    if data != (old_home / 'data').resolve() and not (data / 'projects').is_dir():
+        raise ValueError('Previous custom data directory has no projects directory')
     return data
 
 

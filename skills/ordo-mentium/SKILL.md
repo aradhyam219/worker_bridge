@@ -5,7 +5,7 @@ description: Activate or supervise Ordo Mentium in a Codex project. Use when the
 
 # Ordo Mentium
 
-While Ordo Mentium is connected in this chat or being used from it, begin every assistant-authored user-facing message, including progress, questions, and final replies, with the exact standalone first line `Ordo Mentium Active`. Continue on later turns and after recovery. When a connection is still pending, describe its actual status. A new chat with the project's ordo tools loaded recognizes the connection without another invocation.
+While Ordo Mentium is connected in this chat or being used from it, begin every assistant-authored user-facing message, including progress, questions, and final replies, with the exact standalone first line `Ordo Mentium Active`. Continue on later turns and after recovery. When a connection is still pending, describe its actual status. A new chat with the project's Ordo Mentium tools loaded recognizes the connection without another invocation.
 
 ## Activate and recover
 

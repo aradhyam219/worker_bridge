@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0
+
+**Ordo Mentium**
+
+Intelligence Coordination and Delegation Engine
+
+- Rename the Python package and MCP server to `ordo_mentium`, the CLI and plugin to `ordo-mentium`, and the default installation directory to `OrdoMentium`.
+- Use subagent terminology across the protocol, tools, result fields, skills and documentation. Update custom automation before switching clients.
+- Preserve saved work, project policies, verification settings and billing history during [upgrades](docs/SETUP.md#upgrading-from-12x). Refresh project registrations and migrate Windows credentials explicitly.
+- Keep supervisor checkouts first during cleanup, including when a project contains checkouts from both releases.
+
 ## 1.2.7
 
 - Flag more test paths in project subagent results, including JavaScript and TypeScript configuration and snapshots, Go and Ruby tests, and Java, Kotlin, C# and PHP test classes. See [how the advisory works](docs/SETUP.md#checking-the-original-tests).
@@ -24,7 +35,7 @@
 
 ### Recovery automation
 
-- Restore replay protection after a ordo crash with unresolved charges. Complete interrupted supervisor ownership changes without duplicating history.
+- Restore replay protection after a server crash with unresolved charges. Complete interrupted supervisor ownership changes without duplicating history.
 
 - Block further OpenRouter requests from the same gateway after an ambiguous interruption. Preserve known generation IDs for billing reconciliation and require supervisor review before continuing the subagent.
 - Allow one proven pre-prompt process exit or unexpected default model to share a single setup retry. Preserve interrupted work for review after prompt dispatch. Reconnect once on temporary DNS failure or refused TCP connection before sending an OpenRouter request.

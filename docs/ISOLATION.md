@@ -121,7 +121,7 @@ python -B -m unittest discover -s tests -p test_dependency.py
 - The Docker build and runtime checks need no package index access.
 - A missing staged wheel or base image fails the build.
 - A missing or stale base image fails later image validation.
-- Rebuild the base image after a Ordo Mentium upgrade.
+- Rebuild the base image after an Ordo Mentium upgrade.
 - Restage the wheel and rebuild the example image after a base rebuild.
 - Pin the example image again for the project after a rebuild.
 - Replace the example requirement with project requirements while keeping hash pinning.

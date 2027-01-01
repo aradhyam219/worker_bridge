@@ -1,5 +1,7 @@
 Check my Ordo Mentium GitHub repository for updates:
 
+For a 1.2.x installation, follow the upgrade section in docs/SETUP.md first. Confirm the existing data directory, refresh each recognized registration, and verify the saved sessions and billing history before resuming paid work.
+
 https://github.com/aradhyam219/ordo_mentium
 
 Install the latest suitable stable release, preserve my OpenRouter credentials, subagent evidence, worktrees, and existing configuration, refresh affected project registrations, and verify that everything works. Follow the current release's docs/SETUP.md update and rollback instructions and adapt them to the installed Codex client. Complete or safely stop any active subagent operations before switching versions. Update both the Codex plugin (including its skills and supervision protocol) and the local Ordo Mentium engine to the matching release. If the marketplace is pinned to an older Git tag, change it to the selected release tag through the supported marketplace procedure.
