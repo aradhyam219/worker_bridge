@@ -75,6 +75,11 @@ VERIFY_VOLUME_KIND = 'ephemeral-verify'
 VERIFY_LABEL_OWNER = 'ordo-mentium.owner'
 VERIFY_LABEL_KIND = 'ordo-mentium.kind'
 VERIFY_LABEL_ID = 'ordo-mentium.verify-id'
+# Exact legacy scratch scheme, recognised only as a whole in cleanup.
+_LEGACY_VERIFY_VOLUME_RE = re.compile(r'worker-bridge-verify-([0-9a-f]{32})')
+LEGACY_VERIFY_LABEL_OWNER = 'worker-bridge.owner'
+LEGACY_VERIFY_LABEL_KIND = 'worker-bridge.kind'
+LEGACY_VERIFY_LABEL_ID = 'worker-bridge.verify-id'
 VERIFY_MARKER_DIRNAME = '.verify-volumes'
 VERIFY_CLEANUP_LIMIT = 4
 VERIFY_CLEANUP_SCAN_LIMIT = 16
@@ -242,6 +247,14 @@ def build_image():
         return docker('build', *options, '--tag', IMAGE, str(context), timeout=900)
 
 
+LEGACY_VERIFIER_LABEL = 'worker-bridge-verifier'
+LEGACY_ENTRYPOINT = ['python', '-B', '/opt/worker-bridge/guest.py']
+LEGACY_IMAGE_ERROR = (
+    'Isolated image is a legacy v1.2.7 verifier image incompatible with the current '
+    'guest protocol; rebuild the current image (build-isolation) and start a fresh '
+    'isolated run instead of resuming the pinned v1.2.7 image')
+
+
 def approved_image(image):
     if not re.fullmatch(r'(?:(?:sha256:)?[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*)', image):
         raise ValueError('Specify an approved local Docker image tag or image ID')
@@ -256,6 +269,13 @@ def approved_image(image):
         raise ValueError('Isolated execution requires a running Linux Docker engine and a prepared image') from error
     if info['Os'] != 'linux' or info['Architecture'] != 'amd64':
         raise ValueError('The isolated runner requires a Linux AMD64 image')
+    # Reject a legacy verifier from this same inspect, before returning
+    # (and thereby pinning) its ID; no additional inspect call is made.
+    config = info.get('Config') or {}
+    labels = config.get('Labels') or {}
+    if (isinstance(labels, Mapping) and LEGACY_VERIFIER_LABEL in labels) \
+            or config.get('Entrypoint') == LEGACY_ENTRYPOINT:
+        raise ValueError(LEGACY_IMAGE_ERROR)
     return info['Id']
 
 
@@ -556,15 +576,30 @@ def _verify_volume_id(name):
     return match.group(1) if match else None
 
 
+def _legacy_verify_volume_id(name):
+    if not isinstance(name, str):
+        return None
+    match = _LEGACY_VERIFY_VOLUME_RE.fullmatch(name)
+    return match.group(1) if match else None
+
+
 def _verify_labels_ok(name, labels, owner, excluded=()):
     """Exact fail-closed label proof for one uniquely named scratch volume:
-    precisely the three labels stamped at creation, nothing more/less."""
+    precisely the three labels stamped at creation, nothing more/less.
+    Legacy scratch qualifies only under its own exact prefix and its own
+    exact three labels; the two schemes never mix."""
     suffix = _verify_volume_id(name)
+    keys = (VERIFY_LABEL_OWNER, VERIFY_LABEL_KIND, VERIFY_LABEL_ID)
+    if suffix is None:
+        suffix = _legacy_verify_volume_id(name)
+        keys = (LEGACY_VERIFY_LABEL_OWNER, LEGACY_VERIFY_LABEL_KIND,
+                LEGACY_VERIFY_LABEL_ID)
     if suffix is None or name in excluded or not owner or not isinstance(labels, Mapping):
         return False
-    return dict(labels) == {VERIFY_LABEL_OWNER: owner,
-                            VERIFY_LABEL_KIND: VERIFY_VOLUME_KIND,
-                            VERIFY_LABEL_ID: suffix}
+    owner_key, kind_key, id_key = keys
+    return dict(labels) == {owner_key: owner,
+                            kind_key: VERIFY_VOLUME_KIND,
+                            id_key: suffix}
 
 
 async def _retry_transient_once(action):
@@ -709,8 +744,10 @@ def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
     A volume is removed only when *all* proofs hold: a private host marker
     in this workspace whose locked contents match, labels proving this
     workspace owns the uniquely named scratch volume, the marker lock free
-    (owner provably dead), and no container using the volume.  Any doubt,
-    docker error, or busy volume leaves the marker for a later start.
+    (owner provably dead), and no container using the volume.  Legacy-prefix
+    scratch is admitted only under its own exact three labels
+    (_verify_labels_ok); schemes never mix.  Any doubt, docker error, or
+    busy volume leaves the marker for a later start.
     Persistent workspace/profile and foreign volumes have no such marker
     here (and are also excluded by name) so they are never touched.  With
     no markers no docker call is made at all.  Successive passes in this
@@ -736,8 +773,9 @@ def _cleanup_abandoned_verify_volumes_sync(directory, owner, excluded=()):
     try:
         candidates = []
         for path in marker_dir.iterdir():
-            if _verify_volume_id(path.name) is None or path.name in excluded \
-                    or path.is_symlink() or not path.is_file():
+            if (_verify_volume_id(path.name) is None
+                    and _legacy_verify_volume_id(path.name) is None) \
+                    or path.name in excluded or path.is_symlink() or not path.is_file():
                 continue
             with suppress(OSError):
                 candidates.append((path.stat().st_mtime, path.name, path))
