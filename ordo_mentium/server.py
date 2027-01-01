@@ -106,6 +106,30 @@ def project_prompt(instruction, guidance, request_bytes):
     return instruction
 
 
+def frozen_guidance(directory):
+    """Read a run's frozen skill guidance, honouring the pre-rename filename.
+
+    New runs freeze ``subagent-guidance.md``; v1.2.7 runs froze the same text
+    as ``worker-guidance.md``, so resume falls back to that name only when
+    the new file is absent. Any other failure (an unreadable or undecodable
+    file, or a symlink at either name) propagates instead of silently
+    falling back or following the link.
+    """
+    def read(name):
+        path = Path(directory) / name
+        if path.is_symlink():
+            raise ValueError(f'Frozen guidance {name} must be a regular file, not a symlink')
+        return path.read_text(encoding='utf-8')
+
+    try:
+        return read('subagent-guidance.md')
+    except FileNotFoundError as error:
+        try:
+            return read('worker-guidance.md')
+        except FileNotFoundError:
+            raise error
+
+
 def lock_file(path):
     stream = path.open('a+b')
     try:
@@ -1675,7 +1699,7 @@ async def subagent_message(subagent_id: str, instruction: str, ctx: Context) -> 
         if run.project_run:
             # Replay the frozen guidance for corrections until a compaction-aware
             # experiment establishes that the runtime retains it reliably.
-            guidance = (run.directory / 'subagent-guidance.md').read_text(encoding='utf-8') if run.state.get('skills') else ''
+            guidance = frozen_guidance(run.directory) if run.state.get('skills') else ''
             prompt = project_prompt(prompt, guidance, instruction_limit)
         run.launch(prompt, owner)
         return public(run)
