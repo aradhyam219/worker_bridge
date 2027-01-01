@@ -9,7 +9,7 @@
 [![Latest tag](https://img.shields.io/github/v/tag/aradhyam219/ordo_mentium?label=latest%20tag)](https://github.com/aradhyam219/ordo_mentium/tags)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-lightgrey)](LICENSE)
 
-**Ordo Mentium lets you run a team of coding subagents from the Codex conversation you already use.** Describe the change you want, agree on a plan and let Codex coordinate the work.
+**Ordo Mentium lets you run a team of external coding subagents from the Codex conversation you already use.** Describe the change you want, agree on a plan and let Codex coordinate the work.
 
 Codex stays responsible for architecture, task allocation, review and integration. It can give one OpenCode subagent a bug to reproduce, another a bounded implementation task and a third an independent review. Each subagent gets its own workspace and uses a model you approve through OpenRouter.
 
